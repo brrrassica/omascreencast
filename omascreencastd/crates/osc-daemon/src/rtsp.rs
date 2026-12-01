@@ -25,7 +25,7 @@
 //! plaintext RTSP and logs that an encrypted offer was seen but not honoured;
 //! M6-T10 makes `rtspenc` mandatory once the capture pins the derivation.
 
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -189,7 +189,17 @@ fn serve_connection(
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    serve_stream(&mut stream, sessions, hub, shutdown);
+}
 
+/// The connection loop over anything readable and writable, so a broken stream
+/// can stand in for a dead TCP client in tests (#106).
+fn serve_stream(
+    stream: &mut (impl Read + Write),
+    sessions: Arc<SessionManager>,
+    hub: IpcHub,
+    shutdown: Arc<AtomicBool>,
+) {
     let mut connection = Connection::new(sessions, hub);
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -218,6 +228,10 @@ fn serve_connection(
                     buffer.drain(..consumed);
                     let response = handle_request(&mut connection, &request);
                     if stream.write_all(&response.serialize()).is_err() {
+                        // A dead socket ends the connection, but a capture
+                        // thread started by an earlier PLAY must not outlive
+                        // it: nothing else will join it (#106).
+                        connection.stop_capture();
                         return;
                     }
                     let _ = stream.flush();
@@ -584,6 +598,41 @@ mod tests {
             other => panic!("unexpected IPC event: {other:?}"),
         }
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_write_failure_after_play_stops_the_capture_thread() {
+        let (sessions, connection) = connection();
+        sessions.launch(&params()).unwrap();
+
+        // Every write fails, as if the client dropped the TCP connection
+        // right after sending PLAY.
+        struct BrokenStream;
+        impl Read for BrokenStream {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for BrokenStream {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = BrokenStream;
+
+        serve_stream(
+            &mut stream,
+            sessions,
+            IpcHub::new(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // The capture thread started by PLAY must have been joined, not left
+        // pacing frames against a dead connection.
+        assert!(connection.capture_thread.is_none());
     }
 
     #[test]

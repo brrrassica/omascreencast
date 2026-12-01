@@ -440,7 +440,8 @@ impl PairingManager {
     /// # Errors
     ///
     /// [`PairingError::OutOfOrder`] when the session is not waiting for a
-    /// client challenge.
+    /// client challenge. [`PairingError::Crypto`] leaves the session in
+    /// `AwaitingClientChallenge`, so the client can retry the request (#105).
     pub fn accept_client_challenge(
         &mut self,
         id: &str,
@@ -452,13 +453,14 @@ impl PairingManager {
         let crypto = Arc::clone(&self.crypto);
         let session = self.mutable(id, now)?;
         session.require(PairingPhase::AwaitingClientChallenge)?;
-        session.client_challenge = Some(challenge.clone());
-        session.phase = PairingPhase::AwaitingApproval;
         // Approval already happened? Then issue the server challenge now, and
-        // hand the caller the proof it must return in this response.
+        // hand the caller the proof it must return in this response. The
+        // fallible crypto work runs before any mutation: a failure leaves the
+        // session where the client can retry the challenge (#105).
         if let Some(key) = session.pin_key {
             let state = issue_server_challenge(&*crypto, &key)?;
             let proof = crypto.server_proof(&key, &challenge)?;
+            session.client_challenge = Some(challenge);
             session.server_challenge = Some(state.challenge.clone());
             session.server_proof = Some(proof.clone());
             session.expected_client_proof = Some(state.expected_proof);
@@ -468,6 +470,8 @@ impl PairingManager {
                 proof,
             }));
         }
+        session.client_challenge = Some(challenge);
+        session.phase = PairingPhase::AwaitingApproval;
         Ok(None)
     }
 
@@ -649,16 +653,20 @@ impl PairingManager {
     ///
     /// The caller turns each id into a rejected `pairing_result` event, so an
     /// abandoned pairing does not leave the panel showing a prompt forever.
+    /// Completed sessions are dropped silently instead: their success event
+    /// already went out, and a TTL sweep must not turn a trusted client's
+    /// pairing into a reported failure (#104).
     pub fn expire(&mut self, now: SystemTime) -> Vec<String> {
-        let expired: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|(_, session)| session.is_expired(now))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &expired {
-            self.sessions.remove(id);
-        }
+        let mut expired = Vec::new();
+        self.sessions.retain(|id, session| {
+            if !session.is_expired(now) {
+                return true;
+            }
+            if session.phase != PairingPhase::Complete {
+                expired.push(id.clone());
+            }
+            false
+        });
         expired
     }
 
@@ -1208,5 +1216,78 @@ mod tests {
             manager.complete_client_secret(&info.id, t0()),
             Err(PairingError::OutOfOrder { .. })
         ));
+    }
+
+    /// A crypto handle whose `server_proof` always fails, to inject the
+    /// transient crypto/RNG failure from #105.
+    #[derive(Debug, Default)]
+    struct FailingCrypto;
+
+    impl PairingCrypto for FailingCrypto {
+        fn new_salt(&self) -> Result<Vec<u8>, PairingError> {
+            ReferenceCrypto.new_salt()
+        }
+
+        fn derive_pin_key(&self, pin: &Pin, salt: &[u8]) -> Result<[u8; KEY_LEN], PairingError> {
+            ReferenceCrypto.derive_pin_key(pin, salt)
+        }
+
+        fn server_proof(
+            &self,
+            _key: &[u8; KEY_LEN],
+            _client_challenge: &[u8],
+        ) -> Result<Vec<u8>, PairingError> {
+            Err(PairingError::Crypto(String::from("injected failure")))
+        }
+
+        fn expected_client_proof(
+            &self,
+            key: &[u8; KEY_LEN],
+            server_challenge: &[u8],
+        ) -> Result<Vec<u8>, PairingError> {
+            ReferenceCrypto.expected_client_proof(key, server_challenge)
+        }
+    }
+
+    #[test]
+    fn a_crypto_failure_leaves_the_session_retryable() {
+        // Approve before the challenge so `accept_client_challenge` runs the
+        // fallible server-challenge work that must not commit the session.
+        let mut manager = PairingManager::new(Arc::new(FailingCrypto), 4);
+        let (info, _) = manager
+            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
+            .unwrap();
+        manager
+            .approve(&info.id, &Pin::parse("1234").unwrap(), t0())
+            .unwrap();
+        assert_eq!(
+            manager.accept_client_challenge(&info.id, b"c".to_vec(), t0()),
+            Err(PairingError::Crypto(String::from("injected failure")))
+        );
+        // The session never left AwaitingClientChallenge, so the client can
+        // simply retry instead of dead-ending.
+        assert_eq!(
+            manager.get(&info.id, t0()).unwrap().phase(),
+            PairingPhase::AwaitingClientChallenge
+        );
+    }
+
+    #[test]
+    fn an_expired_completed_session_is_not_reported_as_a_failure() {
+        let mut manager = manager();
+        let (info, _) = manager
+            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
+            .unwrap();
+        complete_pairing(&mut manager, &info.id, "1234");
+        // The TTL passes after success: the session is swept, but a success
+        // event already went out, so no rejected result may follow it.
+        assert_eq!(
+            manager.expire(later(PAIRING_SESSION_TTL_SECONDS + 1)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            lookup_error(&manager, &info.id, later(PAIRING_SESSION_TTL_SECONDS + 1)),
+            PairingError::UnknownSession
+        );
     }
 }
