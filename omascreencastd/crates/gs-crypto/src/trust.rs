@@ -388,6 +388,13 @@ mod tests {
         assert_eq!(reloaded.clients()[0].name, "Living Room TV");
     }
 
+    fn dir_write_blocked(dir: &std::path::Path) -> bool {
+        let probe = dir.join(".write-probe");
+        let blocked = fs::write(&probe, b"x").is_err();
+        let _ = fs::remove_file(&probe);
+        blocked
+    }
+
     #[test]
     fn failed_add_leaves_the_in_memory_store_unchanged() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -399,10 +406,16 @@ mod tests {
         let mut readonly = original.clone();
         readonly.set_mode(0o555);
         fs::set_permissions(dir, readonly).unwrap();
+        if !dir_write_blocked(dir) {
+            fs::set_permissions(dir, original).unwrap();
+            eprintln!("skipping: directory permissions do not block writes in this environment");
+            return;
+        }
 
-        assert!(store.add(sample("a"), &paths).is_err());
+        let add_result = store.add(sample("a"), &paths);
 
         fs::set_permissions(dir, original).unwrap();
+        assert!(add_result.is_err());
         assert!(store.is_empty());
         assert!(!store.is_trusted(&fingerprint(0)));
         store.add(sample("a"), &paths).unwrap();
@@ -421,10 +434,16 @@ mod tests {
         let mut readonly = original.clone();
         readonly.set_mode(0o555);
         fs::set_permissions(dir, readonly).unwrap();
+        if !dir_write_blocked(dir) {
+            fs::set_permissions(dir, original).unwrap();
+            eprintln!("skipping: directory permissions do not block writes in this environment");
+            return;
+        }
 
-        assert!(store.remove("a", &paths).is_err());
+        let remove_result = store.remove("a", &paths);
 
         fs::set_permissions(dir, original).unwrap();
+        assert!(remove_result.is_err());
         assert!(store.is_trusted(&fingerprint(0)));
         assert_eq!(store.len(), 1);
     }
