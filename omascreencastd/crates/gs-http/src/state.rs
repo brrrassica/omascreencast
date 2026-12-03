@@ -805,10 +805,19 @@ mod tests {
         let mut readonly = original.clone();
         readonly.set_mode(0o555);
         std::fs::set_permissions(clients_dir, readonly).unwrap();
+        let probe = clients_dir.join(".write-probe");
+        let blocked = std::fs::write(&probe, b"x").is_err();
+        let _ = std::fs::remove_file(&probe);
+        if !blocked {
+            std::fs::set_permissions(clients_dir, original).unwrap();
+            eprintln!("skipping: directory permissions do not block writes in this environment");
+            return;
+        }
 
-        let error = state
-            .accept_client_secret(&id, &proof, Some(&client_der))
-            .unwrap_err();
+        let result = state.accept_client_secret(&id, &proof, Some(&client_der));
+
+        std::fs::set_permissions(clients_dir, original).unwrap();
+        let error = result.unwrap_err();
         assert!(matches!(error, HttpError::Internal(_)));
         assert_eq!(
             state.phase_of(&id),
@@ -816,7 +825,6 @@ mod tests {
         );
         assert!(!state.is_paired());
 
-        std::fs::set_permissions(clients_dir, original).unwrap();
         state
             .accept_client_secret(&id, &proof, Some(&client_der))
             .unwrap();
