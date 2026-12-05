@@ -185,13 +185,25 @@ impl Identity {
     /// renamed, so a crash cannot leave a half-written key. The key file is
     /// created with mode `0600` before any bytes are written.
     ///
+    /// The pair is committed as a unit: if the certificate write fails after
+    /// the key is already in place, the key is removed (best effort) so the
+    /// identity is never left half-committed. Otherwise the next
+    /// [`Identity::load_or_generate`] would see exactly one file and refuse to
+    /// start with [`IdentityError::Incomplete`].
+    ///
     /// # Errors
     ///
     /// Propagates I/O failures.
     pub fn persist(&self, paths: &IdentityPaths) -> Result<(), IdentityError> {
         fs::create_dir_all(&paths.dir).map_err(IdentityError::Io)?;
         write_atomic(&paths.key, &self.key_pem, KEY_MODE).map_err(IdentityError::Io)?;
-        write_atomic(&paths.cert, &self.cert_pem, CERT_MODE).map_err(IdentityError::Io)?;
+        if let Err(error) = write_atomic(&paths.cert, &self.cert_pem, CERT_MODE) {
+            // Roll the committed key back so the pair is absent together and
+            // the next start can regenerate the whole identity. The rollback
+            // is best effort: the original error is what must propagate.
+            let _ = fs::remove_file(&paths.key);
+            return Err(IdentityError::Io(error));
+        }
         Ok(())
     }
 
@@ -338,6 +350,23 @@ mod tests {
         let first = Identity::load_or_generate(&paths, "host").unwrap();
         let second = Identity::load_or_generate(&paths, "host").unwrap();
         assert_eq!(first.fingerprint_hex(), second.fingerprint_hex());
+    }
+
+    #[test]
+    fn a_failed_cert_write_rolls_back_the_key() {
+        let (_dir, paths) = temp_paths();
+        // A directory at the certificate path makes the cert rename fail
+        // (EISDIR) while the key write has already succeeded.
+        fs::create_dir(&paths.cert).unwrap();
+        let identity = Identity::generate("host").unwrap();
+        assert!(matches!(
+            identity.persist(&paths),
+            Err(IdentityError::Io(_))
+        ));
+        // The key was rolled back: the pair is absent together, so the next
+        // start regenerates instead of reporting an incomplete identity.
+        assert!(!paths.key.exists());
+        assert!(!paths.cert.is_file());
     }
 
     #[test]
