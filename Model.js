@@ -93,6 +93,28 @@ function parseDiscoveryEvent(raw) {
   return result
 }
 
+// Parse the JSON emitted by scripts/tv_remote.py and the `remote` subcommand
+// of scripts/cast_engine.py. Returns a safe shape so a malformed line never
+// throws in QML, and dynamic strings stay length-bounded.
+function parseRemoteEvent(raw) {
+  var result = { type: "", phase: "", detail: "", reason: "", name: "", host: "", key: "", ok: false }
+  try {
+    var msg = JSON.parse(String(raw || ""))
+    if (!msg || typeof msg !== "object") return result
+    result.type = String(msg.type || "").slice(0, 64)
+    result.phase = String(msg.phase || "").slice(0, 64)
+    result.detail = String(msg.detail || "").slice(0, 300)
+    result.reason = String(msg.reason || "").slice(0, 64)
+    result.name = String(msg.name || "").slice(0, 120)
+    result.host = String(msg.host || "").slice(0, 120)
+    result.key = String(msg.key || "").slice(0, 64)
+    result.ok = msg.ok === true
+  } catch (e) {
+    console.warn("omascreencast: parseRemoteEvent failed: " + e)
+  }
+  return result
+}
+
 // Parse the JSON emitted by scripts/session.py (status / create / remove /
 // reconcile). Returns a safe shape so a malformed line never throws in QML.
 function parseSession(raw) {
@@ -195,6 +217,10 @@ function keyboardActivation(state) {
   if (section === "trial") {
     if (!service || !trial) return { action: "none" }
     return index === 0 ? { action: "keepTrial" } : { action: "revertTrial" }
+  }
+  if (section === "remote") {
+    if (!service || input.remoteOpen !== true) return { action: "none" }
+    return { action: "remoteKey", index: index }
   }
   if (section !== "devices" || !service || !device) return { action: "none" }
 
@@ -778,7 +804,16 @@ var _TRANSLATIONS = {
     reconnect: "Reconnect",
     drop_policy: "On TV disconnect",
     drop_keep: "Keep monitor",
-    drop_remove: "Remove monitor"
+    drop_remove: "Remove monitor",
+    pair_remote: "Pair",
+    pairing: "Pairing…",
+    pairing_code_hint: "Enter the code shown on the TV",
+    pairing_code_submit: "Confirm",
+    remote_paired: "Remote paired",
+    pair_failed: "Remote pairing failed",
+    pair_first: "Pair the remote with this TV first",
+    remote_unreachable: "TV not reachable",
+    remote_hint: "D-pad needs an Android/Google TV; volume and play keys work over Cast."
   },
   id: {
     searching: "Mencari…",
@@ -813,7 +848,16 @@ var _TRANSLATIONS = {
     reconnect: "Sambungkan lagi",
     drop_policy: "Saat TV terputus",
     drop_keep: "Pertahankan monitor",
-    drop_remove: "Hapus monitor"
+    drop_remove: "Hapus monitor",
+    pair_remote: "Sambungkan",
+    pairing: "Menyambungkan…",
+    pairing_code_hint: "Masukkan kode yang tampil di TV",
+    pairing_code_submit: "Konfirmasi",
+    remote_paired: "Remote tersambung",
+    pair_failed: "Penyambungan remote gagal",
+    pair_first: "Sambungkan remote dengan TV ini dulu",
+    remote_unreachable: "TV tidak dapat dihubungi",
+    remote_hint: "D-pad butuh TV Android/Google; tombol volume dan putar bekerja lewat Cast."
   }
 }
 

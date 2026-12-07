@@ -25,6 +25,8 @@ import sys
 from pathlib import Path
 
 REQUIRED_PY = ("pychromecast", "zeroconf")
+# Optional: only the Google TV remote (tv_remote.py) needs it.
+OPTIONAL_PY = ("androidtvremote2",)
 REQUIRED_BIN = ("hyprctl", "ffmpeg")
 # Either capture tool is enough; the engine prefers wl-screenrec when present.
 CAPTURE_BIN = ("wl-screenrec", "wf-recorder")
@@ -58,10 +60,16 @@ def check() -> dict:
     if not capture:
         missing_bin.append("wl-screenrec or wf-recorder")
     missing_py = [m for m in REQUIRED_PY if not _has_module(m)]
+    # The Google TV remote (tv_remote.py) is optional: the panel hides the
+    # D-pad controls when the module is absent, and it must not gate `ok` the
+    # way a missing pychromecast would gate discovery.
+    missing_remote = [m for m in OPTIONAL_PY if not _has_module(m)]
     return {
         "ok": not missing_bin and not missing_py,
         "missingBinaries": missing_bin,
         "missingPython": missing_py,
+        "remoteOk": not missing_remote,
+        "missingRemote": missing_remote,
         "captureBackend": capture,
         "venv": str(VENV_DIR),
         "venvExists": VENV_DIR.exists(),
@@ -84,9 +92,25 @@ def provision() -> dict:
     """
     status = check()
     if not status["missingPython"]:
-        status["provisioned"] = False
-        status["reason"] = "system packages present"
-        return status
+        if not status.get("missingRemote"):
+            status["provisioned"] = False
+            status["reason"] = "system packages present"
+            return status
+        # The required modules are present but the optional Google TV remote
+        # module is not: best-effort user install that never fails setup.
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--user", *OPTIONAL_PY],
+                check=True,
+            )
+        except (subprocess.CalledProcessError, OSError) as exc:
+            status["provisioned"] = False
+            status["reason"] = f"optional remote module install failed: {exc}"
+            return status
+        report = doctor()
+        report["provisioned"] = report.get("remoteOk", False)
+        report["reason"] = "installed optional remote module"
+        return report
 
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -98,8 +122,13 @@ def provision() -> dict:
             )
             pip = VENV_DIR / "bin" / "pip"
         subprocess.run(
-            [str(pip), "install", "--upgrade", "pychromecast", "zeroconf"],
+            [str(pip), "install", "--upgrade", *REQUIRED_PY],
             check=True,
+        )
+        # Optional, best-effort: absence only hides the panel's remote UI.
+        subprocess.run(
+            [str(pip), "install", "--upgrade", *OPTIONAL_PY],
+            check=False,
         )
     except (subprocess.CalledProcessError, OSError) as exc:
         report = doctor()

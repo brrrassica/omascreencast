@@ -251,9 +251,14 @@ impl TrustStore {
                 client.id
             )));
         }
+        let previous = self.clients.clone();
         self.clients.retain(|existing| existing.id != client.id);
         self.clients.push(client);
-        self.save(paths)
+        if let Err(error) = self.save(paths) {
+            self.clients = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Remove a client by id and persist.
@@ -265,11 +270,14 @@ impl TrustStore {
     ///
     /// [`TrustError::Io`] when the store cannot be written.
     pub fn remove(&mut self, id: &str, paths: &IdentityPaths) -> Result<bool, TrustError> {
-        let before = self.clients.len();
+        let previous = self.clients.clone();
         self.clients.retain(|client| client.id != id);
-        let removed = self.clients.len() != before;
+        let removed = self.clients.len() != previous.len();
         if removed {
-            self.save(paths)?;
+            if let Err(error) = self.save(paths) {
+                self.clients = previous;
+                return Err(error);
+            }
         }
         Ok(removed)
     }
@@ -378,6 +386,66 @@ mod tests {
         let reloaded = TrustStore::load(&paths).unwrap();
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded.clients()[0].name, "Living Room TV");
+    }
+
+    fn dir_write_blocked(dir: &std::path::Path) -> bool {
+        let probe = dir.join(".write-probe");
+        let blocked = fs::write(&probe, b"x").is_err();
+        let _ = fs::remove_file(&probe);
+        blocked
+    }
+
+    #[test]
+    fn failed_add_leaves_the_in_memory_store_unchanged() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, paths) = temp_paths();
+        let mut store = TrustStore::empty();
+        let dir = paths.clients.parent().unwrap();
+        let original = fs::metadata(dir).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_mode(0o555);
+        fs::set_permissions(dir, readonly).unwrap();
+        if !dir_write_blocked(dir) {
+            fs::set_permissions(dir, original).unwrap();
+            eprintln!("skipping: directory permissions do not block writes in this environment");
+            return;
+        }
+
+        let add_result = store.add(sample("a"), &paths);
+
+        fs::set_permissions(dir, original).unwrap();
+        assert!(add_result.is_err());
+        assert!(store.is_empty());
+        assert!(!store.is_trusted(&fingerprint(0)));
+        store.add(sample("a"), &paths).unwrap();
+        assert!(store.is_trusted(&fingerprint(0)));
+    }
+
+    #[test]
+    fn failed_remove_keeps_the_client_trusted_in_memory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, paths) = temp_paths();
+        let mut store = TrustStore::empty();
+        store.add(sample("a"), &paths).unwrap();
+        let dir = paths.clients.parent().unwrap();
+        let original = fs::metadata(dir).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_mode(0o555);
+        fs::set_permissions(dir, readonly).unwrap();
+        if !dir_write_blocked(dir) {
+            fs::set_permissions(dir, original).unwrap();
+            eprintln!("skipping: directory permissions do not block writes in this environment");
+            return;
+        }
+
+        let remove_result = store.remove("a", &paths);
+
+        fs::set_permissions(dir, original).unwrap();
+        assert!(remove_result.is_err());
+        assert!(store.is_trusted(&fingerprint(0)));
+        assert_eq!(store.len(), 1);
     }
 
     #[test]

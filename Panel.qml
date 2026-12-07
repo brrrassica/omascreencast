@@ -185,12 +185,55 @@ Panel {
     if (confirmDisconnect) sections.push("confirm")
     if (trialActive) sections.push("trial")
     sections.push("devices")
+    if (remoteOpen) sections.push("remote")
     return sections
   }
 
   property string focusSection: "devices"
   property int selectedIndex: 0
   property bool cursorActive: false
+
+  // --- Google TV remote (REMOTE section) ----------------------------------
+  // The section opens when the service has a remote target (a DeviceRow's
+  // remote button). D-pad/back/home/power go over the Android TV Remote
+  // protocol; volume/media keys go through the Cast receiver so they also
+  // work for plain Chromecasts.
+  readonly property bool remoteOpen: !!service && service.remoteTargetHost !== ""
+  readonly property string remoteTargetHost: service ? service.remoteTargetHost : ""
+  readonly property string remoteTargetName: service ? service.remoteTargetName : ""
+  readonly property bool pairingCodeNeeded: service ? service.pairingCodeNeeded : false
+  readonly property bool pairingActive: service ? service.pairingActive : false
+  readonly property int remoteKeySize: Style.space(40)
+  readonly property int remoteKeyGap: Style.space(6)
+  readonly property var remoteButtons: [
+    { icon: "󰁝", tv: "up" },
+    { icon: "󰁍", tv: "left" },
+    { icon: "󱊨", tv: "ok" },
+    { icon: "󰁔", tv: "right" },
+    { icon: "󰁅", tv: "down" },
+    { icon: "󰁮", tv: "back" },
+    { icon: "󰋜", tv: "home" },
+    { icon: "󰐥", tv: "power" },
+    { icon: "󰐊", cast: "play" },
+    { icon: "󰏤", cast: "pause" },
+    { icon: "󰕾", cast: "volume-up" },
+    { icon: "󰕿", cast: "volume-down" },
+    { icon: "󰝟", cast: "mute" }
+  ]
+
+  function pressRemoteButton(index) {
+    if (!service) return
+    var button = remoteButtons[index]
+    if (!button) return
+    if (button.tv) service.sendRemoteKey(button.tv)
+    else service.sendCastRemote(button.cast)
+  }
+
+  function submitPairingCode() {
+    if (!service) return
+    service.submitPairingCode(pairingCodeField.text)
+    pairingCodeField.text = ""
+  }
 
   readonly property bool confirmDisconnectSelected:
     cursorActive && focusSection === "confirm" && selectedIndex === 0
@@ -205,6 +248,7 @@ Panel {
     if (section === "confirm") return 2
     if (section === "trial") return 2
     if (section === "devices") return devices.length
+    if (section === "remote") return remoteButtons.length
     return 0
   }
 
@@ -435,6 +479,7 @@ Panel {
           confirmDisconnect: root.confirmDisconnect,
           trialActive: root.trialActive,
           hasService: !!root.service,
+          remoteOpen: root.remoteOpen,
           device: device || null,
           active: device ? root.isActiveDevice(device) : false,
           disconnected: root.disconnected
@@ -447,6 +492,7 @@ Panel {
         case "reconnect": root.reconnectActive(); break
         case "requestDisconnect": root.requestDisconnect(decision.device); break
         case "connect": root.service.connectDevice(decision.device, root.connectOptions()); break
+        case "remoteKey": root.pressRemoteButton(decision.index); break
         }
       }
       onCloseRequested: {
@@ -1229,6 +1275,109 @@ Panel {
             }
           }
 
+          // ---------- Google TV remote ----------
+          Column {
+            width: parent.width
+            spacing: Style.space(10)
+            visible: root.remoteOpen
+
+            PanelSeparator { foreground: root.foreground }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+
+              PanelSectionHeader {
+                text: root.remoteTargetName !== "" ? "REMOTE · " + root.remoteTargetName : "REMOTE"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Button {
+                text: root.pairingActive
+                  ? Model.tr(root.uiLanguage, "pairing")
+                  : Model.tr(root.uiLanguage, "pair_remote")
+                iconText: "󰋛"
+                bordered: true
+                enabled: !root.pairingActive
+                opacity: enabled ? 1 : 0.45
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.space(6)
+                anchors.verticalCenter: parent.verticalCenter
+                onClicked: if (root.service) root.service.pairRemote()
+              }
+            }
+
+            // D-pad: up over the center key, left/right beside it, down below.
+            RemoteKey { index: 0; button: root.remoteButtons[0]; width: root.remoteKeySize; anchors.horizontalCenter: parent.horizontalCenter }
+            Row {
+              spacing: root.remoteKeyGap
+              anchors.horizontalCenter: parent.horizontalCenter
+              RemoteKey { index: 1; button: root.remoteButtons[1]; }
+              RemoteKey { index: 2; button: root.remoteButtons[2]; }
+              RemoteKey { index: 3; button: root.remoteButtons[3]; }
+            }
+            RemoteKey { index: 4; button: root.remoteButtons[4]; width: root.remoteKeySize; anchors.horizontalCenter: parent.horizontalCenter }
+
+            Row {
+              spacing: root.remoteKeyGap
+              anchors.horizontalCenter: parent.horizontalCenter
+              RemoteKey { index: 5; button: root.remoteButtons[5]; }
+              RemoteKey { index: 6; button: root.remoteButtons[6]; }
+              RemoteKey { index: 7; button: root.remoteButtons[7]; }
+            }
+
+            Row {
+              spacing: root.remoteKeyGap
+              anchors.horizontalCenter: parent.horizontalCenter
+              RemoteKey { index: 8; button: root.remoteButtons[8]; }
+              RemoteKey { index: 9; button: root.remoteButtons[9]; }
+              RemoteKey { index: 10; button: root.remoteButtons[10]; }
+              RemoteKey { index: 11; button: root.remoteButtons[11]; }
+              RemoteKey { index: 12; button: root.remoteButtons[12]; }
+            }
+
+            // Pairing flow: tv_remote.py waits on stdin for the code shown on
+            // the TV screen once it prompts.
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+              visible: root.pairingCodeNeeded
+
+              TextField {
+                id: pairingCodeField
+                width: parent.width - submitCodeButton.width - parent.spacing
+                placeholderText: Model.tr(root.uiLanguage, "pairing_code_hint")
+                foreground: root.foreground
+                font.family: root.fontFamily
+                onAccepted: root.submitPairingCode()
+              }
+
+              Button {
+                id: submitCodeButton
+                text: Model.tr(root.uiLanguage, "pairing_code_submit")
+                iconText: "󰄬"
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                onClicked: root.submitPairingCode()
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: Model.tr(root.uiLanguage, "remote_hint")
+              color: Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+              wrapMode: Text.Wrap
+            }
+          }
+
           // ---------- Manual IP ----------
           PanelSeparator { foreground: root.foreground }
 
@@ -1814,6 +1963,41 @@ Panel {
     }
   }
 
+  // One remote key: a square cursor target shared by mouse and keyboard.
+  // `button` is an entry of root.remoteButtons (icon + transport + key).
+  component RemoteKey: CursorSurface {
+    id: remoteKey
+    required property int index
+    required property var button
+
+    hasCursor: root.cursorActive && root.focusSection === "remote" && root.selectedIndex === index
+    onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(remoteKey)
+    foreground: root.foreground
+    implicitWidth: root.remoteKeySize
+    implicitHeight: root.remoteKeySize
+
+    Text {
+      textFormat: Text.PlainText
+      anchors.centerIn: parent
+      text: remoteKey.button.icon
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: root.titleSize
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: {
+        root.cursorActive = true
+        root.focusSection = "remote"
+        root.selectedIndex = remoteKey.index
+      }
+      onClicked: root.pressRemoteButton(remoteKey.index)
+    }
+  }
+
   component DeviceRow: CursorSurface {
     id: deviceRow
     required property var device
@@ -1851,7 +2035,7 @@ Panel {
 
       Column {
         width: parent.width - Style.space(22) - Style.space(8) - codecText.width
-          - Style.space(8) - connectButton.width - Style.space(8)
+          - Style.space(8) - connectButton.width - remoteOpenButton.width - Style.space(16)
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.space(1)
 
@@ -1913,6 +2097,26 @@ Panel {
           if (deviceRow.isDropped) root.reconnectActive()
           else if (deviceRow.isActive) root.requestDisconnect(deviceRow.device)
           else root.service.connectDevice(deviceRow.device, root.connectOptions())
+        }
+      }
+
+      Button {
+        id: remoteOpenButton
+        text: ""
+        iconText: "󰻅"
+        tooltipText: "Open the TV remote for this device"
+        bordered: true
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        horizontalPadding: Style.space(4)
+        verticalPadding: Style.space(6)
+        anchors.verticalCenter: parent.verticalCenter
+        onClicked: {
+          if (!root.service) return
+          root.service.openRemote(deviceRow.device)
+          root.cursorActive = true
+          root.focusSection = "remote"
+          root.selectedIndex = 0
         }
       }
     }

@@ -11,7 +11,10 @@
 //!
 //! `create_headless` returns the output name it created, and the session manager
 //! stores exactly that name. Teardown removes that name and nothing else, so a
-//! foreign `HEADLESS-*` output is never touched (M2-T8, M6-T1).
+//! foreign `HEADLESS-*` output is never touched (M2-T8, M6-T1). Should any
+//! step after the creation itself fail, the just-created output is removed
+//! before the error propagates: the caller never learns the name, so neither
+//! teardown nor a reconciler could ever clean it up.
 
 use std::process::Command;
 
@@ -134,23 +137,70 @@ impl OutputManager for HyprlandOutput {
     fn create_headless(&self, mode: StreamMode) -> Result<String, OutputError> {
         let before = self.monitor_names()?;
         self.run("create", &["output", "create", "headless"])?;
-        let after = self.monitor_names()?;
-        let created = after
-            .into_iter()
-            .find(|name| name.starts_with("HEADLESS-") && !before.contains(name))
-            .ok_or(OutputError::Unnamed)?;
 
-        let rule = format!(
-            "hl.monitor({{ output = \"{created}\", mode = \"{}x{}@{}\", position = \"auto\", scale = 1 }})",
-            mode.width, mode.height, mode.fps
-        );
-        self.run("eval", &["eval", &rule])?;
-        Ok(created)
+        // From here on the output exists in the compositor but the caller
+        // never learns its name (an error maps to `Unavailable` without a
+        // recorded slot), so neither `cancel` nor a reconciler could remove
+        // it. Any failure below rolls the creation back before propagating.
+        match self.identify_created(&before) {
+            Ok(created) => {
+                if let Err(error) = self.apply_mode(&created, mode) {
+                    self.discard_created(&created, "a mode change failed");
+                    return Err(error);
+                }
+                Ok(created)
+            }
+            Err(error) => {
+                // The name never resolved, so there is nothing to remove
+                // here. Record the leak so an operator can clean it up.
+                tracing::warn!(
+                    %error,
+                    "created a headless output that could not be identified; \
+                     remove the stray HEADLESS-* output manually"
+                );
+                Err(error)
+            }
+        }
     }
 
     fn remove_output(&self, name: &str) -> Result<(), OutputError> {
         self.run("remove", &["output", "remove", name])?;
         Ok(())
+    }
+}
+
+impl HyprlandOutput {
+    /// Find the name of the output the `create` call just made.
+    fn identify_created(&self, before: &[String]) -> Result<String, OutputError> {
+        let after = self.monitor_names()?;
+        after
+            .into_iter()
+            .find(|name| name.starts_with("HEADLESS-") && !before.contains(name))
+            .ok_or(OutputError::Unnamed)
+    }
+
+    /// Point the freshly created headless output at the session mode.
+    fn apply_mode(&self, name: &str, mode: StreamMode) -> Result<(), OutputError> {
+        let rule = format!(
+            "hl.monitor({{ output = \"{name}\", mode = \"{}x{}@{}\", position = \"auto\", scale = 1 }})",
+            mode.width, mode.height, mode.fps
+        );
+        self.run("eval", &["eval", &rule])?;
+        Ok(())
+    }
+
+    /// Best-effort removal of an output this call created but cannot hand
+    /// back. The rollback must not mask the original error, so failures are
+    /// logged rather than returned.
+    fn discard_created(&self, name: &str, reason: &str) {
+        if let Err(error) = self.remove_output(name) {
+            tracing::warn!(
+                name,
+                %error,
+                "{reason}; the headless output could not be removed and must be \
+                 cleaned up manually"
+            );
+        }
     }
 }
 
