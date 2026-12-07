@@ -33,6 +33,7 @@ Item {
   readonly property string castEngine: scriptsDir + "/cast_engine.py"
   readonly property string bootstrap: scriptsDir + "/bootstrap.py"
   readonly property string sessionScript: scriptsDir + "/session.py"
+  readonly property string tvRemote: scriptsDir + "/tv_remote.py"
   readonly property string displayScript: scriptsDir + "/display_config.py"
 
   // --- shared state (read by Panel.qml) ---
@@ -58,6 +59,15 @@ Item {
   property var pendingTrial: null
   property int trialSeconds: 15
   readonly property bool trialActive: trialLayout !== null
+  // --- Google TV remote (tv_remote.py / cast_engine.py remote) -----------
+  // The panel opens the remote against a discovered device; D-pad/back/home/
+  // power go over the Android TV Remote protocol (needs pairing), volume and
+  // media keys go through the Cast receiver for every device.
+  property string remoteTargetHost: ""
+  property string remoteTargetName: ""
+  property bool remoteBusy: false
+  property bool pairingActive: false
+  property bool pairingCodeNeeded: false
   readonly property int trialRemainingSeconds: trialRemaining
   // M6 receiver-drop preference: "keep" the virtual output or remove it.
   property string dropPolicy: "keep"
@@ -413,6 +423,54 @@ Item {
     return true
   }
 
+  // --- Google TV remote ------------------------------------------------
+  // Open the remote against a discovered device (the DeviceRow remote button).
+  function openRemote(device) {
+    if (!device || String(device.host || "") === "") return
+    remoteTargetHost = String(device.host)
+    remoteTargetName = String(device.name || "")
+    pairingActive = false
+    pairingCodeNeeded = false
+  }
+
+  // Pair with the target TV: tv_remote.py emits `pairing_started` and then
+  // waits for the code shown on the TV screen on stdin, so this process stays
+  // alive while the panel collects the code (pairingCodeNeeded).
+  function pairRemote() {
+    if (remoteTargetHost === "" || pairProc.running) return
+    pairingActive = true
+    pairingCodeNeeded = false
+    pairProc.command = [pythonPath, tvRemote, "pair", "--host", remoteTargetHost]
+    pairProc.running = true
+  }
+
+  function submitPairingCode(code) {
+    var value = String(code || "").trim()
+    if (value === "" || !pairProc.running || !pairingCodeNeeded) return
+    pairProc.write(value + "\n")
+    pairingCodeNeeded = false
+  }
+
+  function cancelPairing() {
+    if (pairProc.running) pairProc.signal("SIGTERM")
+    pairingActive = false
+    pairingCodeNeeded = false
+  }
+
+  // D-pad / Back / Home / Power over the Android TV Remote protocol.
+  function sendRemoteKey(key) {
+    if (remoteTargetHost === "" || keyProc.running) return
+    keyProc.command = [pythonPath, tvRemote, "key", "--host", remoteTargetHost, String(key)]
+    keyProc.running = true
+  }
+
+  // Volume / media keys over the Cast receiver (works for plain Chromecasts).
+  function sendCastRemote(command) {
+    if (remoteTargetHost === "" || castRemoteProc.running) return
+    castRemoteProc.command = [pythonPath, castEngine, "remote", "--host", remoteTargetHost, String(command)]
+    castRemoteProc.running = true
+  }
+
   // Returns true when teardown actually started; false when refused because a
   // session is already being created/removed or none is active. The IPC stop
   // handler relies on this so a refused stop does not set userInitiatedStop.
@@ -693,6 +751,67 @@ Item {
       }
     }
     onExited: root.provisioning = false
+  }
+
+  // --- remote pairing (interactive; the code arrives on stdin) -----------
+  Process {
+    id: pairProc
+    stdinEnabled: true
+    stdout: SplitParser {
+      onRead: function(line) {
+        var ev = Model.parseRemoteEvent(line)
+        if (ev.type === "pairing_started") {
+          root.pairingCodeNeeded = true
+        } else if (ev.type === "pairing_code_rejected") {
+          root.pairingCodeNeeded = true
+          root.notify(Model.tr(root.uiLanguage, "pair_failed"), ev.detail, "critical")
+        } else if (ev.type === "pairing_result" && ev.ok) {
+          root.pairingActive = false
+          root.pairingCodeNeeded = false
+          root.notify(Model.tr(root.uiLanguage, "remote_paired"),
+                      ev.name !== "" ? ev.name : root.remoteTargetName, "normal")
+        } else if (ev.type === "error") {
+          root.pairingActive = false
+          root.pairingCodeNeeded = false
+          root.notify(Model.tr(root.uiLanguage, "pair_failed"), ev.detail, "critical")
+        }
+      }
+    }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
+    }
+    onExited: root.pairingActive = false
+  }
+
+  // --- remote key sends (D-pad / back / home / power) --------------------
+  Process {
+    id: keyProc
+    stdout: SplitParser {
+      onRead: function(line) {
+        var ev = Model.parseRemoteEvent(line)
+        if (ev.type === "error") {
+          if (ev.reason === "not_paired" || ev.reason === "unpaired") {
+            root.notify(Model.tr(root.uiLanguage, "pair_first"), ev.detail, "critical")
+          } else {
+            root.notify(Model.tr(root.uiLanguage, "remote_unreachable"), ev.detail, "critical")
+          }
+        }
+      }
+    }
+  }
+
+  // --- remote volume / media keys over the Cast receiver -----------------
+  Process {
+    id: castRemoteProc
+    stdout: SplitParser {
+      onRead: function(line) {
+        var ev = Model.parseRemoteEvent(line)
+        if (ev.type === "error") {
+          root.notify(Model.tr(root.uiLanguage, "remote_unreachable"), ev.detail, "critical")
+        }
+      }
+    }
   }
 
   // --- long-lived discovery browser (incremental JSONL snapshots) --------
