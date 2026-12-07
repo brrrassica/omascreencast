@@ -6,6 +6,8 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-07
+
 ### Added
 
 - **Google TV remote in the panel.** Each discovered device row gains a remote
