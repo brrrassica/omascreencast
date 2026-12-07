@@ -490,7 +490,9 @@ impl PairingManager {
     /// # Errors
     ///
     /// - [`PairingError::OutOfOrder`] when the session already completed;
-    /// - [`PairingError::Crypto`] when key derivation or the proof fails.
+    /// - [`PairingError::Crypto`] when key derivation or the proof fails. A
+    ///   failure leaves the session unmutated, so the approval can simply be
+    ///   retried (#109).
     pub fn approve(
         &mut self,
         id: &str,
@@ -506,14 +508,20 @@ impl PairingManager {
             });
         }
         let key = crypto.derive_pin_key(pin, &session.salt)?;
-        session.pin_key = Some(key);
 
-        // Without the client's challenge there is nothing to prove yet.
+        // Without the client's challenge there is nothing to prove yet; the
+        // derived key is all the state this transition carries, so committing
+        // it alone is safe.
         let Some(client_challenge) = session.client_challenge.clone() else {
+            session.pin_key = Some(key);
             return Ok(None);
         };
+        // The fallible challenge issuance runs before any mutation: a failure
+        // leaves the session where the operator can simply retry the approval,
+        // with no half-committed key or phase (#109).
         let state = issue_server_challenge(&*crypto, &key)?;
         let proof = crypto.server_proof(&key, &client_challenge)?;
+        session.pin_key = Some(key);
         session.server_challenge = Some(state.challenge.clone());
         session.server_proof = Some(proof.clone());
         session.expected_client_proof = Some(state.expected_proof);
@@ -727,6 +735,7 @@ fn random_bytes(len: usize) -> Result<Vec<u8>, PairingError> {
 mod tests {
     use super::*;
     use crate::pairing::ReferenceCrypto;
+    use std::sync::atomic::AtomicBool;
     use std::time::UNIX_EPOCH;
 
     fn manager() -> PairingManager {
@@ -1269,6 +1278,87 @@ mod tests {
         assert_eq!(
             manager.get(&info.id, t0()).unwrap().phase(),
             PairingPhase::AwaitingClientChallenge
+        );
+    }
+
+    /// A crypto handle whose `server_proof` fails exactly once, to inject the
+    /// transient crypto failure from #109 and then let a retry succeed.
+    #[derive(Debug, Default)]
+    struct FlakyCrypto {
+        failed: AtomicBool,
+    }
+
+    impl PairingCrypto for FlakyCrypto {
+        fn new_salt(&self) -> Result<Vec<u8>, PairingError> {
+            ReferenceCrypto.new_salt()
+        }
+
+        fn derive_pin_key(&self, pin: &Pin, salt: &[u8]) -> Result<[u8; KEY_LEN], PairingError> {
+            ReferenceCrypto.derive_pin_key(pin, salt)
+        }
+
+        fn server_proof(
+            &self,
+            key: &[u8; KEY_LEN],
+            client_challenge: &[u8],
+        ) -> Result<Vec<u8>, PairingError> {
+            if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return ReferenceCrypto.server_proof(key, client_challenge);
+            }
+            Err(PairingError::Crypto(String::from("injected failure")))
+        }
+
+        fn expected_client_proof(
+            &self,
+            key: &[u8; KEY_LEN],
+            server_challenge: &[u8],
+        ) -> Result<Vec<u8>, PairingError> {
+            ReferenceCrypto.expected_client_proof(key, server_challenge)
+        }
+    }
+
+    #[test]
+    fn a_failed_approval_commits_nothing_and_is_retryable() {
+        // The client's challenge is already present, so `approve` runs the
+        // fallible challenge issuance; `server_proof` fails on the first call.
+        let mut manager = PairingManager::new(Arc::new(FlakyCrypto::default()), 4);
+        let (info, _) = manager
+            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
+            .unwrap();
+        manager
+            .accept_client_challenge(&info.id, b"c".to_vec(), t0())
+            .unwrap();
+        assert_eq!(
+            manager.approve(&info.id, &Pin::parse("1234").unwrap(), t0()),
+            Err(PairingError::Crypto(String::from("injected failure")))
+        );
+        // Nothing was committed: the phase is unchanged, so the operator can
+        // simply approve again instead of wedging the exchange until TTL
+        // expiry.
+        assert_eq!(
+            manager.get(&info.id, t0()).unwrap().phase(),
+            PairingPhase::AwaitingApproval
+        );
+        let challenge = manager
+            .approve(&info.id, &Pin::parse("1234").unwrap(), later(1))
+            .expect("retry approval should succeed once the crypto recovers")
+            .expect("the client challenge is present");
+        let key = ReferenceCrypto
+            .derive_pin_key(
+                &Pin::parse("1234").unwrap(),
+                manager.get(&info.id, t0()).unwrap().salt(),
+            )
+            .unwrap();
+        let proof = ReferenceCrypto
+            .expected_client_proof(&key, &challenge.challenge)
+            .unwrap();
+        let paired = manager
+            .accept_client_secret(&info.id, &proof, later(2))
+            .unwrap();
+        assert_eq!(paired.id, info.id);
+        assert_eq!(
+            manager.get(&info.id, later(2)).unwrap().phase(),
+            PairingPhase::Complete
         );
     }
 

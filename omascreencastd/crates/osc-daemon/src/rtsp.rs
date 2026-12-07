@@ -406,15 +406,28 @@ fn play_with(
 /// Dropping rather than buffering is the pipeline rule (§2.4): a queue would
 /// convert latency into memory, and there is no consumer to send to yet.
 fn capture_loop(hub: &IpcHub, output: &str, width: u32, height: u32, fps: u32, stop: &AtomicBool) {
+    // #110: a capture that never starts must not leave the client and the
+    // panel in a phantom CASTING state, so every start failure emits a
+    // terminal error phase before the thread exits.
     let mut pattern = match TestPattern::new(width, height, fps) {
         Ok(pattern) => pattern,
         Err(error) => {
             tracing::warn!(%error, "test-pattern capture could not start");
+            hub.emit(&IpcEvent::session_phase(
+                output,
+                phase::ERROR,
+                Some(format!("test-pattern capture could not start: {error}")),
+            ));
             return;
         }
     };
     if let Err(error) = pattern.start() {
         tracing::warn!(%error, "test-pattern capture could not start");
+        hub.emit(&IpcEvent::session_phase(
+            output,
+            phase::ERROR,
+            Some(format!("test-pattern capture could not start: {error}")),
+        ));
         return;
     }
     let mut dropped: u64 = 0;
@@ -594,6 +607,29 @@ mod tests {
             } => {
                 assert_eq!(event_phase, phase::ERROR);
                 assert!(detail.unwrap().contains("no threads"));
+            }
+            other => panic!("unexpected IPC event: {other:?}"),
+        }
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_capture_that_cannot_start_reports_an_error_phase() {
+        // #110: even when the thread itself spawns fine, a capture that
+        // cannot start (invalid dimensions here) must surface a terminal
+        // error event instead of leaving a phantom CASTING state.
+        let hub = IpcHub::new();
+        let events = hub.subscribe();
+        let stop = Arc::new(AtomicBool::new(false));
+        capture_loop(&hub, "HEADLESS-1", 0, 720, 30, &stop);
+        match events.try_recv().unwrap() {
+            IpcEvent::Phase {
+                phase: event_phase,
+                detail,
+                ..
+            } => {
+                assert_eq!(event_phase, phase::ERROR);
+                assert!(detail.unwrap().contains("could not start"));
             }
             other => panic!("unexpected IPC event: {other:?}"),
         }
