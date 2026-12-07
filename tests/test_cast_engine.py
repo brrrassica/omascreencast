@@ -637,5 +637,53 @@ class StreamTerminalPhaseTest(unittest.TestCase):
         self.assertTrue(any(e.get("phase") == "error" for e in emitted))
 
 
+class CastRemoteCommandTest(unittest.TestCase):
+    """The `remote` subcommand: volume/media keys over the Cast receiver."""
+
+    def setUp(self):
+        self.cast = _load()
+
+    def test_unknown_command_is_reported(self):
+        emitted = []
+        with mock.patch.object(self.cast, "emit", side_effect=emitted.append):
+            code = self.cast.cmd_remote(
+                argparse.Namespace(host="192.0.2.10", action="warp"))
+        self.assertEqual(code, 1)
+        self.assertEqual(emitted[0]["reason"], "unknown_command")
+
+    def test_volume_up_goes_through_the_receiver(self):
+        emitted = []
+        fake = mock.MagicMock()
+        with mock.patch.object(self.cast, "emit", side_effect=emitted.append), \
+                mock.patch.object(self.cast, "_cast_from_host", return_value=fake):
+            code = self.cast.cmd_remote(
+                argparse.Namespace(host="192.0.2.10", action="volume-up"))
+        self.assertEqual(code, 0)
+        fake.volume_up.assert_called_once()
+        self.assertEqual(emitted[0]["type"], "cast_remote")
+        self.assertTrue(emitted[0]["ok"])
+
+    def test_media_commands_use_the_media_controller(self):
+        fake = mock.MagicMock()
+        with mock.patch.object(self.cast, "emit"), \
+                mock.patch.object(self.cast, "_cast_from_host", return_value=fake):
+            self.assertEqual(self.cast.cmd_remote(
+                argparse.Namespace(host="192.0.2.10", action="play")), 0)
+            self.assertEqual(self.cast.cmd_remote(
+                argparse.Namespace(host="192.0.2.10", action="pause")), 0)
+        fake.media_controller.play.assert_called_once()
+        fake.media_controller.pause.assert_called_once()
+
+    def test_unreachable_receiver_is_reported(self):
+        emitted = []
+        with mock.patch.object(self.cast, "emit", side_effect=emitted.append), \
+                mock.patch.object(self.cast, "_cast_from_host",
+                                  side_effect=RuntimeError("no route")):
+            code = self.cast.cmd_remote(
+                argparse.Namespace(host="192.0.2.10", action="mute"))
+        self.assertEqual(code, 1)
+        self.assertEqual(emitted[0]["reason"], "receiver_unreachable")
+
+
 if __name__ == "__main__":
     unittest.main()

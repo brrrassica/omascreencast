@@ -1746,6 +1746,46 @@ def cmd_stop(args: argparse.Namespace) -> int:
     return 0
 
 
+# Cast-session remote commands (issue: "Google TV remote"). The Android TV
+# Remote protocol (tv_remote.py) drives the D-pad and system keys; these
+# volume/media actions go through the Cast receiver instead, so they work for
+# plain Chromecasts too. One JSONL event per invocation, like cmd_stop.
+CAST_REMOTE_COMMANDS = (
+    "volume-up", "volume-down", "mute", "unmute", "play", "pause", "stop",
+)
+
+
+def cmd_remote(args: argparse.Namespace) -> int:
+    log = setup_logging(False)
+    # The positional is `action`, not `command`: the subparser already stores
+    # the subcommand name ("remote") in args.command.
+    command = str(args.action or "").strip().lower()
+    actions = {
+        "volume-up": lambda cast: cast.volume_up(),
+        "volume-down": lambda cast: cast.volume_down(),
+        "mute": lambda cast: cast.set_volume_muted(True),
+        "unmute": lambda cast: cast.set_volume_muted(False),
+        "play": lambda cast: cast.media_controller.play(),
+        "pause": lambda cast: cast.media_controller.pause(),
+        "stop": lambda cast: cast.media_controller.stop(),
+    }
+    if command not in actions:
+        emit({"type": "error", "reason": "unknown_command",
+              "detail": f"unknown remote command {command!r}; expected one of: "
+                        + ", ".join(CAST_REMOTE_COMMANDS)})
+        return 1
+    try:
+        cast = _cast_from_host(args.host, log)
+        actions[command](cast)
+    except Exception as exc:  # noqa: BLE001 - one JSONL error line, no traceback
+        log.error("remote %s on %s failed: %s", command, args.host, exc)
+        emit({"type": "error", "reason": "receiver_unreachable",
+              "detail": f"cannot reach receiver {args.host}: {exc}"})
+        return 1
+    emit({"type": "cast_remote", "command": command, "host": args.host, "ok": True})
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1790,12 +1830,19 @@ def parse_args() -> argparse.Namespace:
     stop = sub.add_parser("stop", help="stop the active cast")
     stop.add_argument("--device", default="", help="receiver uuid (default: active session)")
 
+    remote = sub.add_parser(
+        "remote", help="cast-session remote: volume and media keys (JSONL)")
+    remote.add_argument("--host", required=True, help="receiver IP address")
+    remote.add_argument("action", choices=CAST_REMOTE_COMMANDS,
+                        help="volume-up | volume-down | mute | unmute | play | pause | stop")
+
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    handlers = {"discovery": cmd_discovery, "stream": cmd_stream, "stop": cmd_stop}
+    handlers = {"discovery": cmd_discovery, "stream": cmd_stream, "stop": cmd_stop,
+                "remote": cmd_remote}
     try:
         return handlers[args.command](args)
     except (OSError, subprocess.SubprocessError) as exc:

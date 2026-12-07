@@ -6,6 +6,22 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Google TV remote in the panel.** Each discovered device row gains a remote
+  button that opens a REMOTE section: a D-pad plus Back/Home/Power over the
+  Android TV Remote protocol v2 (`scripts/tv_remote.py`, the protocol the
+  Google TV app speaks, with the on-TV code pairing flow driven from the
+  panel), and volume/media keys over the Cast receiver (`cast_engine.py
+  remote`) so they also work for plain Chromecasts. The optional
+  `androidtvremote2` module is installed by `bootstrap.py provision` and
+  reported as `remoteOk` by `doctor` without gating discovery. Per-device
+  client identities persist under `~/.local/state/omascreencast/remote/`.
+
+### Changed
+
+- The plugin reports **0.2.0**, aligning with the GameStream daemon version.
+
 ### Fixed
 
 - **Monitor edits rewrote expression-valued fields.** `_rewrite_call()` replaced

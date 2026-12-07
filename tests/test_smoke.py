@@ -74,8 +74,13 @@ class BootstrapTest(unittest.TestCase):
                     mock.patch.object(bootstrap.subprocess, "run") as run:
                 result = bootstrap.provision()
 
-        self.assertEqual(run.call_count, 2)
+        # venv creation, required modules, then the optional remote module
+        # (best-effort, check=False).
+        self.assertEqual(run.call_count, 3)
         self.assertEqual(run.call_args_list[1].args[0][0], str(venv / "bin" / "pip"))
+        self.assertEqual(run.call_args_list[2].args[0][0], str(venv / "bin" / "pip"))
+        self.assertFalse(run.call_args_list[2].kwargs.get("check", True))
+        self.assertIn("androidtvremote2", run.call_args_list[2].args[0])
         self.assertTrue(result["provisioned"])
         self.assertTrue(result["ok"])
         self.assertTrue(result["venvExists"])
