@@ -97,19 +97,35 @@ def provision() -> dict:
             status["reason"] = "system packages present"
             return status
         # The required modules are present but the optional Google TV remote
-        # module is not: best-effort user install that never fails setup.
+        # module is not. PEP 668 forbids `pip install --user` on managed
+        # system Pythons, so install everything into the private venv instead
+        # and let doctor pick the venv interpreter (best-effort: absence only
+        # hides the panel's remote UI).
         try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            pip = VENV_DIR / "bin" / "pip"
+            if not VENV_DIR.exists() or not pip.exists():
+                subprocess.run(
+                    [sys.executable, "-m", "venv", "--clear", str(VENV_DIR)],
+                    check=True,
+                )
+                pip = VENV_DIR / "bin" / "pip"
             subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--user", *OPTIONAL_PY],
+                [str(pip), "install", "--upgrade", *REQUIRED_PY],
                 check=True,
             )
+            subprocess.run(
+                [str(pip), "install", "--upgrade", *OPTIONAL_PY],
+                check=False,
+            )
         except (subprocess.CalledProcessError, OSError) as exc:
-            status["provisioned"] = False
-            status["reason"] = f"optional remote module install failed: {exc}"
-            return status
+            report = doctor()
+            report["provisioned"] = False
+            report["reason"] = f"optional remote module install failed: {exc}"
+            return report
         report = doctor()
         report["provisioned"] = report.get("remoteOk", False)
-        report["reason"] = "installed optional remote module"
+        report["reason"] = "installed optional remote module into the private venv"
         return report
 
     try:
@@ -145,13 +161,18 @@ def _venv_python() -> Path:
     return VENV_DIR / "bin" / "python"
 
 
-def _venv_has_modules(python: Path) -> bool:
-    """True when the private venv can import every required Python module."""
+def _venv_has_modules(python: Path, modules=None) -> bool:
+    """True when the private venv can import every given module.
+
+    Defaults to the required modules; the optional remote module is checked
+    separately so doctor can prefer the venv interpreter for it.
+    """
     if not python.exists():
         return False
+    names = list(modules) if modules is not None else list(REQUIRED_PY)
     try:
         result = subprocess.run(
-            [str(python), "-c", "import " + ", ".join(REQUIRED_PY)],
+            [str(python), "-c", "import " + ", ".join(names)],
             capture_output=True, timeout=30,
         )
         return result.returncode == 0
@@ -176,10 +197,21 @@ def doctor() -> dict:
     if not capture:
         missing_bin.append("wl-screenrec or wf-recorder")
     missing_py = [m for m in REQUIRED_PY if not _has_module(m)]
+    # The Google TV remote (tv_remote.py) is optional: the panel hides the
+    # D-pad controls when the module is absent, and it must not gate `ok` the
+    # way a missing pychromecast would gate discovery.
+    missing_remote = [m for m in OPTIONAL_PY if not _has_module(m)]
     venv_python = _venv_python()
     venv_ready = _venv_has_modules(venv_python)
-    python = str(venv_python) if (missing_py and venv_ready) else sys.executable
+    # The venv interpreter may only stand in for the system one when it
+    # supplies everything the scripts import: the required modules for the
+    # engine, plus the optional remote module (provision installs both).
+    venv_has_remote = venv_ready and _venv_has_modules(venv_python, OPTIONAL_PY)
+    python = str(venv_python) if (
+        (missing_py and venv_ready) or (missing_remote and venv_has_remote)
+    ) else sys.executable
     python_ok = not missing_py or venv_ready
+    remote_ok = (not missing_remote) or venv_has_remote
     pipeline_ok = not missing_bin
     return {
         "ok": python_ok and pipeline_ok,
@@ -187,6 +219,8 @@ def doctor() -> dict:
         "pipelineOk": pipeline_ok,
         "missingBinaries": missing_bin,
         "missingPython": missing_py,
+        "remoteOk": remote_ok,
+        "missingRemote": [] if remote_ok else missing_remote,
         "captureBackend": capture,
         "venv": str(VENV_DIR),
         "venvExists": VENV_DIR.exists(),

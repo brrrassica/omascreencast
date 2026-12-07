@@ -85,6 +85,62 @@ class BootstrapTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["venvExists"])
 
+    def test_provision_optional_only_installs_into_the_private_venv(self):
+        # PEP 668: a managed system python forbids `pip install --user`, so
+        # when only the optional remote module is missing, provision builds
+        # the private venv and installs everything there instead.
+        import tempfile
+        from unittest import mock
+
+        bootstrap = _load("bootstrap")
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = Path(tmp) / "venv"
+            with mock.patch.object(bootstrap, "STATE_DIR", Path(tmp)), \
+                    mock.patch.object(bootstrap, "VENV_DIR", venv), \
+                    mock.patch.object(bootstrap, "check", return_value={
+                        "ok": True,
+                        "missingPython": [],
+                        "missingRemote": ["androidtvremote2"],
+                        "venvExists": False,
+                    }), \
+                    mock.patch.object(bootstrap, "doctor", return_value={
+                        "ok": True, "remoteOk": True, "venvExists": True,
+                        "python": str(venv / "bin" / "python"),
+                    }), \
+                    mock.patch.object(bootstrap.subprocess, "run") as run:
+                result = bootstrap.provision()
+
+        # venv creation, required modules, optional module.
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_args_list[2].args[0][0], str(venv / "bin" / "pip"))
+        self.assertFalse(run.call_args_list[2].kwargs.get("check", True))
+        self.assertIn("androidtvremote2", run.call_args_list[2].args[0])
+        self.assertTrue(result["provisioned"])
+        self.assertTrue(result["remoteOk"])
+
+    def test_doctor_prefers_the_venv_for_the_optional_remote_module(self):
+        import tempfile
+        from unittest import mock
+
+        bootstrap = _load("bootstrap")
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = Path(tmp) / "venv"
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin" / "python").write_text("")
+            with mock.patch.object(bootstrap, "VENV_DIR", venv), \
+                    mock.patch.object(bootstrap, "_has_module",
+                                      side_effect=lambda m: m != "androidtvremote2"), \
+                    mock.patch.object(bootstrap, "_venv_has_modules",
+                                      side_effect=lambda _p, modules=None: True), \
+                    mock.patch.object(bootstrap, "_capture_backend",
+                                      return_value="wf-recorder"):
+                report = bootstrap.doctor()
+        self.assertEqual(report["python"], str(venv / "bin" / "python"))
+        self.assertTrue(report["remoteOk"])
+        self.assertEqual(report["missingRemote"], [])
+        # A healthy python side must not be gated by the optional module.
+        self.assertTrue(report["ok"])
+
     def test_provision_reports_failure_instead_of_raising(self):
         import tempfile
         from unittest import mock
