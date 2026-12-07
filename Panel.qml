@@ -101,6 +101,7 @@ Panel {
   readonly property var devices: service ? service.devices : []
   readonly property bool discovering: service ? service.discovering : false
   readonly property var doctor: service ? service.doctor : ({})
+  readonly property bool doctorReady: service ? service.doctorReady === true : false
   readonly property string lastError: service ? service.lastError : ""
   readonly property bool depsOk: doctor.ok === true
   readonly property var activeSession: service ? service.activeSession : null
@@ -1723,11 +1724,13 @@ Panel {
             Text {
               textFormat: Text.PlainText
               width: parent.width
-              text: root.depsOk
-                ? "All dependencies present."
-                : (root.doctor.pythonOk === true
-                   ? "Capture tools are missing — see below."
-                   : "Python dependencies are missing — press Set up.")
+              text: !root.doctorReady
+                ? "Checking dependencies…"
+                : root.depsOk
+                  ? "All dependencies present."
+                  : (root.doctor.pythonOk === true
+                     ? "Capture tools are missing — see below."
+                     : "Python dependencies are missing — press Set up.")
               color: root.depsOk ? Qt.darker(root.foreground, 1.3) : Color.urgent
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -1737,7 +1740,7 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              visible: root.doctor.missingBinaries && root.doctor.missingBinaries.length > 0
+              visible: root.doctorReady && (root.doctor.missingBinaries || []).length > 0
               width: parent.width
               text: "Missing tools: " + (root.doctor.missingBinaries || []).join(", ")
               color: Color.urgent
@@ -1748,7 +1751,7 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              visible: root.doctor.missingPython && root.doctor.missingPython.length > 0
+              visible: root.doctorReady && (root.doctor.missingPython || []).length > 0
               width: parent.width
               text: "Missing Python modules: " + (root.doctor.missingPython || []).join(", ")
               color: Color.urgent
@@ -1759,7 +1762,7 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              visible: root.doctor.venv !== ""
+              visible: root.doctorReady && root.doctor.venv !== ""
               width: parent.width
               text: "Private venv: " + (root.doctor.venvReady ? "ready" : (root.doctor.venvExists ? "present (incomplete)" : "not created"))
               color: Qt.darker(root.foreground, 1.4)
@@ -1770,7 +1773,7 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              visible: root.doctor.fastPath !== ""
+              visible: root.doctorReady && root.doctor.fastPath !== ""
               width: parent.width
               text: "Fast path (optional, root): " + root.doctor.fastPath
               color: Qt.darker(root.foreground, 1.4)
@@ -1781,7 +1784,7 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              visible: root.doctor.firewallRule !== ""
+              visible: root.doctorReady && root.doctor.firewallRule !== ""
               width: parent.width
               text: "Stream port " + root.doctor.streamPort + " must be reachable. If blocked: " + root.doctor.firewallRule
               color: Qt.darker(root.foreground, 1.4)

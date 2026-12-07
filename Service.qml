@@ -41,6 +41,10 @@ Item {
   property var devices: []
   property bool discovering: false
   property var doctor: ({})
+  // False until doctorProc has delivered a parsed report; the panel gates the
+  // DOCTOR section on this so a not-yet-answered doctor never renders as
+  // "undefined" (undefined assigned to `visible` makes QML fall back to true).
+  property bool doctorReady: false
   property string lastError: ""
   // Active virtual-monitor session (single source of truth: session.py).
   property var activeSession: null
@@ -248,6 +252,7 @@ Item {
   }
 
   function runDoctor() {
+    doctorReady = false
     if (!doctorProc.running) doctorProc.running = true
   }
 
@@ -716,6 +721,7 @@ Item {
       onStreamFinished: {
         var d = Model.parseDoctor(text)
         root.doctor = d
+        root.doctorReady = true
         if (d.python) root.pythonPath = d.python
         root.ready = true
         if (d.pythonOk) {
