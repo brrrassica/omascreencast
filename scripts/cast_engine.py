@@ -813,7 +813,7 @@ def capture_command(
 def _select_cast(casts, device_uuid: str, host: str):
     for cast in casts:
         info = cast.cast_info
-        if device_uuid and getattr(info, "uuid", None) == device_uuid:
+        if device_uuid and str(getattr(info, "uuid", "") or "") == str(device_uuid):
             return cast
         if host and info.host == host:
             return cast
@@ -1478,7 +1478,8 @@ def cmd_stream(args: argparse.Namespace) -> int:
 
     if not args.device and not args.host:
         emit({"type": "phase", "phase": "error", "detail": "one of --device or --host is required"})
-        session_state.mark_stopped()
+        # #94/#98: keep the session record in agreement with the terminal event.
+        session_state.mark_stopped("error")
         return 1
 
     try:
@@ -1486,7 +1487,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
     except ImportError as exc:
         log.error("pychromecast unavailable: %s", exc)
         emit({"type": "phase", "phase": "error", "detail": f"pychromecast not available: {exc}"})
-        session_state.mark_stopped()
+        session_state.mark_stopped("error")
         return 1
 
     emit({"type": "phase", "phase": "starting", "detail": "preparing pipeline"})
