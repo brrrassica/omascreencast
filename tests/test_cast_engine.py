@@ -685,5 +685,83 @@ class CastRemoteCommandTest(unittest.TestCase):
         self.assertEqual(emitted[0]["reason"], "receiver_unreachable")
 
 
+class StreamEarlyFailureTerminalPhaseTest(unittest.TestCase):
+    """#117: early cmd_stream failures must record an errored session (#94)."""
+
+    def setUp(self):
+        self.cast = _load()
+
+    def _args(self, **overrides):
+        values = dict(
+            debug=False, device="", host="", output="HEADLESS-1",
+            codec="auto", fps=30, bitrate="6M", port=7236,
+            render_node="auto", backend="auto", experimental_av1=False,
+            gop=0, part_dur=1.0, seg_parts=5, list_parts=10,
+            keep_segments=10, no_ll=False, duration=0.0,
+        )
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def _run(self, args):
+        emitted = []
+        with mock.patch.object(self.cast, "setup_logging", return_value=mock.Mock()), \
+                mock.patch.object(self.cast.session_state,
+                                  "mark_stopped") as mark_stopped, \
+                mock.patch.object(self.cast, "emit", side_effect=emitted.append):
+            code = self.cast.cmd_stream(args)
+        return code, mark_stopped, emitted
+
+    def test_missing_device_and_host_marks_stopped_error(self):
+        code, mark_stopped, emitted = self._run(self._args())
+
+        self.assertEqual(code, 1)
+        mark_stopped.assert_called_once_with("error")
+        self.assertTrue(any(e.get("phase") == "error" for e in emitted))
+
+    def test_missing_pychromecast_marks_stopped_error(self):
+        emitted = []
+        with mock.patch.object(self.cast, "setup_logging", return_value=mock.Mock()), \
+                mock.patch.dict(sys.modules, {"pychromecast": None}), \
+                mock.patch.object(self.cast.session_state,
+                                  "mark_stopped") as mark_stopped, \
+                mock.patch.object(self.cast, "emit", side_effect=emitted.append):
+            code = self.cast.cmd_stream(self._args(device="device-uuid"))
+
+        self.assertEqual(code, 1)
+        mark_stopped.assert_called_once_with("error")
+        self.assertTrue(any(e.get("phase") == "error" for e in emitted))
+
+
+class SelectCastTest(unittest.TestCase):
+    """#115: pychromecast exposes uuid.UUID; compare it against the id string."""
+
+    def setUp(self):
+        self.cast = _load()
+
+    def _cast(self, uuid):
+        cast = mock.Mock()
+        cast.cast_info.uuid = uuid
+        return cast
+
+    def test_matches_uuid_object_against_device_id_string(self):
+        import uuid as uuid_mod
+        cast = self._cast(uuid_mod.UUID("12345678-1234-5678-1234-567812345678"))
+
+        self.assertIs(self.cast._select_cast(
+            [cast], "12345678-1234-5678-1234-567812345678", ""), cast)
+
+    def test_matches_uuid_string_against_device_id_string(self):
+        cast = self._cast("12345678-1234-5678-1234-567812345678")
+
+        self.assertIs(self.cast._select_cast(
+            [cast], "12345678-1234-5678-1234-567812345678", ""), cast)
+
+    def test_no_match_returns_none(self):
+        cast = self._cast("ffffffff-ffff-ffff-ffff-ffffffffffff")
+
+        self.assertIsNone(self.cast._select_cast(
+            [cast], "12345678-1234-5678-1234-567812345678", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
