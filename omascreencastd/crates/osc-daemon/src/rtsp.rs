@@ -73,6 +73,17 @@ type CaptureSpawner = fn(Pipeline) -> io::Result<JoinHandle<()>>;
 /// How many captured frames may wait for the encoder before capture drops one.
 const FRAME_QUEUE: usize = 2;
 
+/// One captured frame on its way to the encoder.
+///
+/// The capture timestamp travels with the pixels: the RTP timestamp must be
+/// taken at capture, never at send (plan §2.4), and dropping the timestamp in
+/// the channel would silently turn it into a send-time stamp.
+#[derive(Debug, Clone)]
+struct CapturedFrame {
+    captured_at: Duration,
+    data: Vec<u8>,
+}
+
 /// RTP packet size ceiling, leaving room for IP/UDP headers inside a 1500-byte
 /// Ethernet MTU.
 const RTP_MTU: usize = 1400;
@@ -481,7 +492,7 @@ fn capture_loop(pipeline: Pipeline) {
         return;
     }
 
-    let (sender, receiver) = sync_channel::<Vec<u8>>(FRAME_QUEUE);
+    let (sender, receiver) = sync_channel::<CapturedFrame>(FRAME_QUEUE);
     let encoder_pipeline = pipeline.clone();
     let encoder_thread = thread::Builder::new()
         .name(String::from("osc-encode"))
@@ -491,9 +502,11 @@ fn capture_loop(pipeline: Pipeline) {
     while !pipeline.stop.load(Ordering::SeqCst) {
         match capture.next_frame() {
             Ok(Some(meta)) => {
-                let data = capture.frame_data().to_vec();
-                let _ = meta;
-                match sender.try_send(data) {
+                let frame = CapturedFrame {
+                    captured_at: meta.captured_at,
+                    data: capture.frame_data().to_vec(),
+                };
+                match sender.try_send(frame) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => {
                         dropped = dropped.wrapping_add(1);
@@ -529,7 +542,7 @@ fn capture_loop(pipeline: Pipeline) {
 }
 
 /// Encode frames from `receiver`, packetise them, and pace them onto the wire.
-fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<Vec<u8>>) {
+fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedFrame>) {
     let config = EncoderConfig {
         width: pipeline.width,
         height: pipeline.height,
@@ -556,7 +569,7 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<Vec<u8>>)
         if pipeline.stop.load(Ordering::SeqCst) {
             break;
         }
-        if let Err(error) = encoder.write_frame(&frame) {
+        if let Err(error) = encoder.write_frame(&frame.data) {
             pipeline.hub.emit(&IpcEvent::session_phase(
                 &pipeline.output,
                 phase::ERROR,
@@ -566,7 +579,9 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<Vec<u8>>)
         }
         match encoder.next_access_unit() {
             Ok(Some(nal)) => {
-                let timestamp = timestamp_90k(start.elapsed());
+                // Stamp at capture: the timestamp comes from the frame that
+                // produced this access unit, not from when it was read.
+                let timestamp = timestamp_90k(frame.captured_at);
                 let keyframe = contains_idr(&nal);
                 let packets = packetizer.packetize(
                     EncodedFrame {
