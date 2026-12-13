@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::{Capture, FrameMeta};
+use crate::{Capture, FrameFormat, FrameMeta};
 
 /// Why the test-pattern backend could not run.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -42,6 +42,7 @@ pub struct TestPattern {
     started: Option<Instant>,
     next_deadline: Duration,
     frame_index: u64,
+    buffer: Vec<u8>,
 }
 
 impl TestPattern {
@@ -65,6 +66,7 @@ impl TestPattern {
             started: None,
             next_deadline: Duration::ZERO,
             frame_index: 0,
+            buffer: Vec::new(),
         })
     }
 
@@ -80,7 +82,7 @@ impl TestPattern {
         self.frame_index
     }
 
-    /// Render the current frame as a packed RGB buffer.
+    /// Render the current frame as a packed BGRA buffer.
     ///
     /// The pattern shifts by one pixel per frame, so a decoder that is dropping
     /// or stalling frames is visible as a jump rather than a smooth scroll.
@@ -88,14 +90,15 @@ impl TestPattern {
     pub fn render(&self) -> Vec<u8> {
         let width = self.width as usize;
         let height = self.height as usize;
-        let mut buffer = vec![0u8; width * height * 3];
+        let mut buffer = vec![0u8; width * height * 4];
         let phase = (self.frame_index % 256) as usize;
         for y in 0..height {
             for x in 0..width {
-                let index = (y * width + x) * 3;
+                let index = (y * width + x) * 4;
                 buffer[index] = ((x + phase) % 256) as u8;
                 buffer[index + 1] = ((y + phase) % 256) as u8;
                 buffer[index + 2] = (phase % 256) as u8;
+                buffer[index + 3] = 0xFF;
             }
         }
         buffer
@@ -127,15 +130,23 @@ impl Capture for TestPattern {
         let captured_at = started.elapsed();
         self.next_deadline += self.interval;
         self.frame_index += 1;
+        self.buffer = self.render();
         Ok(Some(FrameMeta {
             captured_at,
             width: self.width,
             height: self.height,
+            stride: self.width as usize * 4,
+            format: FrameFormat::Bgra,
         }))
+    }
+
+    fn frame_data(&self) -> &[u8] {
+        &self.buffer
     }
 
     fn stop(&mut self) -> Result<(), Self::Error> {
         self.started = None;
+        self.buffer.clear();
         Ok(())
     }
 }
@@ -191,9 +202,9 @@ mod tests {
     }
 
     #[test]
-    fn render_produces_a_packed_rgb_buffer() {
+    fn render_produces_a_packed_bgra_buffer() {
         let pattern = TestPattern::new(4, 3, 60).unwrap();
-        assert_eq!(pattern.render().len(), 4 * 3 * 3);
+        assert_eq!(pattern.render().len(), 4 * 3 * 4);
     }
 
     #[test]
@@ -204,6 +215,15 @@ mod tests {
         pattern.next_frame().unwrap();
         let second = pattern.render();
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn the_frame_buffer_is_exposed_after_capture() {
+        let mut pattern = TestPattern::new(4, 3, 1000).unwrap();
+        pattern.start().unwrap();
+        assert!(pattern.frame_data().is_empty());
+        pattern.next_frame().unwrap();
+        assert_eq!(pattern.frame_data().len(), 4 * 3 * 4);
     }
 
     #[test]
