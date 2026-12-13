@@ -205,8 +205,10 @@ Panel {
     var sections = []
     if (confirmDisconnect) sections.push("confirm")
     if (trialActive) sections.push("trial")
-    sections.push("devices")
-    if (remoteOpen) sections.push("remote")
+    if (root.transport === "chromecast") {
+      sections.push("devices")
+      if (remoteOpen) sections.push("remote")
+    }
     return sections
   }
 
@@ -1235,11 +1237,12 @@ Panel {
           }
 
           // ---------- Chromecast devices ----------
-          PanelSeparator { foreground: root.foreground }
+          PanelSeparator { foreground: root.foreground; visible: root.transport === "chromecast" }
 
           Column {
             width: parent.width
             spacing: Style.space(10)
+            visible: root.transport === "chromecast"
 
             Item {
               width: parent.width
@@ -1574,7 +1577,7 @@ Panel {
           Column {
             width: parent.width
             spacing: Style.space(10)
-            visible: root.remoteOpen
+            visible: root.remoteOpen && root.transport === "chromecast"
 
             PanelSeparator { foreground: root.foreground }
 
@@ -1674,11 +1677,12 @@ Panel {
           }
 
           // ---------- Manual IP ----------
-          PanelSeparator { foreground: root.foreground }
+          PanelSeparator { foreground: root.foreground; visible: root.transport === "chromecast" }
 
           Column {
             width: parent.width
             spacing: Style.space(8)
+            visible: root.transport === "chromecast"
 
             PanelSectionHeader {
               text: "MANUAL IP"
@@ -1994,6 +1998,8 @@ Panel {
 
                 Button {
                   id: doctorSetup
+                  // M4-T8: the GameStream path needs no Python provisioning.
+                  visible: root.transport === "chromecast"
                   text: root.provisioning ? "Setting up…" : "Set up"
                   iconText: "󰏗"
                   bordered: true
