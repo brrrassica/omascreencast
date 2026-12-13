@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use crate::annexb::AnnexBSplitter;
+use crate::annexb::{AccessUnitAssembler, AnnexBSplitter};
 use crate::{EncodeError, Encoder, EncoderConfig};
 
 /// The `ffmpeg` child encoder.
@@ -20,6 +20,7 @@ pub struct FfmpegChild {
     stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
     splitter: AnnexBSplitter,
+    assembler: AccessUnitAssembler,
     config: Option<EncoderConfig>,
 }
 
@@ -117,12 +118,20 @@ impl Encoder for FfmpegChild {
         let stdout = self.stdout.as_mut().ok_or(EncodeError::NotStarted)?;
         loop {
             if let Some(nal) = self.splitter.next_nal() {
-                return Ok(Some(nal));
+                if let Some(access_unit) = self.assembler.push(&nal) {
+                    return Ok(Some(access_unit));
+                }
+                continue;
             }
             let mut chunk = [0u8; 64 * 1024];
             let read = stdout.read(&mut chunk).map_err(EncodeError::Io)?;
             if read == 0 {
-                return Ok(self.splitter.flush());
+                if let Some(tail) = self.splitter.flush()
+                    && let Some(access_unit) = self.assembler.push(&tail)
+                {
+                    return Ok(Some(access_unit));
+                }
+                return Ok(self.assembler.flush());
             }
             self.splitter.push(&chunk[..read]);
         }

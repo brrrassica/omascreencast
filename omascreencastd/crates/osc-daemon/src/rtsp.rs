@@ -29,15 +29,20 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gs_capture::{Capture, TestPattern};
+use gs_capture::{Capture, WaylandShm};
+use gs_encode::{
+    Encoder, EncoderConfig, FfmpegChild, PixelFormat, annexb::contains_idr, default_vaapi_device,
+};
 use gs_http::SessionController as _;
 use gs_proto::ipc::{IpcEvent, phase};
 use gs_rtsp::message::parse_request;
 use gs_rtsp::sdp::VideoSdp;
 use gs_rtsp::{Method, Response, RtspError as MessageError};
+use gs_stream::{EncodedFrame, Pacer, VideoPacketizer, timestamp_90k};
 
 use crate::ipc::IpcHub;
 use crate::session::SessionManager;
@@ -48,9 +53,32 @@ pub const IO_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long the accept loop sleeps between polls while shutting down.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// One PLAY capture run: everything the pipeline thread needs, owned so it can
+/// outlive the RTSP connection object.
+#[derive(Debug, Clone)]
+struct Pipeline {
+    hub: Arc<IpcHub>,
+    output: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    video: Arc<UdpSocket>,
+    client: Option<SocketAddr>,
+    stop: Arc<AtomicBool>,
+}
+
 /// Injection point for the PLAY capture thread, so a spawn failure is testable.
-type CaptureSpawner =
-    fn(Arc<IpcHub>, String, u32, u32, u32, Arc<AtomicBool>) -> io::Result<JoinHandle<()>>;
+type CaptureSpawner = fn(Pipeline) -> io::Result<JoinHandle<()>>;
+
+/// How many captured frames may wait for the encoder before capture drops one.
+const FRAME_QUEUE: usize = 2;
+
+/// RTP packet size ceiling, leaving room for IP/UDP headers inside a 1500-byte
+/// Ethernet MTU.
+const RTP_MTU: usize = 1400;
+
+/// RTP synchronisation source for this host's video stream.
+const VIDEO_SSRC: u32 = 0x4F4D_4153; // "OMAS"
 
 /// Why the RTSP listener could not start or stop.
 #[derive(Debug, thiserror::Error)]
@@ -95,7 +123,7 @@ impl RtspServer {
             let shutdown = Arc::clone(&shutdown);
             thread::Builder::new()
                 .name(String::from("osc-rtsp"))
-                .spawn(move || accept_loop(listener, sessions, hub, shutdown))?
+                .spawn(move || accept_loop(listener, sessions, hub, shutdown, bind))?
         };
         Ok(Self {
             address,
@@ -132,6 +160,7 @@ fn accept_loop(
     sessions: Arc<SessionManager>,
     hub: IpcHub,
     shutdown: Arc<AtomicBool>,
+    bind: Ipv4Addr,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -141,7 +170,7 @@ fn accept_loop(
                 let shutdown = Arc::clone(&shutdown);
                 let _ = thread::Builder::new()
                     .name(String::from("osc-rtsp-conn"))
-                    .spawn(move || serve_connection(stream, sessions, hub, shutdown));
+                    .spawn(move || serve_connection(stream, sessions, hub, shutdown, bind));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(POLL_INTERVAL);
@@ -155,7 +184,13 @@ fn accept_loop(
 struct Connection {
     sessions: Arc<SessionManager>,
     hub: IpcHub,
-    video_socket: Option<UdpSocket>,
+    video_socket: Option<Arc<UdpSocket>>,
+    /// Where the client asked for RTP, learned from `SETUP` and the RTSP peer.
+    client_video_addr: Option<SocketAddr>,
+    /// The RTSP peer, used to complete the client's RTP address.
+    peer: Option<SocketAddr>,
+    /// The default-route interface every socket binds to (D16).
+    bind: Ipv4Addr,
     stop_capture: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
 }
@@ -166,6 +201,9 @@ impl Connection {
             sessions,
             hub,
             video_socket: None,
+            client_video_addr: None,
+            peer: None,
+            bind: Ipv4Addr::UNSPECIFIED,
             stop_capture: Arc::new(AtomicBool::new(false)),
             capture_thread: None,
         }
@@ -186,10 +224,12 @@ fn serve_connection(
     sessions: Arc<SessionManager>,
     hub: IpcHub,
     shutdown: Arc<AtomicBool>,
+    bind: Ipv4Addr,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    serve_stream(&mut stream, sessions, hub, shutdown);
+    let peer = stream.peer_addr().ok();
+    serve_stream(&mut stream, sessions, hub, shutdown, peer, bind);
 }
 
 /// The connection loop over anything readable and writable, so a broken stream
@@ -199,8 +239,12 @@ fn serve_stream(
     sessions: Arc<SessionManager>,
     hub: IpcHub,
     shutdown: Arc<AtomicBool>,
+    peer: Option<SocketAddr>,
+    bind: Ipv4Addr,
 ) {
     let mut connection = Connection::new(sessions, hub);
+    connection.peer = peer;
+    connection.bind = bind;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
 
@@ -304,10 +348,10 @@ fn setup(
     wrap: impl FnOnce(Response) -> Response,
 ) -> Response {
     if connection.video_socket.is_none() {
-        match UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))) {
+        match UdpSocket::bind(SocketAddr::from((connection.bind, 0))) {
             Ok(socket) => {
                 let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
-                connection.video_socket = Some(socket);
+                connection.video_socket = Some(Arc::new(socket));
             }
             Err(error) => {
                 tracing::warn!(%error, "could not bind the video UDP socket");
@@ -321,6 +365,11 @@ fn setup(
         .and_then(|socket| socket.local_addr().ok())
         .map_or(0, |address| address.port());
     let client_port = parse_client_port(request.headers.get("transport"));
+    if let (Some(peer), Some(client_port)) = (connection.peer, client_port.as_deref())
+        && let Some(rtp_port) = parse_rtp_port(client_port)
+    {
+        connection.client_video_addr = Some(SocketAddr::new(peer.ip(), rtp_port));
+    }
     let mut transport = format!("RTP/AVP/UDP;unicast;server_port={port}");
     if let Some(client_port) = &client_port {
         transport.push_str(";client_port=");
@@ -332,17 +381,10 @@ fn setup(
     wrap(response)
 }
 
-fn spawn_capture(
-    hub: Arc<IpcHub>,
-    output: String,
-    width: u32,
-    height: u32,
-    fps: u32,
-    stop: Arc<AtomicBool>,
-) -> io::Result<JoinHandle<()>> {
+fn spawn_capture(pipeline: Pipeline) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name(String::from("osc-capture"))
-        .spawn(move || capture_loop(&hub, &output, width, height, fps, &stop))
+        .spawn(move || capture_loop(pipeline))
 }
 
 fn play(connection: &mut Connection, wrap: impl Fn(Response) -> Response) -> Response {
@@ -358,22 +400,23 @@ fn play_with(
         return Response::new(404, "Not Found");
     };
     if connection.capture_thread.is_none() {
+        let Some(video) = connection.video_socket.as_ref().map(Arc::clone) else {
+            return wrap(Response::new(500, "Internal Server Error"));
+        };
         let stop = Arc::clone(&connection.stop_capture);
         let hub = Arc::new(connection.hub.clone());
         let output = active.output.clone();
-        let (width, height, fps) = (
-            u32::from(active.mode.width),
-            u32::from(active.mode.height),
-            u32::from(active.mode.fps),
-        );
-        match spawn(
-            Arc::clone(&hub),
-            output.clone(),
-            width,
-            height,
-            fps,
-            Arc::clone(&stop),
-        ) {
+        let pipeline = Pipeline {
+            hub: Arc::clone(&hub),
+            output: output.clone(),
+            width: u32::from(active.mode.width),
+            height: u32::from(active.mode.height),
+            fps: u32::from(active.mode.fps),
+            video,
+            client: connection.client_video_addr,
+            stop,
+        };
+        match spawn(pipeline) {
             Ok(thread) => {
                 connection.capture_thread = Some(thread);
                 hub.emit(&IpcEvent::session_phase(
@@ -400,59 +443,164 @@ fn play_with(
     wrap(response)
 }
 
-/// Pace the test pattern at the requested rate and drop frames until the RTP
-/// packetiser (M3-T6) exists.
+/// Capture the headless output, encode it, and send RTP until stopped.
 ///
-/// Dropping rather than buffering is the pipeline rule (§2.4): a queue would
-/// convert latency into memory, and there is no consumer to send to yet.
-fn capture_loop(hub: &IpcHub, output: &str, width: u32, height: u32, fps: u32, stop: &AtomicBool) {
-    // #110: a capture that never starts must not leave the client and the
-    // panel in a phantom CASTING state, so every start failure emits a
-    // terminal error phase before the thread exits.
-    let mut pattern = match TestPattern::new(width, height, fps) {
-        Ok(pattern) => pattern,
+/// The frame hand-off is a bounded channel: when the encoder is behind, the
+/// capture drops the frame instead of growing a queue (§2.4). The encoder
+/// thread owns the pacer and the UDP socket so capture never blocks on the
+/// network.
+fn capture_loop(pipeline: Pipeline) {
+    if pipeline.width == 0 || pipeline.height == 0 || pipeline.fps == 0 {
+        pipeline.hub.emit(&IpcEvent::session_phase(
+            &pipeline.output,
+            phase::ERROR,
+            Some(String::from(
+                "capture could not start: dimensions and framerate must be non-zero",
+            )),
+        ));
+        return;
+    }
+    let mut capture = match WaylandShm::connect(&pipeline.output) {
+        Ok(capture) => capture,
         Err(error) => {
-            tracing::warn!(%error, "test-pattern capture could not start");
-            hub.emit(&IpcEvent::session_phase(
-                output,
+            tracing::warn!(%error, "capture could not connect");
+            pipeline.hub.emit(&IpcEvent::session_phase(
+                &pipeline.output,
                 phase::ERROR,
-                Some(format!("test-pattern capture could not start: {error}")),
+                Some(format!("capture could not start: {error}")),
             ));
             return;
         }
     };
-    if let Err(error) = pattern.start() {
-        tracing::warn!(%error, "test-pattern capture could not start");
-        hub.emit(&IpcEvent::session_phase(
-            output,
+    if let Err(error) = capture.start() {
+        pipeline.hub.emit(&IpcEvent::session_phase(
+            &pipeline.output,
             phase::ERROR,
-            Some(format!("test-pattern capture could not start: {error}")),
+            Some(format!("capture could not start: {error}")),
         ));
         return;
     }
+
+    let (sender, receiver) = sync_channel::<Vec<u8>>(FRAME_QUEUE);
+    let encoder_pipeline = pipeline.clone();
+    let encoder_thread = thread::Builder::new()
+        .name(String::from("osc-encode"))
+        .spawn(move || encode_loop(encoder_pipeline, receiver));
+
     let mut dropped: u64 = 0;
-    while !stop.load(Ordering::SeqCst) {
-        match pattern.next_frame() {
-            Ok(Some(_frame)) => {
-                // No packetiser yet: the frame is paced and then dropped.
-                dropped = dropped.wrapping_add(1);
-                if dropped % u64::from(fps.max(1)) == 0 {
-                    tracing::debug!(module = "capture", dropped, "paced frames (RTP is M3)");
+    while !pipeline.stop.load(Ordering::SeqCst) {
+        match capture.next_frame() {
+            Ok(Some(meta)) => {
+                let data = capture.frame_data().to_vec();
+                let _ = meta;
+                match sender.try_send(data) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        dropped = dropped.wrapping_add(1);
+                        if dropped % u64::from(pipeline.fps.max(1)) == 0 {
+                            tracing::debug!(module = "capture", dropped, "encoder is behind; dropped frames");
+                        }
+                    }
+                    Err(TrySendError::Disconnected(_)) => break,
                 }
             }
             Ok(None) => break,
             Err(error) => {
-                tracing::warn!(%error, "test-pattern capture ended");
+                tracing::warn!(%error, "capture ended");
+                pipeline.hub.emit(&IpcEvent::session_phase(
+                    &pipeline.output,
+                    phase::ERROR,
+                    Some(format!("capture ended: {error}")),
+                ));
                 break;
             }
         }
     }
-    let _ = pattern.stop();
-    hub.emit(&IpcEvent::session_phase(
-        output,
+    drop(sender);
+    if let Ok(thread) = encoder_thread {
+        let _ = thread.join();
+    }
+    let _ = capture.stop();
+    pipeline.hub.emit(&IpcEvent::session_phase(
+        &pipeline.output,
         phase::DISCONNECTED,
         Some(String::from("capture stopped")),
     ));
+}
+
+/// Encode frames from `receiver`, packetise them, and pace them onto the wire.
+fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<Vec<u8>>) {
+    let config = EncoderConfig {
+        width: pipeline.width,
+        height: pipeline.height,
+        fps: pipeline.fps,
+        bitrate_kbps: gs_encode::EncodeProfile::default_gamestream().bitrate_kbps,
+        gop_frames: u16::try_from(pipeline.fps).unwrap_or(60),
+        vaapi_device: default_vaapi_device(),
+        pixel_format: PixelFormat::Bgra,
+    };
+    let mut encoder = FfmpegChild::new();
+    if let Err(error) = encoder.start(&config) {
+        pipeline.hub.emit(&IpcEvent::session_phase(
+            &pipeline.output,
+            phase::ERROR,
+            Some(format!("encoder could not start: {error}")),
+        ));
+        return;
+    }
+    let mut pacer = Pacer::new(config.bitrate_kbps, 20, Duration::ZERO);
+    let mut packetizer = VideoPacketizer::new(VIDEO_SSRC, RTP_MTU);
+    let start = Instant::now();
+    let mut frame_index: u32 = 0;
+    while let Ok(frame) = receiver.recv() {
+        if pipeline.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Err(error) = encoder.write_frame(&frame) {
+            pipeline.hub.emit(&IpcEvent::session_phase(
+                &pipeline.output,
+                phase::ERROR,
+                Some(format!("encoder stopped: {error}")),
+            ));
+            break;
+        }
+        match encoder.next_access_unit() {
+            Ok(Some(nal)) => {
+                let timestamp = timestamp_90k(start.elapsed());
+                let keyframe = contains_idr(&nal);
+                let packets = packetizer.packetize(
+                    EncodedFrame {
+                        frame_index,
+                        data: &nal,
+                        is_keyframe: keyframe,
+                    },
+                    timestamp,
+                );
+                frame_index = frame_index.wrapping_add(1);
+                for packet in packets {
+                    let delay = pacer.delay_for(packet.len(), start.elapsed());
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
+                    if let Some(client) = pipeline.client
+                        && let Err(error) = pipeline.video.send_to(&packet, client)
+                    {
+                        tracing::warn!(%error, "video RTP send failed");
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                pipeline.hub.emit(&IpcEvent::session_phase(
+                    &pipeline.output,
+                    phase::ERROR,
+                    Some(format!("encoder stopped: {error}")),
+                ));
+                break;
+            }
+        }
+    }
+    let _ = encoder.stop();
 }
 
 /// Extract the client RTP port from a `Transport` header.
@@ -466,6 +614,11 @@ fn parse_client_port(transport: Option<&str>) -> Option<String> {
         .split(';')
         .find_map(|part| part.trim().strip_prefix("client_port="))
         .map(|value| value.trim().to_owned())
+}
+
+/// The RTP half of a `client_port=NNNN-NNNN` pair.
+fn parse_rtp_port(client_port: &str) -> Option<u16> {
+    client_port.split('-').next()?.trim().parse().ok()
 }
 
 #[cfg(test)]
@@ -567,6 +720,11 @@ mod tests {
     fn play_starts_capture_and_teardown_stops_it() {
         let (sessions, mut connection) = connection();
         sessions.launch(&params()).unwrap();
+        let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
+        setup
+            .headers
+            .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5000-5001");
+        assert_eq!(handle_request(&mut connection, &setup).status, 200);
         let play = gs_rtsp::Request::new(Method::Play, "rtsp://host");
         let response = handle_request(&mut connection, &play);
         assert_eq!(response.status, 200);
@@ -590,11 +748,13 @@ mod tests {
         ));
         sessions.launch(&params()).unwrap();
         let mut connection = Connection::new(sessions, hub);
+        connection.video_socket =
+            Some(Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()));
 
         let response = play_with(
             &mut connection,
             |response| response,
-            |_, _, _, _, _, _| Err(io::Error::other("no threads")),
+            |_| Err(io::Error::other("no threads")),
         );
 
         assert_eq!(response.status, 500);
@@ -621,7 +781,16 @@ mod tests {
         let hub = IpcHub::new();
         let events = hub.subscribe();
         let stop = Arc::new(AtomicBool::new(false));
-        capture_loop(&hub, "HEADLESS-1", 0, 720, 30, &stop);
+        capture_loop(Pipeline {
+            hub: Arc::new(hub),
+            output: String::from("HEADLESS-1"),
+            width: 0,
+            height: 720,
+            fps: 30,
+            video: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            client: None,
+            stop,
+        });
         match events.try_recv().unwrap() {
             IpcEvent::Phase {
                 phase: event_phase,
@@ -664,6 +833,8 @@ mod tests {
             sessions,
             IpcHub::new(),
             Arc::new(AtomicBool::new(false)),
+            None,
+            Ipv4Addr::UNSPECIFIED,
         );
 
         // The capture thread started by PLAY must have been joined, not left
