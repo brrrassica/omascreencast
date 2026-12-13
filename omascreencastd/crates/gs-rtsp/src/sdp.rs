@@ -22,6 +22,12 @@ pub const H264_PAYLOAD_TYPE: u8 = 96;
 /// RTP clock rate for H.264, fixed by RFC 6184.
 pub const H264_CLOCK_RATE: u32 = 90_000;
 
+/// Payload type for Opus audio in the GameStream SDP.
+pub const OPUS_PAYLOAD_TYPE: u8 = 97;
+
+/// RTP clock rate for Opus, fixed by RFC 7587.
+pub const OPUS_CLOCK_RATE: u32 = 48_000;
+
 /// `profile-level-id` advertised for H.264.
 ///
 /// `42e02a` is constrained-baseline (profile `0x42`, constraint flags `0xe0`)
@@ -48,6 +54,8 @@ pub struct VideoSdp {
     pub profile_level_id: String,
     /// `packetization-mode` value.
     pub packetization_mode: u8,
+    /// Whether an Opus audio stream is advertised as `streamid=1`.
+    pub with_audio: bool,
 }
 
 impl VideoSdp {
@@ -60,7 +68,15 @@ impl VideoSdp {
             payload_type: H264_PAYLOAD_TYPE,
             profile_level_id: H264_PROFILE_LEVEL_ID.to_owned(),
             packetization_mode: H264_PACKETIZATION_MODE,
+            with_audio: false,
         }
+    }
+
+    /// Also advertise the Opus audio stream (`streamid=1`, M5-T3).
+    #[must_use]
+    pub fn with_audio(mut self) -> Self {
+        self.with_audio = true;
+        self
     }
 
     /// Render the SDP document, CRLF-terminated as the wire form requires.
@@ -85,6 +101,14 @@ impl VideoSdp {
             format!("a=x-omascreencast-mode:{mode}"),
             String::from("a=control:streamid=0"),
         ];
+        if self.with_audio {
+            lines.push(format!("m=audio 0 RTP/AVP {OPUS_PAYLOAD_TYPE}"));
+            lines.push(format!("a=rtpmap:{OPUS_PAYLOAD_TYPE} OPUS/{OPUS_CLOCK_RATE}/2"));
+            lines.push(format!(
+                "a=fmtp:{OPUS_PAYLOAD_TYPE} stereo=1;sprop-stereo=1"
+            ));
+            lines.push(String::from("a=control:streamid=1"));
+        }
         // SDP lines are CRLF-terminated; a trailing CRLF is part of the document.
         lines.push(String::new());
         lines.join("\r\n")
@@ -114,6 +138,16 @@ mod tests {
         ] {
             assert!(sdp.contains(required), "missing {required:?} in:\n{sdp}");
         }
+    }
+
+    #[test]
+    fn audio_is_advertised_only_when_requested() {
+        let video_only = VideoSdp::new("192.168.1.2", mode()).to_sdp();
+        assert!(!video_only.contains("m=audio"));
+        let with_audio = VideoSdp::new("192.168.1.2", mode()).with_audio().to_sdp();
+        assert!(with_audio.contains("m=audio 0 RTP/AVP 97\r\n"));
+        assert!(with_audio.contains("a=rtpmap:97 OPUS/48000/2\r\n"));
+        assert!(with_audio.contains("a=control:streamid=1\r\n"));
     }
 
     #[test]
