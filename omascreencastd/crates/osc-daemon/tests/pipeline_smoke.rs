@@ -46,15 +46,19 @@ fn capture_encode_packetize_reaches_udp() {
     let mut packetizer = VideoPacketizer::new(0x4F4D_4153, 1400);
 
     let mut sent = 0usize;
-    for frame_index in 0..5u32 {
+    let mut frame_index = 0u32;
+    let mut last_timestamp = 0u32;
+    for _ in 0..5 {
         let frame = capture.next_frame().expect("capture").expect("a frame");
         encoder
             .write_frame(capture.frame_data())
             .expect("write frame");
-        let access_unit = encoder
-            .next_access_unit()
-            .expect("read access unit")
-            .expect("an access unit");
+        last_timestamp = timestamp_90k(frame.captured_at);
+    }
+    // ffmpeg buffers until end of input, so close stdin and drain: reading
+    // before this would block forever on a low-latency but buffered encoder.
+    encoder.close_input();
+    while let Some(access_unit) = encoder.next_access_unit().expect("read access unit") {
         println!("frame {frame_index}: {} encoded bytes", access_unit.len());
         for packet in packetizer.packetize(
             EncodedFrame {
@@ -62,11 +66,12 @@ fn capture_encode_packetize_reaches_udp() {
                 data: &access_unit,
                 is_keyframe: frame_index == 0,
             },
-            timestamp_90k(frame.captured_at),
+            last_timestamp,
         ) {
             sender.send_to(&packet, destination).expect("send RTP");
             sent += 1;
         }
+        frame_index += 1;
     }
     encoder.stop().expect("stop ffmpeg");
     capture.stop().expect("stop capture");

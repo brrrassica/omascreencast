@@ -31,6 +31,15 @@ impl FfmpegChild {
         Self::default()
     }
 
+    /// Close the input pipe, asking `ffmpeg` to flush and exit.
+    ///
+    /// Reads after this return the remaining access units and then `None`, so a
+    /// consumer can drain without blocking forever on a child that buffers
+    /// until end of input.
+    pub fn close_input(&mut self) {
+        drop(self.stdin.take());
+    }
+
     /// The argument vector used to spawn `ffmpeg`, exposed for tests and for
     /// the doctor that reports what will run.
     #[must_use]
