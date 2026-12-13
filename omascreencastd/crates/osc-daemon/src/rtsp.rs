@@ -26,6 +26,7 @@
 //! M6-T10 makes `rtspenc` mandatory once the capture pins the derivation.
 
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,14 +36,17 @@ use std::time::{Duration, Instant};
 
 use gs_capture::{Capture, WaylandShm};
 use gs_encode::{
-    Encoder, EncoderConfig, FfmpegChild, PixelFormat, annexb::contains_idr, default_vaapi_device,
+    Encoder, EncoderConfig, FfmpegChild, OggOpusDemuxer, PixelFormat, annexb::contains_idr,
+    default_vaapi_device,
 };
 use gs_http::SessionController as _;
 use gs_proto::ipc::{IpcEvent, phase};
 use gs_rtsp::message::parse_request;
 use gs_rtsp::sdp::VideoSdp;
 use gs_rtsp::{Method, Response, RtspError as MessageError};
-use gs_stream::{EncodedFrame, Pacer, VideoPacketizer, timestamp_90k};
+use gs_stream::{
+    AudioPacketizer, EncodedFrame, Pacer, VideoPacketizer, timestamp_48k, timestamp_90k,
+};
 
 use crate::ipc::IpcHub;
 use crate::session::SessionManager;
@@ -65,6 +69,9 @@ struct Pipeline {
     video: Arc<UdpSocket>,
     client: Option<SocketAddr>,
     stop: Arc<AtomicBool>,
+    /// CLOCK_MONOTONIC at PLAY, shared with the audio thread so both RTP
+    /// timelines have the same origin.
+    session_start: Duration,
 }
 
 /// Injection point for the PLAY capture thread, so a spawn failure is testable.
@@ -90,6 +97,21 @@ const RTP_MTU: usize = 1400;
 
 /// RTP synchronisation source for this host's video stream.
 const VIDEO_SSRC: u32 = 0x4F4D_4153; // "OMAS"
+
+/// RTP synchronisation source for this host's audio stream.
+const AUDIO_SSRC: u32 = 0x4F4D_4154; // "OMAT"
+
+/// Opus frame duration produced by the audio child, in milliseconds.
+const AUDIO_FRAME_MS: u64 = 20;
+
+/// One audio run: the socket, the client, and the shared session clock.
+#[derive(Debug, Clone)]
+struct AudioPipeline {
+    socket: Arc<UdpSocket>,
+    client: SocketAddr,
+    stop: Arc<AtomicBool>,
+    session_start: Duration,
+}
 
 /// Why the RTSP listener could not start or stop.
 #[derive(Debug, thiserror::Error)]
@@ -198,6 +220,9 @@ struct Connection {
     video_socket: Option<Arc<UdpSocket>>,
     /// Where the client asked for RTP, learned from `SETUP` and the RTSP peer.
     client_video_addr: Option<SocketAddr>,
+    audio_socket: Option<Arc<UdpSocket>>,
+    client_audio_addr: Option<SocketAddr>,
+    audio_thread: Option<JoinHandle<()>>,
     /// The RTSP peer, used to complete the client's RTP address.
     peer: Option<SocketAddr>,
     /// The default-route interface every socket binds to (D16).
@@ -213,6 +238,9 @@ impl Connection {
             hub,
             video_socket: None,
             client_video_addr: None,
+            audio_socket: None,
+            client_audio_addr: None,
+            audio_thread: None,
             peer: None,
             bind: Ipv4Addr::UNSPECIFIED,
             stop_capture: Arc::new(AtomicBool::new(false)),
@@ -223,6 +251,9 @@ impl Connection {
     fn stop_capture(&mut self) {
         self.stop_capture.store(true, Ordering::SeqCst);
         if let Some(thread) = self.capture_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.audio_thread.take() {
             let _ = thread.join();
         }
         // A fresh flag is needed if PLAY comes again after TEARDOWN.
@@ -345,7 +376,9 @@ fn describe(connection: &Connection, wrap: impl FnOnce(Response) -> Response) ->
     // The `o=` origin host is informational; the client connects to the address
     // it already used, so a loopback placeholder is honest here and the mode is
     // what actually matters.
-    let sdp = VideoSdp::new("omascreencast", active.mode).to_sdp();
+    let sdp = VideoSdp::new("omascreencast", active.mode)
+        .with_audio()
+        .to_sdp();
     let mut response = Response::ok();
     response.headers.insert("Content-Type", "application/sdp");
     response.headers.insert("Content-Base", "rtsp://localhost/");
@@ -358,20 +391,27 @@ fn setup(
     request: &gs_rtsp::Request,
     wrap: impl FnOnce(Response) -> Response,
 ) -> Response {
-    if connection.video_socket.is_none() {
+    // Moonlight sets up each stream separately: streamid=0 is video and
+    // streamid=1 is audio, each with its own UDP port pair.
+    let is_audio = request.uri.contains("streamid=1");
+    let slot = if is_audio {
+        &mut connection.audio_socket
+    } else {
+        &mut connection.video_socket
+    };
+    if slot.is_none() {
         match UdpSocket::bind(SocketAddr::from((connection.bind, 0))) {
             Ok(socket) => {
                 let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
-                connection.video_socket = Some(Arc::new(socket));
+                *slot = Some(Arc::new(socket));
             }
             Err(error) => {
-                tracing::warn!(%error, "could not bind the video UDP socket");
+                tracing::warn!(%error, "could not bind a media UDP socket");
                 return Response::new(500, "Internal Server Error");
             }
         }
     }
-    let port = connection
-        .video_socket
+    let port = slot
         .as_ref()
         .and_then(|socket| socket.local_addr().ok())
         .map_or(0, |address| address.port());
@@ -379,7 +419,12 @@ fn setup(
     if let (Some(peer), Some(client_port)) = (connection.peer, client_port.as_deref())
         && let Some(rtp_port) = parse_rtp_port(client_port)
     {
-        connection.client_video_addr = Some(SocketAddr::new(peer.ip(), rtp_port));
+        let address = SocketAddr::new(peer.ip(), rtp_port);
+        if is_audio {
+            connection.client_audio_addr = Some(address);
+        } else {
+            connection.client_video_addr = Some(address);
+        }
     }
     let mut transport = format!("RTP/AVP/UDP;unicast;server_port={port}");
     if let Some(client_port) = &client_port {
@@ -417,6 +462,7 @@ fn play_with(
         let stop = Arc::clone(&connection.stop_capture);
         let hub = Arc::new(connection.hub.clone());
         let output = active.output.clone();
+        let session_start = monotonic_now();
         let pipeline = Pipeline {
             hub: Arc::clone(&hub),
             output: output.clone(),
@@ -425,11 +471,26 @@ fn play_with(
             fps: u32::from(active.mode.fps),
             video,
             client: connection.client_video_addr,
-            stop,
+            stop: Arc::clone(&stop),
+            session_start,
         };
         match spawn(pipeline) {
             Ok(thread) => {
                 connection.capture_thread = Some(thread);
+                if let (Some(socket), Some(client)) =
+                    (connection.audio_socket.as_ref(), connection.client_audio_addr)
+                {
+                    let audio = AudioPipeline {
+                        socket: Arc::clone(socket),
+                        client,
+                        stop: Arc::clone(&connection.stop_capture),
+                        session_start,
+                    };
+                    match spawn_audio(audio) {
+                        Ok(thread) => connection.audio_thread = Some(thread),
+                        Err(error) => tracing::warn!(%error, "audio thread could not be spawned"),
+                    }
+                }
                 hub.emit(&IpcEvent::session_phase(
                     &output,
                     phase::CASTING,
@@ -581,7 +642,8 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
             Ok(Some(nal)) => {
                 // Stamp at capture: the timestamp comes from the frame that
                 // produced this access unit, not from when it was read.
-                let timestamp = timestamp_90k(frame.captured_at);
+                let timestamp =
+                    timestamp_90k(frame.captured_at.saturating_sub(pipeline.session_start));
                 let keyframe = contains_idr(&nal);
                 let packets = packetizer.packetize(
                     EncodedFrame {
@@ -616,6 +678,172 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
         }
     }
     let _ = encoder.stop();
+}
+
+/// CLOCK_MONOTONIC, the clock `wlr-screencopy` timestamps frames with.
+fn monotonic_now() -> Duration {
+    nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
+        .map(|time| Duration::new(time.tv_sec() as u64, time.tv_nsec() as u32))
+        .unwrap_or_default()
+}
+
+fn spawn_audio(pipeline: AudioPipeline) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name(String::from("osc-audio"))
+        .spawn(move || audio_loop(pipeline))
+}
+
+/// Capture the default sink's monitor, encode Opus, and send RTP audio.
+///
+/// D15: the local sink is muted while streaming so the host and the TV do not
+/// both play, and the previous mute state is restored on exit.
+fn audio_loop(pipeline: AudioPipeline) {
+    use nix::poll::{PollFd, PollFlags, poll};
+
+    let monitor = default_monitor();
+    let was_muted = read_sink_muted().unwrap_or(false);
+    if !was_muted {
+        set_sink_muted(true);
+    }
+
+    let mut child = match spawn_audio_child(&monitor) {
+        Ok(child) => child,
+        Err(error) => {
+            tracing::warn!(%error, "audio capture could not start");
+            if !was_muted {
+                set_sink_muted(false);
+            }
+            return;
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        if !was_muted {
+            set_sink_muted(false);
+        }
+        return;
+    };
+    let mut reader = stdout;
+    let mut demuxer = OggOpusDemuxer::new();
+    let mut packetizer = AudioPacketizer::new(AUDIO_SSRC);
+    let mut next_timestamp: Option<Duration> = None;
+    let mut chunk = [0u8; 8192];
+
+    while !pipeline.stop.load(Ordering::SeqCst) {
+        let mut descriptors = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut descriptors, 50u16) {
+            Ok(0) => continue, // no audio for 50 ms: re-check the stop flag
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => demuxer.push(&chunk[..count]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+        while let Some(packet) = demuxer.next_packet() {
+            // Anchor the first packet near its capture time, then advance by
+            // the fixed frame duration: a counter cannot jitter the way
+            // read-time stamps would. The exact offset is M5-T4's job.
+            let timestamp = *next_timestamp.get_or_insert_with(|| {
+                monotonic_now()
+                    .saturating_sub(pipeline.session_start)
+                    .saturating_sub(Duration::from_millis(AUDIO_FRAME_MS))
+            });
+            next_timestamp = Some(timestamp + Duration::from_millis(AUDIO_FRAME_MS));
+            let rtp = packetizer.packetize(&packet, timestamp_48k(timestamp));
+            if let Err(error) = pipeline.socket.send_to(&rtp, pipeline.client) {
+                tracing::warn!(%error, "audio RTP send failed");
+            }
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    if !was_muted {
+        set_sink_muted(false);
+    }
+}
+
+/// The monitor source of the default sink.
+fn default_monitor() -> String {
+    let sink = std::process::Command::new("pactl")
+        .args(["get-default-sink"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    match sink {
+        Some(sink) => format!("{sink}.monitor"),
+        None => String::from("default"),
+    }
+}
+
+/// Spawn the PCM-to-Opus-to-Ogg child.
+fn spawn_audio_child(monitor: &str) -> io::Result<std::process::Child> {
+    std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "pulse",
+            "-i",
+            monitor,
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "128k",
+            "-frame_duration",
+            "20",
+            "-page_duration",
+            "20000",
+            "-f",
+            "ogg",
+            "-",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+}
+
+/// Whether `wpctl get-volume` output says the default sink is muted.
+fn parse_sink_muted(text: &str) -> bool {
+    text.contains("[MUTED]")
+}
+
+fn read_sink_muted() -> Option<bool> {
+    let output = std::process::Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()?;
+    Some(parse_sink_muted(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn set_sink_muted(muted: bool) {
+    let _ = std::process::Command::new("wpctl")
+        .args([
+            "set-mute",
+            "@DEFAULT_AUDIO_SINK@",
+            if muted { "1" } else { "0" },
+        ])
+        .status();
 }
 
 /// Extract the client RTP port from a `Transport` header.
@@ -809,6 +1037,7 @@ mod tests {
             video: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
             client: None,
             stop,
+            session_start: Duration::ZERO,
         });
         match events.try_recv().unwrap() {
             IpcEvent::Phase {
@@ -859,6 +1088,33 @@ mod tests {
         // The capture thread started by PLAY must have been joined, not left
         // pacing frames against a dead connection.
         assert!(connection.capture_thread.is_none());
+    }
+
+    #[test]
+    fn sink_mute_state_is_read_from_wpctl() {
+        assert!(parse_sink_muted("Volume: 0.50 [MUTED]"));
+        assert!(!parse_sink_muted("Volume: 0.50"));
+    }
+
+    #[test]
+    fn audio_setup_binds_a_second_socket() {
+        let (sessions, mut connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let mut video = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
+        video
+            .headers
+            .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5000-5001");
+        assert_eq!(handle_request(&mut connection, &video).status, 200);
+        let mut audio = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=1");
+        audio
+            .headers
+            .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5010-5011");
+        assert_eq!(handle_request(&mut connection, &audio).status, 200);
+        assert!(connection.audio_socket.is_some());
+        assert_ne!(
+            connection.video_socket.as_ref().unwrap().local_addr().unwrap().port(),
+            connection.audio_socket.as_ref().unwrap().local_addr().unwrap().port()
+        );
     }
 
     #[test]
