@@ -11,6 +11,7 @@
 pub mod control;
 pub mod ipc;
 pub mod output;
+pub mod ports;
 pub mod rtsp;
 pub mod session;
 
@@ -18,6 +19,7 @@ pub use control::{ControlError, ControlServer, control_path, control_path_for, s
 pub use gs_http::{DaemonState, DiscoveryServer, HttpServer, ServerConfig};
 pub use ipc::{IpcError, IpcHub, IpcServer, socket_path, socket_path_for};
 pub use output::{HyprlandOutput, OutputError, OutputManager};
+pub use ports::{PortConflict, PortProblem, PortSpec, Transport, check_ports, gamestream_ports};
 pub use rtsp::{RtspServer, RtspServerError};
 pub use session::{ActiveSession, SessionManager};
 

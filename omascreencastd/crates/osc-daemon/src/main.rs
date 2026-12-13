@@ -54,9 +54,11 @@ enum Command {
     Identity,
     /// Run the HTTPS, IPC, and control listeners (M1-T5..T10).
     Serve {
-        /// Address to bind the HTTPS listener to.
-        #[arg(long, default_value = "0.0.0.0")]
-        bind: Ipv4Addr,
+        /// Address to bind every listener to. Defaults to the address on the
+        /// interface carrying the default route (D16); `0.0.0.0` is accepted
+        /// only as an explicit opt-in to exposing every interface.
+        #[arg(long)]
+        bind: Option<Ipv4Addr>,
         /// HTTPS port; `0` asks the OS for an ephemeral port.
         #[arg(long, default_value_t = gs_proto::DEFAULT_HTTPS_PORT)]
         https_port: u16,
@@ -112,7 +114,7 @@ fn main() {
         Command::Pair { pin, id } => pair(pin.as_deref(), id.as_deref()),
         // Not yet implemented; keep the failure explicit rather than silently
         // exiting 0, so a half-built daemon is never mistaken for a working one.
-        Command::Doctor => Err(Box::new(NotYetImplemented) as Box<dyn std::error::Error>),
+        Command::Doctor => doctor(&cli),
     };
 
     if let Err(error) = result {
@@ -137,12 +139,36 @@ fn identity(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 #[allow(clippy::too_many_arguments)]
 fn serve(
     cli: &Cli,
-    bind: Ipv4Addr,
+    bind: Option<Ipv4Addr>,
     https_port: u16,
     http_port: u16,
     rtsp_port: u16,
     mac: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let local_ip = gs_http::local_ipv4();
+    let bind = bind.unwrap_or(local_ip);
+    if bind.is_unspecified() {
+        eprintln!(
+            "omascreencastd: warning: binding every interface exposes the host beyond the \
+             default-route interface (D16); pairing is still required"
+        );
+    }
+    // M6-T6: check the whole inbound set before starting anything, so an
+    // occupied port is one exact message instead of half a server.
+    let specs = osc_daemon::gamestream_ports(
+        https_port,
+        http_port,
+        rtsp_port,
+        gs_proto::DEFAULT_CONTROL_PORT,
+        gs_proto::DEFAULT_VIDEO_PORT,
+    );
+    let conflicts = osc_daemon::check_ports(bind, &specs);
+    if !conflicts.is_empty() {
+        for conflict in &conflicts {
+            eprintln!("omascreencastd: port conflict: {conflict}");
+        }
+        return Err("cannot start while GameStream ports are occupied".into());
+    }
     // `/serverinfo` has to name the port the client should use, so an ephemeral
     // request is resolved before the config is built rather than after bind.
     let https_port = resolve_https_port(bind, https_port)?;
@@ -398,15 +424,103 @@ fn init_tracing(verbose: u8) {
         .try_init();
 }
 
-#[derive(Debug)]
-struct NotYetImplemented;
+/// Check the host's prerequisites and print one line per check.
+///
+/// The port check uses the same preflight as `serve`, so a conflict reported
+/// here is exactly the one that would stop the daemon (M6-T6).
+fn doctor(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = resolved_paths(cli)?;
+    let local_ip = gs_http::local_ipv4();
+    let mut failures = 0u32;
+    let mut report = |label: &str, ok: bool, detail: String| {
+        if !ok {
+            failures += 1;
+        }
+        println!("{:<22} {}  {}", label, if ok { "ok  " } else { "FAIL" }, detail);
+    };
 
-impl std::fmt::Display for NotYetImplemented {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "not implemented yet; see plans/towards-0.2.0.md for the milestone that lands it",
-        )
+    let identity_present = paths.cert.exists() && paths.key.exists();
+    report(
+        "identity",
+        identity_present,
+        if identity_present {
+            format!("{}", paths.cert.display())
+        } else {
+            String::from("not created yet; `serve` generates it on first run")
+        },
+    );
+
+    let specs = osc_daemon::gamestream_ports(
+        gs_proto::DEFAULT_HTTPS_PORT,
+        gs_proto::DEFAULT_HTTP_PORT,
+        gs_proto::DEFAULT_RTSP_PORT,
+        gs_proto::DEFAULT_CONTROL_PORT,
+        gs_proto::DEFAULT_VIDEO_PORT,
+    );
+    let conflicts = osc_daemon::check_ports(local_ip, &specs);
+    report(
+        "ports",
+        conflicts.is_empty(),
+        if conflicts.is_empty() {
+            format!("all GameStream ports free on {local_ip}")
+        } else {
+            conflicts
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        },
+    );
+
+    let vaapi = default_render_node().exists();
+    report(
+        "vaapi",
+        vaapi,
+        format!("{}", default_render_node().display()),
+    );
+
+    let ffmpeg = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    report(
+        "ffmpeg",
+        ffmpeg,
+        if ffmpeg { String::from("on PATH") } else { String::from("not found") },
+    );
+
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    report(
+        "wayland",
+        wayland,
+        std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| String::from("WAYLAND_DISPLAY unset")),
+    );
+
+    let hyprctl = std::process::Command::new("hyprctl")
+        .arg("version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    report(
+        "hyprland",
+        hyprctl,
+        if hyprctl { String::from("hyprctl available") } else { String::from("hyprctl not found") },
+    );
+
+    let writable = std::fs::create_dir_all(&paths.dir).is_ok();
+    report(
+        "data directory",
+        writable,
+        format!("{}", paths.dir.display()),
+    );
+
+    if failures > 0 {
+        return Err(format!("{failures} check(s) failed").into());
     }
+    Ok(())
 }
 
-impl std::error::Error for NotYetImplemented {}
+/// The VAAPI render node the encoder defaults to, kept here so `doctor` and the
+/// encoder cannot disagree.
+fn default_render_node() -> PathBuf {
+    gs_encode::default_vaapi_device()
+}
