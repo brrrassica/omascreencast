@@ -35,6 +35,7 @@ Panel {
   readonly property string deviceNickname: setting("deviceNickname", "")
   readonly property bool autoReconnect: setting("autoReconnect", false) === true
   readonly property string dropPolicy: setting("dropPolicy", "keep")
+  readonly property string transport: setting("transport", "gamestream")
   readonly property string uiLanguage: language === "auto" ? "en" : language
 
   // Tunables handed to session.py create (M3).
@@ -58,12 +59,20 @@ Panel {
       language: root.language,
       deviceNickname: root.deviceNickname,
       autoReconnect: root.autoReconnect,
-      dropPolicy: root.dropPolicy
+      dropPolicy: root.dropPolicy,
+      transport: root.transport
     }
   }
 
   function applySettingsToService() {
     if (root.service) root.service.applySettings(root.currentSettings())
+  }
+
+  // The transport is persisted like any other setting, and the service is told
+  // immediately so its daemon socket connects without waiting for a reload.
+  function selectTransport(value) {
+    root.persistSettings({ transport: String(value) })
+    if (root.service) root.service.gsSetTransport(String(value))
   }
 
   // Applied locally first so the panel redraws on the click itself; the
@@ -117,6 +126,17 @@ Panel {
   readonly property string displayError: service ? service.displayError : ""
   readonly property bool displayBusy: service ? service.displayBusy : false
   readonly property bool provisioning: service ? service.provisioning : false
+  // --- GameStream host state (0.2.0 transport) ---------------------------
+  readonly property bool gsDaemonConnected: service ? service.gsDaemonConnected : false
+  readonly property var gsPairingRequests: service ? service.gsPairingRequests : []
+  readonly property var gsPairedClients: service ? service.gsPairedClients : []
+  readonly property var gsDoctorChecks: service ? service.gsDoctorChecks : []
+  readonly property bool gsDoctorOk: service ? service.gsDoctorOk : false
+  readonly property string gsPhase: service ? service.gsPhase : ""
+  readonly property string gsSession: service ? service.gsSession : ""
+  readonly property string gsDetail: service ? service.gsDetail : ""
+  readonly property string gsNotice: service ? service.gsNotice : ""
+  property var gsPins: ({})
   readonly property var overlappingPairs: Model.overlappingDisplays(monitors)
   readonly property string barState: service
     ? service.barState
@@ -1273,6 +1293,270 @@ Panel {
                 device: modelData
                 rowIndex: index
               }
+            }
+          }
+
+
+          // ---------- GameStream host ----------
+          PanelSeparator { foreground: root.foreground }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(10)
+
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(gsHeader.implicitHeight,
+                                      gsTransportRow.implicitHeight)
+
+              PanelSectionHeader {
+                id: gsHeader
+                text: "GAMESTREAM"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Row {
+                id: gsTransportRow
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(4)
+
+                Button {
+                  text: Model.tr(root.uiLanguage, "gamestream")
+                  bordered: root.transport !== "gamestream"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  horizontalPadding: Style.space(4)
+                  verticalPadding: Style.space(6)
+                  onClicked: root.selectTransport("gamestream")
+                }
+
+                Button {
+                  text: Model.tr(root.uiLanguage, "chromecast")
+                  bordered: root.transport !== "chromecast"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  horizontalPadding: Style.space(4)
+                  verticalPadding: Style.space(6)
+                  onClicked: root.selectTransport("chromecast")
+                }
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: root.gsDaemonConnected
+                ? Model.tr(root.uiLanguage, "daemon_connected")
+                : Model.tr(root.uiLanguage, "daemon_offline")
+              color: root.gsDaemonConnected
+                ? Qt.darker(root.foreground, 1.3) : Color.urgent
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+              wrapMode: Text.Wrap
+            }
+
+            // Pairing requests: the TV shows four digits, the operator types
+            // them here. Approving is local-only (a client can never approve
+            // itself), which is why this goes over the control socket.
+            Repeater {
+              model: root.gsPairingRequests
+
+              Column {
+                required property var modelData
+                width: parent.width
+                spacing: Style.space(4)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: Model.tr(root.uiLanguage, "pairing_request") + ": "
+                    + modelData.name + " · " + modelData.address
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: root.bodySize
+                  font.bold: true
+                  wrapMode: Text.Wrap
+                }
+
+                Row {
+                  width: parent.width
+                  spacing: Style.space(8)
+
+                  TextField {
+                    width: parent.width - approvePairButton.width
+                      - declinePairButton.width - parent.spacing * 2
+                    placeholderText: Model.tr(root.uiLanguage, "pin")
+                    foreground: root.foreground
+                    font.family: root.fontFamily
+                    maximumLength: 4
+                    onTextChanged: root.gsPins[modelData.id] = text
+                    onAccepted: root.service.gsApprovePairing(
+                      modelData.id, String(root.gsPins[modelData.id] || ""))
+                  }
+
+                  Button {
+                    id: approvePairButton
+                    text: Model.tr(root.uiLanguage, "approve")
+                    iconText: "󰄬"
+                    bordered: true
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.service.gsApprovePairing(
+                      modelData.id, String(root.gsPins[modelData.id] || ""))
+                  }
+
+                  Button {
+                    id: declinePairButton
+                    text: Model.tr(root.uiLanguage, "decline")
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.service.gsCancelPairing(modelData.id)
+                  }
+                }
+              }
+            }
+
+            // Active stream.
+            Column {
+              width: parent.width
+              spacing: Style.space(4)
+              visible: root.gsSession !== ""
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: Model.tr(root.uiLanguage, "stream_session") + ": "
+                  + root.gsSession + " · " + (root.gsPhase || "?")
+                  + (root.gsDetail !== "" ? " · " + root.gsDetail : "")
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: root.bodySize
+                wrapMode: Text.Wrap
+              }
+
+              Button {
+                text: Model.tr(root.uiLanguage, "disconnect")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.space(6)
+                onClicked: root.service.gsCancelSession()
+              }
+            }
+
+            // Paired clients, with unpair.
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: Model.tr(root.uiLanguage, "paired_clients")
+              color: Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+              font.bold: true
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              visible: root.gsPairedClients.length === 0
+              text: Model.tr(root.uiLanguage, "no_paired_clients")
+              color: Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+            }
+
+            Repeater {
+              model: root.gsPairedClients
+
+              Row {
+                required property var modelData
+                width: parent.width
+                spacing: Style.space(8)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width - unpairButton.width - parent.spacing
+                  text: modelData.name + " · "
+                    + String(modelData.fingerprint || "").slice(0, 12)
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: root.captionSize
+                  elide: Text.ElideRight
+                }
+
+                Button {
+                  id: unpairButton
+                  text: Model.tr(root.uiLanguage, "unpair")
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  horizontalPadding: Style.space(4)
+                  verticalPadding: Style.space(6)
+                  onClicked: root.service.gsUnpair(modelData.id)
+                }
+              }
+            }
+
+            // Host checks, shared with `omascreencastd doctor`.
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width - gsDoctorButton.width - parent.spacing
+                text: Model.tr(root.uiLanguage, "gs_doctor") + ": "
+                  + (root.gsDoctorChecks.length === 0
+                     ? "…"
+                     : (root.gsDoctorOk ? "all checks passed" : "some checks failed"))
+                color: root.gsDoctorOk
+                  ? Qt.darker(root.foreground, 1.3) : Color.urgent
+                font.family: root.fontFamily
+                font.pixelSize: root.captionSize
+                wrapMode: Text.Wrap
+              }
+
+              Button {
+                id: gsDoctorButton
+                text: Model.tr(root.uiLanguage, "retry")
+                iconText: "󰑐"
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.space(6)
+                onClicked: root.service.gsRunDoctor()
+              }
+            }
+
+            Repeater {
+              model: root.gsDoctorChecks
+
+              Text {
+                required property var modelData
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: !modelData.ok
+                text: "· " + modelData.name + ": " + modelData.detail
+                color: Color.urgent
+                font.family: root.fontFamily
+                font.pixelSize: root.captionSize
+                wrapMode: Text.Wrap
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              visible: root.gsNotice !== ""
+              text: root.gsNotice
+              color: Qt.darker(root.foreground, 1.3)
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+              wrapMode: Text.Wrap
             }
           }
 

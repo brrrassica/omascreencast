@@ -251,6 +251,72 @@ function sessionPhaseLabel(session) {
 }
 
 // Parse the JSON emitted by scripts/bootstrap.py doctor.
+// --- GameStream daemon (M4) ------------------------------------------------
+// The daemon writes one JSON object per line on its event socket and one reply
+// per command on its control socket. These parsers are total: an unknown or
+// malformed line returns null/invalid rather than throwing, so a newer daemon
+// cannot crash an older panel.
+
+function parseDaemonEvent(raw) {
+  try {
+    var e = JSON.parse(String(raw || ""))
+    if (!e || typeof e !== "object") return null
+    var kind = String(e.event || "")
+    if (kind === "phase") {
+      return {
+        kind: kind,
+        session: String(e.session || ""),
+        phase: String(e.phase || ""),
+        detail: String(e.detail || "")
+      }
+    }
+    if (kind === "pairing_pending") {
+      return {
+        kind: kind,
+        id: String(e.id || ""),
+        name: String(e.name || ""),
+        address: String(e.address || "")
+      }
+    }
+    if (kind === "pairing_result") {
+      return { kind: kind, id: String(e.id || ""), ok: e.ok === true }
+    }
+    if (kind === "session_request") {
+      return { kind: kind, mode: String(e.mode || ""), appid: Number(e.appid || 0) }
+    }
+  } catch (err) {}
+  return null
+}
+
+function parseDaemonReply(raw) {
+  try {
+    var r = JSON.parse(String(raw || ""))
+    if (!r || typeof r !== "object") return { kind: "invalid" }
+    var kind = String(r.reply || "")
+    if (kind === "pairing_list") {
+      return { kind: kind, pending: r.pending instanceof Array ? r.pending : [] }
+    }
+    if (kind === "clients") {
+      return { kind: kind, clients: r.clients instanceof Array ? r.clients : [] }
+    }
+    if (kind === "doctor") {
+      return {
+        kind: kind,
+        ok: r.ok === true,
+        checks: r.checks instanceof Array ? r.checks : []
+      }
+    }
+    if (kind === "ack") {
+      return { kind: kind, ok: r.ok === true, detail: String(r.detail || "") }
+    }
+    if (kind === "error") return { kind: kind, detail: String(r.detail || "") }
+    if (kind === "status") return { kind: kind, status: r }
+    return { kind: "invalid" }
+  } catch (err) {
+    return { kind: "invalid" }
+  }
+}
+
 function parseDoctor(raw) {
   var result = {
     ok: false,
@@ -813,7 +879,23 @@ var _TRANSLATIONS = {
     pair_failed: "Remote pairing failed",
     pair_first: "Pair the remote with this TV first",
     remote_unreachable: "TV not reachable",
-    remote_hint: "D-pad needs an Android/Google TV; volume and play keys work over Cast."
+    remote_hint: "D-pad needs an Android/Google TV; volume and play keys work over Cast.",
+    gamestream: "GameStream",
+    chromecast: "Chromecast",
+    transport: "Transport",
+    daemon_connected: "Host daemon connected",
+    daemon_offline: "Host daemon not running",
+    pairing_request: "Pairing request",
+    pin: "PIN",
+    approve: "Approve",
+    decline: "Decline",
+    paired_clients: "Paired clients",
+    no_paired_clients: "No paired clients",
+    unpair: "Unpair",
+    stream_session: "Stream session",
+    gs_idle: "Idle",
+    gs_doctor: "Host checks",
+    retry: "Retry"
   },
   id: {
     searching: "Mencari…",
@@ -857,7 +939,23 @@ var _TRANSLATIONS = {
     pair_failed: "Penyambungan remote gagal",
     pair_first: "Sambungkan remote dengan TV ini dulu",
     remote_unreachable: "TV tidak dapat dihubungi",
-    remote_hint: "D-pad butuh TV Android/Google; tombol volume dan putar bekerja lewat Cast."
+    remote_hint: "D-pad butuh TV Android/Google; tombol volume dan putar bekerja lewat Cast.",
+    gamestream: "GameStream",
+    chromecast: "Chromecast",
+    transport: "Transport",
+    daemon_connected: "Daemon host terhubung",
+    daemon_offline: "Daemon host tidak berjalan",
+    pairing_request: "Permintaan penyambungan",
+    pin: "PIN",
+    approve: "Setujui",
+    decline: "Tolak",
+    paired_clients: "Klien tersambung",
+    no_paired_clients: "Belum ada klien tersambung",
+    unpair: "Putuskan",
+    stream_session: "Sesi siaran",
+    gs_idle: "Menganggur",
+    gs_doctor: "Pemeriksaan host",
+    retry: "Coba lagi"
   }
 }
 

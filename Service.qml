@@ -94,6 +94,29 @@ Item {
   property string pythonPath: "python3"
   property bool ready: false
 
+  // --- GameStream host daemon (0.2.0 transport) ------------------------
+  // The daemon advertises this host; the TV discovers it, pairs with a PIN,
+  // and launches. Events arrive as JSONL on daemon.sock and operator commands
+  // go to control.sock. One command is in flight at a time because replies
+  // carry no request id.
+  property string transport: "gamestream"
+  property bool gsDaemonConnected: false
+  property var gsPairingRequests: []
+  property var gsPairedClients: []
+  property var gsDoctorChecks: []
+  property bool gsDoctorOk: false
+  property string gsPhase: ""
+  property string gsSession: ""
+  property string gsDetail: ""
+  property var gsSessionRequest: null
+  property string gsNotice: ""
+  property var gsControlQueue: []
+  property bool gsControlBusy: false
+  readonly property string gsRuntimeDir: Quickshell.env("XDG_RUNTIME_DIR")
+  readonly property string gsEventPath: gsRuntimeDir + "/omascreencast/daemon.sock"
+  readonly property string gsControlPath: gsRuntimeDir + "/omascreencast/control.sock"
+  readonly property bool gsActive: transport === "gamestream"
+
   // --- M5 settings (mirrored from the bar entry by Panel.qml) ------------
   property var settings: ({})
   property string language: "auto"
@@ -154,6 +177,114 @@ Item {
     bitrateMbps = Number(v.bitrateMbps || 6)
     codec = String(v.codec || "auto")
     dropPolicy = String(v.dropPolicy || "keep")
+    transport = String(v.transport || "gamestream")
+  }
+
+  // --- GameStream daemon client ----------------------------------------
+  function gsConnect() {
+    if (!gsActive) return
+    if (!gsEventSocket.connected) gsEventSocket.connected = true
+  }
+
+  function gsSendCommand(command) {
+    gsControlQueue.push(command)
+    gsPumpControl()
+  }
+
+  function gsPumpControl() {
+    if (gsControlBusy || gsControlQueue.length === 0) return
+    if (!gsControlSocket.connected) {
+      gsControlSocket.connected = true
+      return
+    }
+    var command = gsControlQueue.shift()
+    gsControlBusy = true
+    gsControlSocket.write(JSON.stringify(command) + "\n")
+    gsControlSocket.flush()
+  }
+
+  function gsHandleReply(line) {
+    var reply = Model.parseDaemonReply(line)
+    gsControlBusy = false
+    if (reply.kind === "pairing_list") {
+      gsPairingRequests = reply.pending
+    } else if (reply.kind === "clients") {
+      gsPairedClients = reply.clients
+    } else if (reply.kind === "doctor") {
+      gsDoctorChecks = reply.checks
+      gsDoctorOk = reply.ok
+    } else if (reply.kind === "ack") {
+      gsNotice = reply.detail
+      gsRefreshHost()
+    } else if (reply.kind === "error") {
+      gsNotice = reply.detail
+    }
+    gsPumpControl()
+  }
+
+  function gsRefreshHost() {
+    gsSendCommand({ command: "pairing_list" })
+    gsSendCommand({ command: "clients_list" })
+    gsSendCommand({ command: "doctor" })
+  }
+
+  function gsHandleEvent(line) {
+    var event = Model.parseDaemonEvent(line)
+    if (!event) return
+    if (event.kind === "phase") {
+      gsPhase = event.phase
+      gsSession = event.session
+      gsDetail = event.detail
+    } else if (event.kind === "pairing_pending") {
+      var next = []
+      var found = false
+      for (var i = 0; i < gsPairingRequests.length; i++) {
+        var request = gsPairingRequests[i]
+        if (String(request.id) === event.id) {
+          next.push({ id: event.id, name: event.name, address: event.address })
+          found = true
+        } else {
+          next.push(request)
+        }
+      }
+      if (!found) next.push({ id: event.id, name: event.name, address: event.address })
+      gsPairingRequests = next
+      notify(Model.tr(uiLanguage, "pairing_request"), event.name + " · " + event.address)
+    } else if (event.kind === "pairing_result") {
+      var kept = []
+      for (var j = 0; j < gsPairingRequests.length; j++) {
+        if (String(gsPairingRequests[j].id) !== event.id) kept.push(gsPairingRequests[j])
+      }
+      gsPairingRequests = kept
+      gsRefreshHost()
+    } else if (event.kind === "session_request") {
+      gsSessionRequest = event
+    }
+  }
+
+  function gsApprovePairing(id, pin) {
+    gsSendCommand({ command: "pairing_approve", id: String(id), pin: String(pin) })
+  }
+
+  function gsCancelPairing(id) {
+    gsSendCommand({ command: "pairing_cancel", id: String(id) })
+  }
+
+  function gsUnpair(id) {
+    gsSendCommand({ command: "unpair", id: String(id) })
+  }
+
+  function gsCancelSession() {
+    gsSendCommand({ command: "session_cancel" })
+  }
+
+  function gsRunDoctor() {
+    gsSendCommand({ command: "doctor" })
+  }
+
+  function gsSetTransport(value) {
+    transport = String(value)
+    if (gsActive) gsConnect()
   }
 
   function connectOptions() {
@@ -710,6 +841,41 @@ Item {
     refreshDisplayRules()
     runDoctor()
     reconcileSession()
+    gsConnect()
+  }
+
+  // --- GameStream daemon sockets ---------------------------------------
+  Socket {
+    id: gsEventSocket
+    path: root.gsEventPath
+    onConnectionStateChanged: {
+      root.gsDaemonConnected = connected
+      if (connected) root.gsRefreshHost()
+    }
+    onError: root.gsNotice = "event socket unavailable"
+    parser: SplitParser {
+      onRead: (line) => root.gsHandleEvent(line)
+    }
+  }
+
+  Socket {
+    id: gsControlSocket
+    path: root.gsControlPath
+    onConnectionStateChanged: if (connected) root.gsPumpControl()
+    onError: {
+      root.gsControlBusy = false
+      root.gsNotice = "control socket unavailable"
+    }
+    parser: SplitParser {
+      onRead: (line) => root.gsHandleReply(line)
+    }
+  }
+
+  Timer {
+    interval: 3000
+    repeat: true
+    running: root.gsActive && !root.gsDaemonConnected
+    onTriggered: root.gsConnect()
   }
 
   // --- dependency doctor: resolve deps, then start discovery -------------
