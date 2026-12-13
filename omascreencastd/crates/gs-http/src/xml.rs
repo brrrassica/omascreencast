@@ -29,13 +29,19 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// Returns [`XmlError::Malformed`] for an odd length or a non-hex character.
 pub fn hex_decode(value: &str) -> Result<Vec<u8>, XmlError> {
     let value = value.trim();
-    if value.len() % 2 != 0 {
+    let bytes = value.as_bytes();
+    if bytes.len() % 2 != 0 {
         return Err(XmlError::Malformed);
     }
-    (0..value.len())
+    (0..bytes.len())
         .step_by(2)
         .map(|index| {
-            u8::from_str_radix(&value[index..index + 2], 16).map_err(|_| XmlError::Malformed)
+            // A slice boundary can land inside a multi-byte UTF-8 character,
+            // which would panic on `&str`; work on bytes and reject any pair
+            // that is not two ASCII characters.
+            let pair =
+                std::str::from_utf8(&bytes[index..index + 2]).map_err(|_| XmlError::Malformed)?;
+            u8::from_str_radix(pair, 16).map_err(|_| XmlError::Malformed)
         })
         .collect()
 }
@@ -140,6 +146,10 @@ mod tests {
         assert_eq!(hex_decode("abc"), Err(XmlError::Malformed));
         assert_eq!(hex_decode("zz"), Err(XmlError::Malformed));
         assert_eq!(hex_decode(""), Ok(Vec::new()));
+        // Even byte length with a multi-byte character must be rejected, not
+        // panic on a slice boundary inside the character.
+        assert_eq!(hex_decode("\u{1F600}"), Err(XmlError::Malformed));
+        assert_eq!(hex_decode("0\u{1F600}"), Err(XmlError::Malformed));
     }
 
     #[test]
