@@ -116,6 +116,8 @@ pub enum IpcCommand {
     },
     /// Check the host's prerequisites.
     Doctor,
+    /// Stop the active stream and remove its output.
+    SessionCancel,
 }
 
 /// A pending pairing request, as shown to the operator.
@@ -368,6 +370,10 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(IpcCommand::Doctor).unwrap(),
                 serde_json::json!({"command": "doctor"})
+            );
+            assert_eq!(
+                serde_json::to_value(IpcCommand::SessionCancel).unwrap(),
+                serde_json::json!({"command": "session_cancel"})
             );
         }
 

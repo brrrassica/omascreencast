@@ -137,6 +137,15 @@ pub fn execute(state: &DaemonState, command: IpcCommand) -> CommandReply {
                 doctor::report(state.paths(), state.config().local_ip);
             CommandReply::Doctor { ok, checks }
         }
+        IpcCommand::SessionCancel => match state.sessions().cancel() {
+            Ok(()) => CommandReply::Ack {
+                ok: true,
+                detail: Some(String::from("session cancelled")),
+            },
+            Err(error) => CommandReply::Error {
+                detail: error.to_string(),
+            },
+        },
         IpcCommand::Status => CommandReply::Status {
             hostname: state.config().hostname.clone(),
             paired: state.is_paired(),
