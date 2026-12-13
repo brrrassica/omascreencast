@@ -5,8 +5,11 @@
   "version": "0.2.0",
   "author": "Sam Ralial",
   "license": "MIT",
-  "description": "Use a Chromecast TV as an arrangeable virtual second monitor, plus a monitor arranger for every connected display. Userspace only.",
-  "kinds": ["service", "bar-widget"],
+  "description": "Serve a virtual second monitor to a Moonlight client over the GameStream protocol, or cast it to a Chromecast, plus a monitor arranger for every connected display. Userspace only.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
   "keepLoaded": true,
   "entryPoints": {
     "service": "Service.qml",
@@ -14,14 +17,17 @@
   },
   "barWidget": {
     "displayName": "Omascreencast",
-    "description": "Cast a virtual network monitor to a Chromecast TV and arrange every display.",
+    "description": "Stream a virtual network monitor to a Moonlight/GameStream or Chromecast TV and arrange every display.",
     "category": "System",
     "aliases": [
       "omascreencast",
       "cast-monitor",
       "virtual-monitor",
       "network-monitor",
-      "display-arranger"
+      "display-arranger",
+      "moonlight",
+      "gamestream",
+      "sunshine"
     ],
     "allowMultiple": false,
     "defaultSection": "right",
@@ -34,14 +40,30 @@
       "language": "auto",
       "deviceNickname": "",
       "autoReconnect": false,
-      "dropPolicy": "keep"
+      "dropPolicy": "keep",
+      "transport": "gamestream"
     },
     "schema": [
+      {
+        "key": "transport",
+        "type": "enum",
+        "label": "Transport",
+        "options": [
+          "gamestream",
+          "chromecast"
+        ],
+        "defaultValue": "gamestream",
+        "description": "GameStream serves Moonlight clients (the 0.2.0 transport). Chromecast is the legacy transport and is removed in 0.3.0."
+      },
       {
         "key": "resolution",
         "type": "enum",
         "label": "Virtual monitor resolution",
-        "options": ["1920x1080@60", "1600x900@60", "1280x720@60"],
+        "options": [
+          "1920x1080@60",
+          "1600x900@60",
+          "1280x720@60"
+        ],
         "defaultValue": "1920x1080@60",
         "description": "The headless backend accepts these modes even though hyprctl lists only 1920x1080@60 (Spike D)."
       },
@@ -49,7 +71,11 @@
         "key": "language",
         "type": "enum",
         "label": "Language",
-        "options": ["auto", "en", "id"],
+        "options": [
+          "auto",
+          "en",
+          "id"
+        ],
         "defaultValue": "auto",
         "description": "Language for status text and notifications."
       },
@@ -71,7 +97,10 @@
         "key": "dropPolicy",
         "type": "enum",
         "label": "When the TV disconnects",
-        "options": ["keep", "remove"],
+        "options": [
+          "keep",
+          "remove"
+        ],
         "defaultValue": "keep",
         "description": "Keep the virtual monitor so the TV can reconnect, or remove it automatically when the receiver disappears."
       },
@@ -79,7 +108,12 @@
         "key": "codec",
         "type": "enum",
         "label": "Codec",
-        "options": ["auto", "hevc", "h264", "vp9"],
+        "options": [
+          "auto",
+          "hevc",
+          "h264",
+          "vp9"
+        ],
         "defaultValue": "auto",
         "description": "auto prefers HEVC when the receiver advertises it, otherwise falls back to H.264. VP9 is software-only; AV1 is CLI-only/experimental on this hardware."
       },
@@ -105,11 +139,16 @@
         "key": "audio",
         "type": "enum",
         "label": "Audio",
-        "options": ["Off", "On"],
+        "options": [
+          "Off",
+          "On"
+        ],
         "defaultValue": "Off",
         "description": "Desktop audio arrives in v0.1.x."
       }
     ]
   },
-  "permissions": ["system.display"]
+  "permissions": [
+    "system.display"
+  ]
 }
