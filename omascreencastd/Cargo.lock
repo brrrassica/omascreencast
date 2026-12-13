@@ -483,6 +483,7 @@ dependencies = [
  "gs-proto",
  "gs-rtsp",
  "gs-stream",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
