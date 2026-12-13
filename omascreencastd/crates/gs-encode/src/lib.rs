@@ -9,9 +9,11 @@
 
 pub mod annexb;
 pub mod ffmpeg;
+pub mod ogg;
 
 pub use annexb::AnnexBSplitter;
 pub use ffmpeg::{FfmpegChild, default_vaapi_device};
+pub use ogg::OggOpusDemuxer;
 
 use std::path::PathBuf;
 use std::process::ExitStatus;
