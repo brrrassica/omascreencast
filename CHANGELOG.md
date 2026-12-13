@@ -10,6 +10,20 @@ All notable changes to omascreencast are documented here. The format follows
 
 ### Added
 
+- **GameStream host for Moonlight clients (`omascreencastd`).** A clean-room
+  Rust daemon that advertises `_nvstream._tcp`, serves the GameStream HTTPS
+  control endpoints, pairs clients with a PIN, creates the `HEADLESS-*` output
+  at the client-requested (clamped) mode, and streams the output back over
+  RTSP/RTP: `wlr-screencopy` shared-memory capture, an `ffmpeg` VAAPI H.264
+  child, RTP packetisation, and a token-bucket pacer. The panel gains a
+  GAMESTREAM section (transport switch, pairing approval, session card,
+  paired-client unpair, host checks).
+- **Crash-safe session reconciliation.** `session.json` is written atomically
+  and reconciled at startup, so an output left by a crash is removed while a
+  foreign `HEADLESS-*` output is only reported.
+- **`omascreencastd doctor`.** Checks identity, the GameStream port set,
+  VAAPI, FFmpeg, Wayland, Hyprland, and the data directory; the panel shows the
+  same report over IPC.
 - **Google TV remote in the panel.** Each discovered device row gains a remote
   button that opens a REMOTE section: a D-pad plus Back/Home/Power over the
   Android TV Remote protocol v2 (`scripts/tv_remote.py`, the protocol the
@@ -23,6 +37,10 @@ All notable changes to omascreencast are documented here. The format follows
 ### Changed
 
 - The plugin reports **0.2.0**, aligning with the GameStream daemon version.
+- **GameStream is the default transport.** The Chromecast transport remains
+  selectable and is scheduled for removal in 0.3.0.
+- `serve` binds the address on the interface carrying the default route and
+  preflights the whole GameStream port set before starting.
 
 ### Fixed
 

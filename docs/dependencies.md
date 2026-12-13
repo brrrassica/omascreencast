@@ -21,7 +21,23 @@ keyframe-aligned GOP (one part per fragment), which the LL-HLS packager
 assumes. `wl-screenrec` is the zero-copy fallback and can be selected
 explicitly. `doctor` reports which one is present.
 
-## Python packages
+## GameStream transport (0.2.0)
+
+The GameStream host is the Rust daemon `omascreencastd`, shipped prebuilt inside
+the plugin folder, so it adds no runtime toolchain requirement. It needs:
+
+| Tool | Arch package | Used for |
+|---|---|---|
+| `ffmpeg` | `ffmpeg` | VAAPI H.264 encode of the captured output |
+| VAAPI driver | `libva-mesa-driver` / `mesa` | Hardware encode on `/dev/dri/renderD128` |
+| `hyprctl` | `hyprland` | Create/remove the headless output |
+| Wayland | `wayland` | `wlr-screencopy` shared-memory capture |
+
+No Python is involved in the GameStream path, and no root is needed at runtime.
+The Moonlight client (Android TV) is the receiver; the host advertises itself
+over mDNS.
+
+## Python packages (Chromecast transport)
 
 | Package | Arch package | License | Used for |
 |---|---|---|---|
@@ -51,9 +67,20 @@ sudo pacman -S python-pychromecast python-zeroconf wf-recorder ffmpeg
 
 ## Firewall
 
-The receiver fetches the HLS stream from your machine over the LAN, so one
-inbound TCP port must be reachable. The default port is **7236**. `doctor`
-prints the exact rule; nothing is applied automatically:
+**GameStream** needs its inbound port set reachable on the LAN. `omascreencastd
+doctor` reports a conflict before the daemon starts; nothing is applied
+automatically:
+
+```sh
+sudo ufw allow 47984/tcp   # HTTPS control
+sudo ufw allow 47989/tcp   # plaintext discovery
+sudo ufw allow 48010/tcp   # RTSP
+sudo ufw allow 47999/udp   # control channel
+sudo ufw allow 47998/udp   # video RTP
+```
+
+**Chromecast (legacy)** fetches the HLS stream over one inbound TCP port, by
+default **7236**:
 
 ```sh
 sudo ufw allow 7236/tcp
