@@ -9,6 +9,7 @@
 #![deny(missing_docs)]
 
 pub mod control;
+pub mod doctor;
 pub mod ipc;
 pub mod output;
 pub mod ports;
@@ -105,6 +106,36 @@ pub fn execute(state: &DaemonState, command: IpcCommand) -> CommandReply {
                 ok: true,
                 detail: Some(format!("declined pairing request {id}")),
             }
+        }
+        IpcCommand::ClientsList => CommandReply::Clients {
+            clients: state
+                .paired_clients()
+                .into_iter()
+                .map(|client| gs_proto::ipc::PairedClient {
+                    id: client.id,
+                    name: client.name,
+                    address: client.address,
+                    fingerprint: client.fingerprint,
+                })
+                .collect(),
+        },
+        IpcCommand::Unpair { id } => match state.unpair(&id) {
+            Ok(true) => CommandReply::Ack {
+                ok: true,
+                detail: Some(format!("unpaired {id}")),
+            },
+            Ok(false) => CommandReply::Ack {
+                ok: true,
+                detail: Some(format!("no paired client with id {id}")),
+            },
+            Err(error) => CommandReply::Error {
+                detail: describe(&error),
+            },
+        },
+        IpcCommand::Doctor => {
+            let (ok, checks) =
+                doctor::report(state.paths(), state.config().local_ip);
+            CommandReply::Doctor { ok, checks }
         }
         IpcCommand::Status => CommandReply::Status {
             hostname: state.config().hostname.clone(),

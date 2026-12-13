@@ -356,6 +356,9 @@ fn pair(pin: Option<&str>, id: Option<&str>) -> Result<(), Box<dyn std::error::E
         CommandReply::Status { .. } => {
             println!("use `clients` for the paired-client list");
         }
+        CommandReply::Clients { .. } | CommandReply::Doctor { .. } => {
+            println!("unexpected reply for a pairing command");
+        }
         CommandReply::Error { detail } => return Err(detail.into()),
     }
     Ok(())
@@ -447,102 +450,20 @@ fn init_tracing(verbose: u8) {
 }
 
 /// Check the host's prerequisites and print one line per check.
-///
-/// The port check uses the same preflight as `serve`, so a conflict reported
-/// here is exactly the one that would stop the daemon (M6-T6).
 fn doctor(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let paths = resolved_paths(cli)?;
-    let local_ip = gs_http::local_ipv4();
-    let mut failures = 0u32;
-    let mut report = |label: &str, ok: bool, detail: String| {
-        if !ok {
-            failures += 1;
-        }
-        println!("{:<22} {}  {}", label, if ok { "ok  " } else { "FAIL" }, detail);
-    };
-
-    let identity_present = paths.cert.exists() && paths.key.exists();
-    report(
-        "identity",
-        identity_present,
-        if identity_present {
-            format!("{}", paths.cert.display())
-        } else {
-            String::from("not created yet; `serve` generates it on first run")
-        },
-    );
-
-    let specs = osc_daemon::gamestream_ports(
-        gs_proto::DEFAULT_HTTPS_PORT,
-        gs_proto::DEFAULT_HTTP_PORT,
-        gs_proto::DEFAULT_RTSP_PORT,
-        gs_proto::DEFAULT_CONTROL_PORT,
-        gs_proto::DEFAULT_VIDEO_PORT,
-    );
-    let conflicts = osc_daemon::check_ports(local_ip, &specs);
-    report(
-        "ports",
-        conflicts.is_empty(),
-        if conflicts.is_empty() {
-            format!("all GameStream ports free on {local_ip}")
-        } else {
-            conflicts
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ")
-        },
-    );
-
-    let vaapi = default_render_node().exists();
-    report(
-        "vaapi",
-        vaapi,
-        format!("{}", default_render_node().display()),
-    );
-
-    let ffmpeg = std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .is_ok_and(|output| output.status.success());
-    report(
-        "ffmpeg",
-        ffmpeg,
-        if ffmpeg { String::from("on PATH") } else { String::from("not found") },
-    );
-
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    report(
-        "wayland",
-        wayland,
-        std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| String::from("WAYLAND_DISPLAY unset")),
-    );
-
-    let hyprctl = std::process::Command::new("hyprctl")
-        .arg("version")
-        .output()
-        .is_ok_and(|output| output.status.success());
-    report(
-        "hyprland",
-        hyprctl,
-        if hyprctl { String::from("hyprctl available") } else { String::from("hyprctl not found") },
-    );
-
-    let writable = std::fs::create_dir_all(&paths.dir).is_ok();
-    report(
-        "data directory",
-        writable,
-        format!("{}", paths.dir.display()),
-    );
-
-    if failures > 0 {
+    let (ok, checks) = osc_daemon::doctor::report(&paths, gs_http::local_ipv4());
+    for check in &checks {
+        println!(
+            "{:<22} {}  {}",
+            check.name,
+            if check.ok { "ok  " } else { "FAIL" },
+            check.detail
+        );
+    }
+    if !ok {
+        let failures = checks.iter().filter(|check| !check.ok).count();
         return Err(format!("{failures} check(s) failed").into());
     }
     Ok(())
-}
-
-/// The VAAPI render node the encoder defaults to, kept here so `doctor` and the
-/// encoder cannot disagree.
-fn default_render_node() -> PathBuf {
-    gs_encode::default_vaapi_device()
 }

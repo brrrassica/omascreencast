@@ -107,6 +107,15 @@ pub enum IpcCommand {
     },
     /// Report host and trust state.
     Status,
+    /// List the clients that have paired with this host.
+    ClientsList,
+    /// Forget a paired client by id.
+    Unpair {
+        /// Pairing id shown by [`IpcCommand::ClientsList`].
+        id: String,
+    },
+    /// Check the host's prerequisites.
+    Doctor,
 }
 
 /// A pending pairing request, as shown to the operator.
@@ -151,11 +160,47 @@ pub enum CommandReply {
         /// Whether a stream is active.
         streaming: bool,
     },
+    /// Response to [`IpcCommand::ClientsList`].
+    Clients {
+        /// Every paired client.
+        clients: Vec<PairedClient>,
+    },
+    /// Response to [`IpcCommand::Doctor`].
+    Doctor {
+        /// `true` when every required check passed.
+        ok: bool,
+        /// One entry per check, in display order.
+        checks: Vec<DoctorCheck>,
+    },
     /// The command was not understood or could not be processed.
     Error {
         /// Human-readable reason.
         detail: String,
     },
+}
+
+/// A paired client as shown to the operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedClient {
+    /// Pairing id.
+    pub id: String,
+    /// Device name reported at pairing time.
+    pub name: String,
+    /// Source address at pairing time (informational; never used to authorise).
+    pub address: String,
+    /// SHA-256 of the client certificate, lowercase hex.
+    pub fingerprint: String,
+}
+
+/// One doctor check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    /// Short check name, for example `ports`.
+    pub name: String,
+    /// Whether the check passed.
+    pub ok: bool,
+    /// What was found, in one line.
+    pub detail: String,
 }
 
 impl IpcEvent {
@@ -308,6 +353,21 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(IpcCommand::Status).unwrap(),
                 serde_json::json!({"command": "status"})
+            );
+            assert_eq!(
+                serde_json::to_value(IpcCommand::ClientsList).unwrap(),
+                serde_json::json!({"command": "clients_list"})
+            );
+            assert_eq!(
+                serde_json::to_value(IpcCommand::Unpair {
+                    id: "9f2c".to_owned(),
+                })
+                .unwrap(),
+                serde_json::json!({"command": "unpair", "id": "9f2c"})
+            );
+            assert_eq!(
+                serde_json::to_value(IpcCommand::Doctor).unwrap(),
+                serde_json::json!({"command": "doctor"})
             );
         }
 

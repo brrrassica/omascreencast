@@ -341,6 +341,12 @@ impl DaemonState {
         self.shared().trust.len()
     }
 
+    /// The paired clients, for the operator's unpair list.
+    #[must_use]
+    pub fn paired_clients(&self) -> Vec<gs_crypto::TrustedClient> {
+        self.shared().trust.clients().to_vec()
+    }
+
     /// A `/serverinfo` payload for the current state.
     #[must_use]
     pub fn server_info(&self) -> ServerInfo {
