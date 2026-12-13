@@ -1,0 +1,256 @@
+//! The `ffmpeg` child encoder (M3-T4, tuned in M3-T5).
+//!
+//! 0.2.0 ships an `ffmpeg` child rather than in-process FFmpeg (D4). Frames go
+//! in on stdin as raw BGRA, VAAPI encodes H.264, and Annex-B comes back on
+//! stdout. The child is deliberately a boundary type: the session manager owns
+//! its lifetime and turns a dead child into a session error rather than a
+//! silent stall.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use crate::annexb::AnnexBSplitter;
+use crate::{EncodeError, Encoder, EncoderConfig};
+
+/// The `ffmpeg` child encoder.
+#[derive(Debug, Default)]
+pub struct FfmpegChild {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<BufReader<ChildStdout>>,
+    splitter: AnnexBSplitter,
+    config: Option<EncoderConfig>,
+}
+
+impl FfmpegChild {
+    /// Create an encoder that spawns `ffmpeg` on [`Encoder::start`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The argument vector used to spawn `ffmpeg`, exposed for tests and for
+    /// the doctor that reports what will run.
+    #[must_use]
+    pub fn command_args(config: &EncoderConfig) -> Vec<String> {
+        let bitrate = config.bitrate_kbps;
+        vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostdin".into(),
+            // Input: raw frames from the capture backend on stdin.
+            "-f".into(),
+            "rawvideo".into(),
+            "-pixel_format".into(),
+            config.pixel_format.ffmpeg_name().into(),
+            "-video_size".into(),
+            format!("{}x{}", config.width, config.height),
+            "-framerate".into(),
+            config.fps.to_string(),
+            "-i".into(),
+            "pipe:0".into(),
+            // Upload to the GPU and encode with VAAPI.
+            "-vaapi_device".into(),
+            config.vaapi_device.display().to_string(),
+            "-vf".into(),
+            "format=nv12,hwupload".into(),
+            "-c:v".into(),
+            "h264_vaapi".into(),
+            "-profile:v".into(),
+            "high".into(),
+            "-rc_mode".into(),
+            "CBR".into(),
+            "-b:v".into(),
+            format!("{bitrate}k"),
+            "-maxrate".into(),
+            format!("{bitrate}k"),
+            "-bufsize".into(),
+            format!("{}k", bitrate.saturating_mul(2)),
+            "-g".into(),
+            config.gop_frames.to_string(),
+            "-bf".into(),
+            "0".into(),
+            "-flags".into(),
+            "+low_delay".into(),
+            "-f".into(),
+            "h264".into(),
+            "pipe:1".into(),
+        ]
+    }
+}
+
+impl Encoder for FfmpegChild {
+    fn start(&mut self, config: &EncoderConfig) -> Result<(), EncodeError> {
+        if self.child.is_some() {
+            return Err(EncodeError::AlreadyStarted);
+        }
+        let mut child = Command::new("ffmpeg")
+            .args(Self::command_args(config))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(EncodeError::Io)?;
+        self.stdin = child.stdin.take();
+        self.stdout = child.stdout.take().map(BufReader::new);
+        self.child = Some(child);
+        self.config = Some(config.clone());
+        Ok(())
+    }
+
+    fn write_frame(&mut self, frame: &[u8]) -> Result<(), EncodeError> {
+        let config = self.config.as_ref().ok_or(EncodeError::NotStarted)?;
+        let expected = config.frame_bytes();
+        if frame.len() != expected {
+            return Err(EncodeError::FrameSize {
+                expected,
+                actual: frame.len(),
+            });
+        }
+        let stdin = self.stdin.as_mut().ok_or(EncodeError::NotStarted)?;
+        stdin.write_all(frame).map_err(EncodeError::Io)
+    }
+
+    fn next_access_unit(&mut self) -> Result<Option<Vec<u8>>, EncodeError> {
+        let stdout = self.stdout.as_mut().ok_or(EncodeError::NotStarted)?;
+        loop {
+            if let Some(nal) = self.splitter.next_nal() {
+                return Ok(Some(nal));
+            }
+            let mut chunk = [0u8; 64 * 1024];
+            let read = stdout.read(&mut chunk).map_err(EncodeError::Io)?;
+            if read == 0 {
+                return Ok(self.splitter.flush());
+            }
+            self.splitter.push(&chunk[..read]);
+        }
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+        Err(EncodeError::Unsupported(
+            "forcing an IDR on the ffmpeg child; M3-T9 needs the in-process encoder",
+        ))
+    }
+
+    fn stop(&mut self) -> Result<(), EncodeError> {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let status = child.wait().map_err(EncodeError::Io)?;
+            if !status.success() {
+                return Err(EncodeError::ChildFailed(status));
+            }
+        }
+        self.stdout = None;
+        self.config = None;
+        Ok(())
+    }
+}
+
+impl Drop for FfmpegChild {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// A minimal blocking reader helper for tests and future audio paths.
+///
+/// Kept explicit rather than hidden in `BufRead::read_until`, which would need
+/// a delimiter that Annex-B does not have.
+pub fn read_exact_or_eof(reader: &mut impl BufRead, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let read = reader.read(&mut buf[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    Ok(filled)
+}
+
+/// The VAAPI render node the encoder defaults to.
+#[must_use]
+pub fn default_vaapi_device() -> PathBuf {
+    PathBuf::from("/dev/dri/renderD128")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PixelFormat;
+
+    fn config() -> EncoderConfig {
+        EncoderConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 25_000,
+            gop_frames: 60,
+            vaapi_device: default_vaapi_device(),
+            pixel_format: PixelFormat::Bgra,
+        }
+    }
+
+    #[test]
+    fn args_pin_the_low_latency_vaapi_profile() {
+        let args = FfmpegChild::command_args(&config());
+        let joined = args.join(" ");
+        for expected in [
+            "-c:v h264_vaapi",
+            "-rc_mode CBR",
+            "-b:v 25000k",
+            "-g 60",
+            "-bf 0",
+            "-flags +low_delay",
+            "-pixel_format bgra",
+            "-video_size 1920x1080",
+            "-framerate 60",
+        ] {
+            assert!(joined.contains(expected), "missing {expected:?} in {joined}");
+        }
+    }
+
+    #[test]
+    fn frame_size_is_mode_and_pixel_format_dependent() {
+        assert_eq!(config().frame_bytes(), 1920 * 1080 * 4);
+        let mut hd = config();
+        hd.width = 1280;
+        hd.height = 720;
+        assert_eq!(hd.frame_bytes(), 1280 * 720 * 4);
+    }
+
+    #[test]
+    fn idr_request_is_explicitly_unsupported_on_the_child() {
+        let mut encoder = FfmpegChild::new();
+        assert!(matches!(
+            encoder.request_keyframe(),
+            Err(EncodeError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn writing_before_start_is_an_error() {
+        let mut encoder = FfmpegChild::new();
+        assert!(matches!(
+            encoder.write_frame(&[0; 4]),
+            Err(EncodeError::NotStarted)
+        ));
+    }
+
+    #[test]
+    fn a_wrong_sized_frame_is_rejected() {
+        let mut encoder = FfmpegChild::new();
+        // Pretend the child started without spawning one.
+        encoder.config = Some(config());
+        assert!(matches!(
+            encoder.write_frame(&[0; 4]),
+            Err(EncodeError::FrameSize { .. })
+        ));
+    }
+}

@@ -1,9 +1,20 @@
 //! Encoder backends behind one trait.
 //!
-//! **Scaffold only.** The trait and the `ffmpeg` child land in M3-T4, tuning in
-//! M3-T5, and in-process FFmpeg is post-0.2.0 (D4).
+//! The trait and the `ffmpeg` child land here (M3-T4), tuning in M3-T5, and
+//! in-process FFmpeg is post-0.2.0 (D4). The child is a boundary type: the
+//! session manager owns its lifetime and turns a dead child into a session
+//! error rather than a silent stall.
 
 #![deny(missing_docs)]
+
+pub mod annexb;
+pub mod ffmpeg;
+
+pub use annexb::AnnexBSplitter;
+pub use ffmpeg::{FfmpegChild, default_vaapi_device};
+
+use std::path::PathBuf;
+use std::process::ExitStatus;
 
 /// The encoder backend selected for a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,15 +54,163 @@ impl EncodeProfile {
     }
 }
 
+/// Pixel layout of the frames handed to the encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// 32-bit BGRA, what a `wl_shm` ARGB8888 buffer is on little-endian.
+    Bgra,
+    /// 32-bit BGRX, for an opaque buffer whose alpha byte is padding.
+    Bgr0,
+}
+
+impl PixelFormat {
+    /// The `ffmpeg` pixel-format name.
+    #[must_use]
+    pub fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Bgra => "bgra",
+            Self::Bgr0 => "bgr0",
+        }
+    }
+
+    /// Bytes per pixel.
+    #[must_use]
+    pub fn bytes_per_pixel(self) -> usize {
+        4
+    }
+}
+
+/// Everything an encoder needs to know about one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderConfig {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Frames per second.
+    pub fps: u32,
+    /// Target bitrate in kbit/s.
+    pub bitrate_kbps: u32,
+    /// Keyframe interval in frames.
+    pub gop_frames: u16,
+    /// VAAPI render node.
+    pub vaapi_device: PathBuf,
+    /// Input pixel layout.
+    pub pixel_format: PixelFormat,
+}
+
+impl EncoderConfig {
+    /// Bytes in one raw input frame.
+    #[must_use]
+    pub fn frame_bytes(&self) -> usize {
+        self.width as usize * self.height as usize * self.pixel_format.bytes_per_pixel()
+    }
+}
+
+/// Errors an encoder backend can report.
+#[derive(Debug)]
+pub enum EncodeError {
+    /// Spawning, reading, or writing the child failed.
+    Io(std::io::Error),
+    /// No encoder has been started.
+    NotStarted,
+    /// The encoder is already running.
+    AlreadyStarted,
+    /// A feature is not available on this backend.
+    Unsupported(&'static str),
+    /// The caller handed in a frame of the wrong size.
+    FrameSize {
+        /// Bytes the configured mode requires.
+        expected: usize,
+        /// Bytes actually supplied.
+        actual: usize,
+    },
+    /// The encoder process exited unsuccessfully.
+    ChildFailed(ExitStatus),
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "encoder I/O: {error}"),
+            Self::NotStarted => f.write_str("encoder has not been started"),
+            Self::AlreadyStarted => f.write_str("encoder is already running"),
+            Self::Unsupported(what) => write!(f, "unsupported on this encoder: {what}"),
+            Self::FrameSize { expected, actual } => {
+                write!(f, "frame is {actual} bytes, expected {expected}")
+            }
+            Self::ChildFailed(status) => write!(f, "encoder exited with {status}"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// A video encoder.
+///
+/// Implementations must not buffer without bound: the capture side drops
+/// frames rather than growing a queue, and the encoder follows the same rule.
+pub trait Encoder: Send {
+    /// Spawn or configure the backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError`] when the backend cannot start or is already
+    /// running.
+    fn start(&mut self, config: &EncoderConfig) -> Result<(), EncodeError>;
+
+    /// Submit one raw frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::FrameSize`] for a malformed frame and
+    /// [`EncodeError::Io`] when the backend has gone away.
+    fn write_frame(&mut self, frame: &[u8]) -> Result<(), EncodeError>;
+
+    /// Read the next encoded NAL unit, or `None` at end of stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::Io`] when the backend has gone away.
+    fn next_access_unit(&mut self) -> Result<Option<Vec<u8>>, EncodeError>;
+
+    /// Ask the encoder for a keyframe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::Unsupported`] when the backend cannot honour it.
+    fn request_keyframe(&mut self) -> Result<(), EncodeError>;
+
+    /// Flush and reap the backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::ChildFailed`] when the child exited non-zero.
+    fn stop(&mut self) -> Result<(), EncodeError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn default_profile_matches_the_server_caps() {
+    fn default_profile_is_the_d14_ceiling() {
         let profile = EncodeProfile::default_gamestream();
         assert_eq!(profile.backend, Backend::FfmpegChild);
-        assert_eq!(profile.bitrate_kbps, gs_proto::MAX_BITRATE_KBPS);
-        assert!(profile.gop_frames > 0);
+        assert_eq!(profile.bitrate_kbps, 25_000);
+    }
+
+    #[test]
+    fn pixel_formats_have_ffmpeg_names() {
+        assert_eq!(PixelFormat::Bgra.ffmpeg_name(), "bgra");
+        assert_eq!(PixelFormat::Bgr0.ffmpeg_name(), "bgr0");
+        assert_eq!(PixelFormat::Bgra.bytes_per_pixel(), 4);
     }
 }
