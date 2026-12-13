@@ -1247,7 +1247,7 @@ Panel {
 
               PanelSectionHeader {
                 id: devicesHeader
-                text: "CHROMECAST"
+                text: root.transport === "gamestream" ? "CHROMECAST (legacy)" : "CHROMECAST"
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 anchors.left: parent.left
@@ -1354,6 +1354,16 @@ Panel {
                 : Model.tr(root.uiLanguage, "daemon_offline")
               color: root.gsDaemonConnected
                 ? Qt.darker(root.foreground, 1.3) : Color.urgent
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+              wrapMode: Text.Wrap
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: "The client chooses the mode; this host clamps it to 1080p60 · 25 Mbps · H.264 4:2:0 8-bit SDR."
+              color: Qt.darker(root.foreground, 1.4)
               font.family: root.fontFamily
               font.pixelSize: root.captionSize
               wrapMode: Text.Wrap
@@ -1792,6 +1802,10 @@ Panel {
             Row {
               width: parent.width
               spacing: Style.space(8)
+              // M4-T6: GameStream takes its mode from the client (clamped to
+              // the D14 caps), so these choices only shape a Chromecast cast.
+              enabled: root.transport === "chromecast"
+              opacity: enabled ? 1 : 0.45
 
               Column {
                 spacing: Style.space(2)

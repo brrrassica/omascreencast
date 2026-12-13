@@ -235,6 +235,11 @@ Item {
       gsPhase = event.phase
       gsSession = event.session
       gsDetail = event.detail
+      // M6-T2: the drop policy decides whether the virtual output survives a
+      // client drop. "keep" leaves it for the client to reconnect to.
+      if (event.phase === "disconnected" && dropPolicy === "remove") {
+        gsCancelSession()
+      }
     } else if (event.kind === "pairing_pending") {
       var next = []
       var found = false
@@ -284,7 +289,11 @@ Item {
 
   function gsSetTransport(value) {
     transport = String(value)
-    if (gsActive) gsConnect()
+    if (gsActive) {
+      gsConnect()
+    } else {
+      startDiscovery()
+    }
   }
 
   function connectOptions() {
@@ -892,7 +901,10 @@ Item {
         root.ready = true
         if (d.pythonOk) {
           root.lastError = ""
-          root.startDiscovery()
+          // GameStream is served by the daemon, not by the Chromecast engine;
+          // discovery only runs while the Chromecast transport is selected
+          // (M4-T7).
+          if (root.transport === "chromecast") root.startDiscovery()
         } else {
           root.lastError = "Missing Python dependencies — open Doctor"
         }
