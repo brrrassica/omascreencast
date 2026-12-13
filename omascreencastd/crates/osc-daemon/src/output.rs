@@ -58,6 +58,14 @@ pub trait OutputManager: std::fmt::Debug + Send + Sync {
     ///
     /// [`OutputError`] when the compositor refuses or is unavailable.
     fn remove_output(&self, name: &str) -> Result<(), OutputError>;
+
+    /// Every output name the compositor currently reports.
+    ///
+    /// # Errors
+    ///
+    /// [`OutputError`] when the compositor is unavailable or its listing cannot
+    /// be parsed.
+    fn list_outputs(&self) -> Result<Vec<String>, OutputError>;
 }
 
 /// An [`OutputManager`] backed by `hyprctl`.
@@ -134,6 +142,10 @@ impl HyprlandOutput {
 }
 
 impl OutputManager for HyprlandOutput {
+    fn list_outputs(&self) -> Result<Vec<String>, OutputError> {
+        self.monitor_names()
+    }
+
     fn create_headless(&self, mode: StreamMode) -> Result<String, OutputError> {
         let before = self.monitor_names()?;
         self.run("create", &["output", "create", "headless"])?;

@@ -18,7 +18,7 @@ use gs_crypto::{Identity, TrustStore, identity_paths, paths_under};
 use gs_proto::ipc::{CommandReply, IpcCommand};
 use osc_daemon::control::{control_path, send_command};
 use osc_daemon::{
-    ControlServer, DaemonState, DiscoveryServer, HttpServer, HubEventSink, IpcHub, IpcServer,
+    ControlServer, HyprlandOutput, DaemonState, DiscoveryServer, HttpServer, HubEventSink, IpcHub, IpcServer,
     RtspServer, SessionManager, command_handler,
 };
 use tracing_subscriber::EnvFilter;
@@ -192,6 +192,28 @@ fn serve(
         https_port,
         rtsp_port,
     );
+    // M6-T1/T4: converge any record a crash left behind before a new session
+    // can start. Foreign HEADLESS outputs are reported, never removed.
+    if let Ok(path) = osc_daemon::state_path() {
+        match osc_daemon::reconcile(&HyprlandOutput::new(), &path) {
+            Ok(report) => {
+                for name in &report.removed {
+                    eprintln!("omascreencastd: reconciled and removed {name}");
+                }
+                for name in &report.orphans {
+                    eprintln!(
+                        "omascreencastd: {name} is a headless output this host does not own; leaving it alone"
+                    );
+                }
+                for error in &report.errors {
+                    eprintln!("omascreencastd: could not reconcile {error}");
+                }
+            }
+            Err(error) => {
+                eprintln!("omascreencastd: startup reconciliation skipped: {error}");
+            }
+        }
+    }
     // The session manager must be installed before the state is shared, so
     // `/launch`, the RTSP server, and `status` all see the same one.
     let sessions = Arc::new(SessionManager::new(hub.clone()));

@@ -645,6 +645,10 @@ mod tests {
         fn remove_output(&self, _name: &str) -> Result<(), OutputError> {
             Ok(())
         }
+
+        fn list_outputs(&self) -> Result<Vec<String>, OutputError> {
+            Ok(Vec::new())
+        }
     }
 
     fn connection() -> (Arc<SessionManager>, Connection) {

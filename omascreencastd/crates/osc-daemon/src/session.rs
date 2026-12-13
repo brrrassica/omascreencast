@@ -19,6 +19,7 @@
 //! permanently busy state (the output becomes an orphan for M6-T1 to reconcile,
 //! not a lock on the session slot).
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gs_http::{LaunchOutcome, SessionController, SessionError};
@@ -27,6 +28,7 @@ use gs_proto::{StreamMode, dto::LaunchParams};
 
 use crate::ipc::IpcHub;
 use crate::output::{HyprlandOutput, OutputManager};
+use crate::state::{self, RecordedSession};
 
 /// The mode used when the client omits `mode=` or sends something unparseable.
 ///
@@ -54,22 +56,74 @@ pub struct SessionManager {
     outputs: Arc<dyn OutputManager>,
     hub: IpcHub,
     active: Mutex<Option<ActiveSession>>,
+    /// Where the on-disk record lives; `None` in tests that do not persist.
+    state_path: Option<PathBuf>,
 }
 
 impl SessionManager {
     /// Build a manager over a real `hyprctl` boundary and an event hub.
     #[must_use]
     pub fn new(hub: IpcHub) -> Self {
-        Self::with_outputs(Arc::new(HyprlandOutput::new()), hub)
+        Self::with_state(
+            Arc::new(HyprlandOutput::new()),
+            hub,
+            state::state_path().ok(),
+        )
     }
 
     /// Build a manager with an explicit output boundary, for tests.
     #[must_use]
     pub fn with_outputs(outputs: Arc<dyn OutputManager>, hub: IpcHub) -> Self {
+        Self::with_state(outputs, hub, None)
+    }
+
+    /// Build a manager that persists to `state_path`, for reconciliation tests.
+    #[must_use]
+    pub fn with_state(
+        outputs: Arc<dyn OutputManager>,
+        hub: IpcHub,
+        state_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             outputs,
             hub,
             active: Mutex::new(None),
+            state_path,
+        }
+    }
+
+    /// Write the record after a slot change.
+    ///
+    /// `active` is the new session (or `None`), and `removed` names an output
+    /// whose removal succeeded and which should leave the owned list. A write
+    /// failure is logged, not fatal: streaming must not stop because a state
+    /// file is read-only, and the next successful write repairs the record.
+    fn persist(&self, active: Option<&ActiveSession>, removed: Option<&str>) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        let mut record = match state::load(path) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the session record; not overwriting it");
+                return;
+            }
+        };
+        record.active = active.map(|session| RecordedSession {
+            name: session.output.clone(),
+            mode: session.mode.to_wire(),
+            phase: String::from("casting"),
+        });
+        if let Some(session) = active
+            && !record.owned_outputs.contains(&session.output)
+        {
+            record.owned_outputs.push(session.output.clone());
+        }
+        if let Some(name) = removed {
+            record.owned_outputs.retain(|owned| owned != name);
+        }
+        if let Err(error) = state::save(path, &record) {
+            tracing::warn!(%error, "could not persist the session record");
         }
     }
 
@@ -104,11 +158,13 @@ impl SessionController for SessionManager {
         let output = self.outputs.create_headless(mode).map_err(|error| {
             SessionError::Unavailable(format!("could not create the stream output: {error}"))
         })?;
-        *slot = Some(ActiveSession {
+        let active = ActiveSession {
             output: output.clone(),
             mode,
-        });
+        };
+        *slot = Some(active.clone());
         drop(slot);
+        self.persist(Some(&active), None);
         self.hub.emit(&IpcEvent::session_phase(
             &output,
             phase::CASTING,
@@ -138,6 +194,7 @@ impl SessionController for SessionManager {
             return Ok(());
         };
         let removal = self.outputs.remove_output(&active.output);
+        self.persist(None, removal.is_ok().then_some(active.output.as_str()));
         self.hub.emit(&IpcEvent::session_phase(
             &active.output,
             phase::DISCONNECTED,
@@ -182,6 +239,10 @@ mod tests {
         fn remove_output(&self, name: &str) -> Result<(), crate::output::OutputError> {
             self.removed.lock().unwrap().push(name.to_owned());
             Ok(())
+        }
+
+        fn list_outputs(&self) -> Result<Vec<String>, crate::output::OutputError> {
+            Ok(Vec::new())
         }
     }
 
@@ -250,6 +311,24 @@ mod tests {
         assert!(!manager.is_streaming());
         // The slot is free again.
         assert!(manager.launch(&params("1920x1080x60")).is_ok());
+    }
+
+    #[test]
+    fn launch_and_cancel_keep_the_record_in_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let outputs = Arc::new(FakeOutputs::default());
+        let manager = SessionManager::with_state(outputs, IpcHub::new(), Some(path.clone()));
+
+        manager.launch(&params("1920x1080x60")).unwrap();
+        let record = state::load(&path).unwrap();
+        assert_eq!(record.active.unwrap().name, "HEADLESS-1");
+        assert_eq!(record.owned_outputs, [String::from("HEADLESS-1")]);
+
+        manager.cancel().unwrap();
+        let record = state::load(&path).unwrap();
+        assert!(record.active.is_none());
+        assert!(record.owned_outputs.is_empty());
     }
 
     #[test]

@@ -26,6 +26,7 @@ gs-mdns = { path = "../gs-mdns" }
 gs-proto = { workspace = true }
 gs-rtsp = { path = "../gs-rtsp" }
 gs-stream = { path = "../gs-stream" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
