@@ -62,9 +62,12 @@ pub enum WaylandShmError {
     /// Frames were requested before [`Capture::start`].
     #[error("capture has not been started")]
     NotStarted,
-    /// The compositor produced no frame.
+    /// The compositor produced no frame in time.
     #[error("capture produced no frame")]
     NoFrame,
+    /// Reading the Wayland socket failed.
+    #[error("Wayland read: {0}")]
+    Read(String),
 }
 
 struct OutputEntry {
@@ -217,6 +220,46 @@ impl WaylandShm {
             .and_then(|entry| entry.name.as_deref())
     }
 
+    /// Dispatch events until `done` is true for the current frame, or 2 s pass.
+    fn pump_until(
+        &mut self,
+        done: impl Fn(&CaptureBuffer) -> bool,
+    ) -> Result<(), WaylandShmError> {
+        use nix::poll::{PollFd, PollFlags, poll};
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if self.state.buffer.as_ref().is_some_and(&done) {
+                return Ok(());
+            }
+            if std::time::Instant::now() > deadline {
+                return Err(WaylandShmError::NoFrame);
+            }
+            // Requests queued by a dispatch handler (the copy, the pool) are
+            // still in the outgoing buffer until a flush; a read would then
+            // wait for a reply the compositor was never sent.
+            self.event_queue
+                .flush()
+                .map_err(|error| WaylandShmError::Read(error.to_string()))?;
+            if let Some(guard) = self.event_queue.prepare_read() {
+                let mut descriptors = [PollFd::new(guard.connection_fd(), PollFlags::POLLIN)];
+                match poll(&mut descriptors, 50u16) {
+                    Ok(0) => continue, // dropping the guard cancels the read
+                    Ok(_) => {
+                        guard
+                            .read()
+                            .map_err(|error| WaylandShmError::Read(error.to_string()))?;
+                    }
+                    Err(error) => {
+                        return Err(WaylandShmError::Io(std::io::Error::from_raw_os_error(
+                            error as i32,
+                        )));
+                    }
+                }
+            }
+            self.event_queue.dispatch_pending(&mut self.state)?;
+        }
+    }
+
     fn destroy_current(&mut self) {
         if let Some(mut current) = self.state.buffer.take() {
             if let Some(buffer) = current.buffer.take() {
@@ -267,27 +310,17 @@ impl Capture for WaylandShm {
         // Wait for the buffer description before asking for the copy: the
         // compositor sends `buffer`/`buffer_done` asynchronously, and the copy
         // request must be flushed after the buffer exists.
-        self.event_queue.roundtrip(&mut self.state)?;
+        self.pump_until(|current| current.buffer.is_some() || current.failed.is_some())?;
         if let Some(current) = self.state.buffer.as_mut()
             && let (Some(frame), Some(buffer)) = (current.frame.as_ref(), current.buffer.as_ref())
         {
             frame.copy(buffer);
             current.copied = true;
         }
-        // The copy completes asynchronously: the sync done of one round-trip can
-        // arrive before the compositor has written the frame, so poll until the
-        // frame is ready, failed, or the compositor goes quiet.
-        for _ in 0..8 {
-            self.event_queue.roundtrip(&mut self.state)?;
-            let done = self
-                .state
-                .buffer
-                .as_ref()
-                .is_none_or(|buffer| buffer.ready || buffer.failed.is_some());
-            if done {
-                break;
-            }
-        }
+        // The copy completes asynchronously, so wait on the socket rather than
+        // spinning round-trips: a busy loop can outrun the compositor and
+        // declare a healthy frame missing.
+        self.pump_until(|current| current.ready || current.failed.is_some())?;
 
         let current = self.state.buffer.as_ref().ok_or(WaylandShmError::NoFrame)?;
         if let Some(failed) = &current.failed {
@@ -541,6 +574,8 @@ mod tests {
         let frame = capture.next_frame().unwrap().expect("a frame");
         assert!(frame.width > 0 && frame.height > 0);
         assert_eq!(capture.frame_data().len(), frame.stride * frame.height as usize);
+        let second = capture.next_frame().unwrap().expect("a second frame");
+        assert_eq!(second.width, frame.width);
         capture.stop().unwrap();
     }
 }
