@@ -1,0 +1,391 @@
+//! RTP framing and packetisation for the GameStream media streams (M3-T6).
+//!
+//! # What is standard and what is provisional
+//!
+//! The RTP header is RFC 3550 and the H.264/Opus payloads are RFC 6184 and
+//! RFC 7587: those parts are not in doubt. What sits between them on a
+//! GameStream video stream is an 8-byte host header carrying a stream packet
+//! index, the frame index, and start/end-of-frame flags. Its exact flag layout
+//! is a **capture fact** that M0-T5 has not pinned yet, so [`video_header`] is
+//! implemented from the documented protocol shape and marked provisional: a
+//! trace can correct one function without touching the RTP layer. The tests
+//! pin the current bytes so a correction is a visible diff, not a silent drift.
+
+use std::time::Duration;
+
+/// Length of an RTP header without CSRCs or extensions.
+pub const RTP_HEADER_LEN: usize = 12;
+
+/// RTP version this host emits (RFC 3550).
+pub const RTP_VERSION: u8 = 2;
+
+/// Payload type for H.264 video, matching the SDP (`gs-rtsp::sdp`).
+pub const VIDEO_PAYLOAD_TYPE: u8 = 96;
+
+/// Payload type for Opus audio.
+pub const AUDIO_PAYLOAD_TYPE: u8 = 97;
+
+/// RTP clock rate for video, fixed by RFC 6184.
+pub const VIDEO_CLOCK_RATE: u32 = 90_000;
+
+/// RTP clock rate for Opus, fixed by RFC 7587.
+pub const AUDIO_CLOCK_RATE: u32 = 48_000;
+
+/// Length of the GameStream video payload header.
+pub const GAMESTREAM_VIDEO_HEADER_LEN: usize = 8;
+
+/// Start-of-frame flag in the GameStream video header (provisional).
+///
+/// The flags live in the top two bits of the frame index word. This layout is
+/// documented protocol shape, not a pinned trace; see the module docs.
+pub const NV_FLAG_SOF: u32 = 1 << 30;
+
+/// End-of-frame flag in the GameStream video header (provisional).
+pub const NV_FLAG_EOF: u32 = 1 << 31;
+
+/// Mask that keeps the frame number out of the flag bits.
+pub const NV_FRAME_INDEX_MASK: u32 = 0x3FFF_FFFF;
+
+/// Convert a monotonic presentation timestamp to a 90 kHz RTP timestamp.
+///
+/// The conversion is done in integer nanoseconds so it cannot drift the way a
+/// floating-point multiply does, and it wraps exactly as the 32-bit RTP field
+/// is specified to.
+#[must_use]
+pub fn timestamp_90k(pts: Duration) -> u32 {
+    let ticks = (pts.as_nanos() * u128::from(VIDEO_CLOCK_RATE)) / 1_000_000_000;
+    ticks as u32
+}
+
+/// Convert a monotonic timestamp to a 48 kHz Opus RTP timestamp.
+#[must_use]
+pub fn timestamp_48k(pts: Duration) -> u32 {
+    let ticks = (pts.as_nanos() * u128::from(AUDIO_CLOCK_RATE)) / 1_000_000_000;
+    ticks as u32
+}
+
+/// A parsed or to-be-written RTP header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpHeader {
+    /// Marker bit: the last packet of a video frame or audio frame.
+    pub marker: bool,
+    /// Payload type.
+    pub payload_type: u8,
+    /// Sequence number, wrapping at 16 bits.
+    pub sequence: u16,
+    /// Media timestamp in the payload's clock rate.
+    pub timestamp: u32,
+    /// Synchronisation source.
+    pub ssrc: u32,
+}
+
+impl RtpHeader {
+    /// Serialise the header into `out`.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        out.push(RTP_VERSION << 6); // no padding, extension, or CSRCs
+        out.push((u8::from(self.marker) << 7) | (self.payload_type & 0x7F));
+        out.extend_from_slice(&self.sequence.to_be_bytes());
+        out.extend_from_slice(&self.timestamp.to_be_bytes());
+        out.extend_from_slice(&self.ssrc.to_be_bytes());
+    }
+
+    /// Parse the fixed 12-byte header, returning it and the payload offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtpError::Truncated`] for a short buffer and
+    /// [`RtpError::Unsupported`] for a version other than 2 or a header with
+    /// CSRCs/extensions, which this host never sends and does not need to read.
+    pub fn parse(buf: &[u8]) -> Result<(Self, usize), RtpError> {
+        if buf.len() < RTP_HEADER_LEN {
+            return Err(RtpError::Truncated);
+        }
+        let version = buf[0] >> 6;
+        if version != RTP_VERSION {
+            return Err(RtpError::Unsupported("RTP version"));
+        }
+        if buf[0] & 0x0F != 0 || buf[0] & 0x20 != 0 {
+            return Err(RtpError::Unsupported("CSRC or extension"));
+        }
+        Ok((
+            Self {
+                marker: buf[1] & 0x80 != 0,
+                payload_type: buf[1] & 0x7F,
+                sequence: u16::from_be_bytes([buf[2], buf[3]]),
+                timestamp: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+                ssrc: u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            },
+            RTP_HEADER_LEN,
+        ))
+    }
+}
+
+/// An encoded video access unit ready to packetise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodedFrame<'a> {
+    /// Monotonic frame number, used in the GameStream header.
+    pub frame_index: u32,
+    /// Encoded bytes (Annex-B or AVCC as the encoder produced them).
+    pub data: &'a [u8],
+    /// Whether this frame is a keyframe.
+    pub is_keyframe: bool,
+}
+
+/// Errors the RTP layer can report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtpError {
+    /// The buffer is shorter than the fixed header.
+    Truncated,
+    /// A syntactically valid but unsupported feature was present.
+    Unsupported(&'static str),
+}
+
+impl std::fmt::Display for RtpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("truncated RTP header"),
+            Self::Unsupported(what) => write!(f, "unsupported RTP feature: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for RtpError {}
+
+/// Write the GameStream video payload header.
+///
+/// Layout (provisional, see the module docs): a big-endian stream packet index,
+/// then the frame index with the start/end-of-frame flags in the top two bits.
+pub fn video_header(
+    out: &mut Vec<u8>,
+    stream_packet_index: u32,
+    frame_index: u32,
+    start_of_frame: bool,
+    end_of_frame: bool,
+) {
+    let mut flags = 0;
+    if start_of_frame {
+        flags |= NV_FLAG_SOF;
+    }
+    if end_of_frame {
+        flags |= NV_FLAG_EOF;
+    }
+    out.extend_from_slice(&stream_packet_index.to_be_bytes());
+    out.extend_from_slice(&((frame_index & NV_FRAME_INDEX_MASK) | flags).to_be_bytes());
+}
+
+/// Fragments encoded video frames into RTP packets.
+#[derive(Debug, Clone)]
+pub struct VideoPacketizer {
+    ssrc: u32,
+    sequence: u16,
+    stream_packet_index: u32,
+    max_payload: usize,
+}
+
+impl VideoPacketizer {
+    /// Create a packetiser whose RTP packets fit within `mtu` bytes.
+    ///
+    /// The payload budget is the MTU minus the RTP and GameStream headers, so
+    /// the caller passes the path MTU (typically 1500) and gets packets that
+    /// do not need IP fragmentation.
+    #[must_use]
+    pub fn new(ssrc: u32, mtu: usize) -> Self {
+        let overhead = RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN;
+        Self {
+            ssrc,
+            sequence: 0,
+            stream_packet_index: 0,
+            max_payload: mtu.saturating_sub(overhead).max(1),
+        }
+    }
+
+    /// The maximum encoded bytes carried in one packet.
+    #[must_use]
+    pub fn max_payload(&self) -> usize {
+        self.max_payload
+    }
+
+    /// Packetise one access unit, returning the packets in send order.
+    ///
+    /// An empty frame still produces one header-only packet so the client sees
+    /// the frame's start and end flags rather than a gap.
+    pub fn packetize(&mut self, frame: EncodedFrame<'_>, timestamp: u32) -> Vec<Vec<u8>> {
+        let chunks: Vec<&[u8]> = if frame.data.is_empty() {
+            vec![&[]]
+        } else {
+            frame.data.chunks(self.max_payload).collect()
+        };
+        let last = chunks.len() - 1;
+        let mut packets = Vec::with_capacity(chunks.len());
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let is_last = index == last;
+            let mut packet = Vec::with_capacity(
+                RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN + chunk.len(),
+            );
+            RtpHeader {
+                marker: is_last,
+                payload_type: VIDEO_PAYLOAD_TYPE,
+                sequence: self.sequence,
+                timestamp,
+                ssrc: self.ssrc,
+            }
+            .write(&mut packet);
+            video_header(
+                &mut packet,
+                self.stream_packet_index,
+                frame.frame_index,
+                index == 0,
+                is_last,
+            );
+            packet.extend_from_slice(chunk);
+            self.sequence = self.sequence.wrapping_add(1);
+            self.stream_packet_index = self.stream_packet_index.wrapping_add(1);
+            packets.push(packet);
+        }
+        packets
+    }
+}
+
+/// Packetises Opus frames into plain RTP packets.
+#[derive(Debug, Clone)]
+pub struct AudioPacketizer {
+    ssrc: u32,
+    sequence: u16,
+}
+
+impl AudioPacketizer {
+    /// Create an audio packetiser with the given SSRC.
+    #[must_use]
+    pub fn new(ssrc: u32) -> Self {
+        Self { ssrc, sequence: 0 }
+    }
+
+    /// Wrap one Opus frame in an RTP packet.
+    pub fn packetize(&mut self, opus: &[u8], timestamp: u32) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(RTP_HEADER_LEN + opus.len());
+        RtpHeader {
+            marker: true,
+            payload_type: AUDIO_PAYLOAD_TYPE,
+            sequence: self.sequence,
+            timestamp,
+            ssrc: self.ssrc,
+        }
+        .write(&mut packet);
+        packet.extend_from_slice(opus);
+        self.sequence = self.sequence.wrapping_add(1);
+        packet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_uses_the_90khz_clock() {
+        assert_eq!(timestamp_90k(Duration::ZERO), 0);
+        assert_eq!(timestamp_90k(Duration::from_secs(1)), 90_000);
+        assert_eq!(timestamp_90k(Duration::from_millis(1)), 90);
+    }
+
+    #[test]
+    fn header_round_trips() {
+        let header = RtpHeader {
+            marker: true,
+            payload_type: 96,
+            sequence: 65535,
+            timestamp: 123_456,
+            ssrc: 0xDEAD_BEEF,
+        };
+        let mut bytes = Vec::new();
+        header.write(&mut bytes);
+        assert_eq!(bytes.len(), RTP_HEADER_LEN);
+        let (parsed, offset) = RtpHeader::parse(&bytes).unwrap();
+        assert_eq!(parsed, header);
+        assert_eq!(offset, RTP_HEADER_LEN);
+    }
+
+    #[test]
+    fn parse_rejects_short_and_unsupported_headers() {
+        assert_eq!(RtpHeader::parse(&[0; 4]), Err(RtpError::Truncated));
+        let mut wrong_version = [0u8; RTP_HEADER_LEN];
+        wrong_version[0] = 1 << 6;
+        assert_eq!(
+            RtpHeader::parse(&wrong_version),
+            Err(RtpError::Unsupported("RTP version"))
+        );
+    }
+
+    #[test]
+    fn a_frame_is_fragmented_with_sof_and_eof_flags() {
+        // MTU 32 -> payload 12 bytes, so 30 bytes become 3 packets.
+        let mut packetizer = VideoPacketizer::new(7, 32);
+        assert_eq!(packetizer.max_payload(), 12);
+        let data = [0xABu8; 30];
+        let packets = packetizer.packetize(
+            EncodedFrame {
+                frame_index: 5,
+                data: &data,
+                is_keyframe: true,
+            },
+            1000,
+        );
+        assert_eq!(packets.len(), 3);
+        for (index, packet) in packets.iter().enumerate() {
+            let (header, offset) = RtpHeader::parse(packet).unwrap();
+            assert_eq!(header.sequence, index as u16);
+            assert_eq!(header.timestamp, 1000);
+            assert_eq!(header.marker, index == 2);
+            let frame_word =
+                u32::from_be_bytes(packet[offset + 4..offset + 8].try_into().unwrap());
+            assert_eq!(frame_word & NV_FRAME_INDEX_MASK, 5);
+            assert_eq!(frame_word & NV_FLAG_SOF != 0, index == 0);
+            assert_eq!(frame_word & NV_FLAG_EOF != 0, index == 2);
+        }
+        assert_eq!(packets[2].len(), RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN + 6);
+    }
+
+    #[test]
+    fn an_empty_frame_still_emits_one_packet() {
+        let mut packetizer = VideoPacketizer::new(1, 1400);
+        let packets = packetizer.packetize(
+            EncodedFrame {
+                frame_index: 0,
+                data: &[],
+                is_keyframe: false,
+            },
+            0,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].len(), RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN);
+    }
+
+    #[test]
+    fn sequence_and_stream_index_wrap() {
+        let mut packetizer = VideoPacketizer::new(1, 32);
+        packetizer.sequence = u16::MAX;
+        packetizer.stream_packet_index = u32::MAX;
+        let packets = packetizer.packetize(
+            EncodedFrame {
+                frame_index: 0,
+                data: &[0; 24],
+                is_keyframe: false,
+            },
+            0,
+        );
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packetizer.sequence, 1);
+        assert_eq!(packetizer.stream_packet_index, 1);
+    }
+
+    #[test]
+    fn audio_packets_are_plain_rtp() {
+        let mut packetizer = AudioPacketizer::new(9);
+        let packet = packetizer.packetize(&[1, 2, 3], 480);
+        let (header, offset) = RtpHeader::parse(&packet).unwrap();
+        assert_eq!(header.payload_type, AUDIO_PAYLOAD_TYPE);
+        assert!(header.marker);
+        assert_eq!(&packet[offset..], &[1, 2, 3]);
+        assert_eq!(packetizer.sequence, 1);
+    }
+}

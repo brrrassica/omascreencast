@@ -1,11 +1,21 @@
 //! The control channel, RTP packetisation, and pacing.
 //!
-//! **Scaffold only.** Lands in M3-T6 (packetiser), M3-T7 (pacer), M3-T8
-//! (control channel), and M3-T9 (IDR on request). The pipeline rules in
+//! The RTP framing and the token-bucket pacer are implemented here; the
+//! control-channel wire format remains a classification scaffold until the
+//! M0-T5 capture pins its bytes. The pipeline rules in
 //! `plans/towards-0.2.0.md` §2.4 are non-negotiable: stamp at capture, drop at
 //! capture, pace with a token bucket, honour IDR requests out-of-band.
 
 #![deny(missing_docs)]
+
+pub mod pacer;
+pub mod rtp;
+
+pub use pacer::Pacer;
+pub use rtp::{
+    AudioPacketizer, EncodedFrame, RtpError, RtpHeader, VideoPacketizer, timestamp_48k,
+    timestamp_90k,
+};
 
 /// The control-channel packet types the host must answer in 0.2.0.
 ///
