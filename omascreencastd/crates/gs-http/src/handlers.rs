@@ -196,6 +196,17 @@ fn pair(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Respon
         "getservercert" => {
             let pem = std::str::from_utf8(state.identity().certificate_pem())
                 .map_err(|error| HttpError::Internal(error.to_string()))?;
+            // A client that retries pairing starts the handshake over. Replace
+            // a session still waiting for approval instead of keeping it, or
+            // the new clientchallenge is rejected as out of order.
+            if let Some(id) = state.session_for_address(peer.address) {
+                if matches!(
+                    state.phase_of(&id),
+                    Some(PairingPhase::AwaitingApproval | PairingPhase::AwaitingClientChallenge)
+                ) {
+                    state.cancel_pairing(&id);
+                }
+            }
             // Remember the pairing attempt (and the salt the client chose) so the
             // custom-approval and proof phases have a session to hang off.
             if state.session_for_address(peer.address).is_none() {
@@ -255,7 +266,24 @@ fn pair_client_challenge(
             &response.proof,
         )));
     }
-    Ok(xml_response(xml::status(true)))
+    // The client is showing the PIN and waiting on this response, so hold the
+    // connection open until the operator approves (Sunshine does the same).
+    // Bounded so an abandoned request cannot pin a connection thread forever;
+    // each connection has its own thread.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Some(response) = state.challenge_response(&id) {
+            return Ok(xml_response(xml::challengeresponse(
+                &response.challenge,
+                &response.proof,
+            )));
+        }
+        if state.phase_of(&id).is_none() || std::time::Instant::now() >= deadline {
+            break;
+        }
+    }
+    Ok(xml_response(xml::status(false)))
 }
 
 /// Phase 3 driven by a `/pair?serverchallengeresp=<hex>` request.

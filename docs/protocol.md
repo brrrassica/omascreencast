@@ -123,7 +123,7 @@ The HTTP status stays `200` even for a protocol-level failure; the client reads
 |---|---|---|---|
 | GET | `/serverinfo` | no | Host capabilities and pairing state. |
 | GET | `/applist` | no | Advertised apps. |
-| GET | `/getservercert` | no | Host certificate in PEM form. |
+| GET | `/getservercert` | no | Host certificate, hex-encoded PEM in `<plaincert>`. |
 | GET | `/pair` | no | Start pairing (also serves the first phase when `phrase=getservercert`). |
 | POST | `/clientchallenge` | no | Pairing phase 1: client challenge. |
 | POST | `/serverchallengeresp` | no | Pairing phase 2: client fetches the server challenge response. |
@@ -145,7 +145,7 @@ launch button:
 | `GfeVersion` | Server feature version. | `7.1.431.0` |
 | `uniqueid` | Stable host id derived from the certificate. | Per identity. |
 | `HttpsPort` | Control port. | `47984` |
-| `ExternalPort` | Port outside the LAN; equal to `HttpsPort` here. | `47984` |
+| `ExternalPort` | Plaintext HTTP port for a remote client (Sunshine extension). It is the HTTP discovery port, **not** `HttpsPort`. | `47989` |
 | `mac` | Host MAC address. | Machine MAC. |
 | `LocalIP` | LAN address the client should use. | Default-route address. |
 | `ServerCodecModeSupport` | Codec capability bitmask. | `1` (H.264 only). |
