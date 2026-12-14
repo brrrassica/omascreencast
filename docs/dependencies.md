@@ -69,7 +69,8 @@ sudo pacman -S python-pychromecast python-zeroconf wf-recorder ffmpeg
 
 **GameStream** needs its inbound port set reachable on the LAN. `omascreencastd
 doctor` reports a conflict before the daemon starts; nothing is applied
-automatically:
+automatically. The role of each port and the full protocol exchange are in
+[`protocol.md`](protocol.md):
 
 ```sh
 sudo ufw allow 47984/tcp   # HTTPS control
@@ -77,6 +78,7 @@ sudo ufw allow 47989/tcp   # plaintext discovery
 sudo ufw allow 48010/tcp   # RTSP
 sudo ufw allow 47999/udp   # control channel
 sudo ufw allow 47998/udp   # video RTP
+sudo ufw allow 48000/udp   # audio RTP
 ```
 
 **Chromecast (legacy)** fetches the HLS stream over one inbound TCP port, by
