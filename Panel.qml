@@ -52,22 +52,29 @@ Panel {
 
   // --- settings (M5) -----------------------------------------------------
   function currentSettings() {
+    // Derive from the raw inline entry, not the bound convenience properties:
+    // inside a settings-change handler those have not re-evaluated yet.
+    var v = Model.migrateSettings(root.settings || {})
     return {
-      codec: root.codec,
-      resolution: root.resolution,
-      fps: root.fps,
-      bitrateMbps: root.bitrateMbps,
-      audio: root.audio,
-      language: root.language,
-      deviceNickname: root.deviceNickname,
-      autoReconnect: root.autoReconnect,
-      dropPolicy: root.dropPolicy,
-      transport: root.transport
+      codec: String(v.codec || "auto"),
+      resolution: String(v.resolution || "1920x1080@60"),
+      fps: Number(v.fps || 30),
+      bitrateMbps: Number(v.bitrateMbps || 6),
+      audio: String(v.audio || "Off"),
+      language: String(v.language || "auto"),
+      deviceNickname: String(v.deviceNickname || ""),
+      autoReconnect: v.autoReconnect === true,
+      dropPolicy: String(v.dropPolicy || "keep"),
+      transport: String(v.transport || "gamestream")
     }
   }
 
   function applySettingsToService() {
-    if (root.service) root.service.applySettings(root.currentSettings())
+    // Only an instance that actually received the inline entry may push
+    // settings: the popup instance has the service but sees {}, and sending
+    // its defaults would clobber the real values.
+    if (!root.service || Object.keys(root.settings || {}).length === 0) return
+    root.service.applySettings(root.currentSettings())
   }
 
   // The transport is persisted like any other setting, and the service is told
@@ -95,12 +102,24 @@ Panel {
     applySettingsToService()
   }
 
-  Component.onCompleted: {
-    // Persist the inferred transport once, so the service and the manifest
-    // agree from then on.
-    if ((root.settings || {}).transport === undefined)
-      root.persistSettings({ transport: root.transport })
-    applySettingsToService()
+  // Only the bar-widget instance receives the inline entry; the popup
+  // instance sees {} and must not clobber the real settings with defaults.
+  Component.onCompleted: applySettingsToService()
+
+  // The shell delivers the widget's inline settings asynchronously, so the
+  // initial Component.onCompleted often sees {}. Re-apply whenever they
+  // arrive; otherwise the service keeps the manifest defaults forever.
+  onSettingsChanged: {
+    var raw = root.settings || {}
+    if (Object.keys(raw).length === 0) return
+    var values = Model.migrateSettings(raw)
+    // Persist the inferred transport once (M4-T6), but only once the entry is
+    // non-empty: a fresh install needs no migration.
+    if (raw.transport === undefined && Object.keys(raw).length > 0)
+      root.persistSettings({ transport: values.transport })
+    // Feed the raw values straight to the service: the settings-derived
+    // properties have not re-evaluated yet inside this handler.
+    if (root.service) root.service.applySettings(values)
   }
 
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family

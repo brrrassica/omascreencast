@@ -37,6 +37,15 @@ Item {
   readonly property string displayScript: scriptsDir + "/display_config.py"
   readonly property string daemonScript: scriptsDir + "/daemon.sh"
 
+  // The shell's per-widget settings live in shell.json. Reading the file here
+  // is deliberate: a service is a singleton while the panel exists once per
+  // monitor and popup, so pushing settings from a panel instance is racy
+  // (an instance without the inline entry can clobber a real value with a
+  // default). One watched file is the single source of truth.
+  readonly property string shellConfigPath:
+    (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config"))
+      + "/omarchy/shell.json"
+
   // --- shared state (read by Panel.qml) ---
   property var monitors: []
   property var devices: []
@@ -113,6 +122,9 @@ Item {
   property string gsNotice: ""
   property var gsControlQueue: []
   property bool gsControlBusy: false
+  // Last drop policy sent to this daemon connection, so a settings echo does
+  // not spam the control socket and a daemon restart re-sends it.
+  property string gsSentDropPolicy: ""
   readonly property string gsRuntimeDir: Quickshell.env("XDG_RUNTIME_DIR")
   readonly property string gsEventPath: gsRuntimeDir + "/omascreencast/daemon.sock"
   readonly property string gsControlPath: gsRuntimeDir + "/omascreencast/control.sock"
@@ -184,8 +196,47 @@ Item {
     codec = String(v.codec || "auto")
     dropPolicy = String(v.dropPolicy || "keep")
     transport = String(v.transport || "gamestream")
+    gsSyncDropPolicy()
     if (transport === "chromecast") gsStopDaemon()
     syncTransport()
+  }
+
+  // Find this plugin's entry anywhere in the shell.json tree.
+  function findPluginEntry(node, id) {
+    if (!node) return null
+    if (node instanceof Array) {
+      for (var i = 0; i < node.length; i++) {
+        var found = findPluginEntry(node[i], id)
+        if (found) return found
+      }
+      return null
+    }
+    if (typeof node !== "object") return null
+    if (String(node.id || "") === id) return node
+    for (var key in node) {
+      if (!Object.prototype.hasOwnProperty.call(node, key)) continue
+      var child = findPluginEntry(node[key], id)
+      if (child) return child
+    }
+    return null
+  }
+
+  function loadShellSettings(raw) {
+    try {
+      var entry = findPluginEntry(JSON.parse(String(raw || "{}")), pluginId)
+      if (entry) applySettings(entry)
+    } catch (error) {
+      lastError = "could not read shell settings: " + error
+    }
+  }
+
+  FileView {
+    id: shellConfig
+    path: root.shellConfigPath
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.loadShellSettings(text())
+    onFileChanged: reload()
   }
 
   // --- GameStream daemon client ----------------------------------------
@@ -244,6 +295,14 @@ Item {
     gsSendCommand({ command: "doctor" })
   }
 
+  // Tell the daemon what a client drop should do (M6-T2). Safe to call before
+  // the socket is up: the command waits in the queue.
+  function gsSyncDropPolicy() {
+    if (gsSentDropPolicy === dropPolicy) return
+    gsSentDropPolicy = dropPolicy
+    gsSendCommand({ command: "set_drop_policy", policy: dropPolicy })
+  }
+
   function gsHandleEvent(line) {
     var event = Model.parseDaemonEvent(line)
     if (!event) return
@@ -251,11 +310,8 @@ Item {
       gsPhase = event.phase
       gsSession = event.session
       gsDetail = event.detail
-      // M6-T2: the drop policy decides whether the virtual output survives a
-      // client drop. "keep" leaves it for the client to reconnect to.
-      if (event.phase === "disconnected" && dropPolicy === "remove") {
-        gsCancelSession()
-      }
+      // M6-T2: the daemon owns the drop policy now; the session card shows
+      // the phase/detail it reports for whichever policy took effect.
     } else if (event.kind === "pairing_pending") {
       var next = []
       var found = false
@@ -916,7 +972,12 @@ Item {
     path: root.gsEventPath
     onConnectionStateChanged: {
       root.gsDaemonConnected = connected
-      if (connected) root.gsRefreshHost()
+      if (connected) {
+        // A new daemon connection has its own default policy.
+        root.gsSentDropPolicy = ""
+        root.gsSyncDropPolicy()
+        root.gsRefreshHost()
+      }
     }
     onError: root.gsNotice = "event socket unavailable"
     parser: SplitParser {
