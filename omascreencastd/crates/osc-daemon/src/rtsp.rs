@@ -573,11 +573,12 @@ fn setup(
     request: &gs_rtsp::Request,
     wrap: impl FnOnce(Response) -> Response,
 ) -> Response {
-    // Moonlight sets up each stream separately: streamid=0 is video,
-    // streamid=1 is audio and streamid=2 is the control channel, each with its
-    // own UDP port pair. The control socket is already bound for the whole
-    // daemon lifetime, so report its port instead of binding another one.
-    if request.uri.contains("streamid=2") {
+    // Moonlight sets up each stream separately, naming it in the URI:
+    // streamid=audio, streamid=video and streamid=control (older clients use
+    // the numeric streamid=1/0/2 instead), each with its own UDP port pair.
+    // The control socket is already bound for the whole daemon lifetime, so
+    // report its port instead of binding another one.
+    if request.uri.contains("streamid=control") || request.uri.contains("streamid=2") {
         let mut transport =
             format!("RTP/AVP/UDP;unicast;server_port={}", connection.control_port);
         if let Some(client_port) = parse_client_port(request.headers.get("transport")) {
@@ -589,7 +590,7 @@ fn setup(
         response.headers.insert("Session", "1");
         return wrap(response);
     }
-    let is_audio = request.uri.contains("streamid=1");
+    let is_audio = request.uri.contains("streamid=audio") || request.uri.contains("streamid=1");
     let slot = if is_audio {
         &mut connection.audio_socket
     } else {
@@ -826,71 +827,122 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
         ));
         return;
     }
-    let mut pacer = Pacer::new(config.bitrate_kbps, 20, Duration::ZERO);
-    let mut packetizer = VideoPacketizer::new(VIDEO_SSRC, RTP_MTU);
-    let start = Instant::now();
-    let mut frame_index: u32 = 0;
-    let mut timestamps = TimestampTracker::default();
+    let mut output = EncoderOutput {
+        pipeline: &pipeline,
+        pacer: Pacer::new(config.bitrate_kbps, 20, Duration::ZERO),
+        packetizer: VideoPacketizer::new(VIDEO_SSRC, RTP_MTU),
+        start: Instant::now(),
+        frame_index: 0,
+        timestamps: TimestampTracker::default(),
+        pending: std::collections::VecDeque::new(),
+    };
+    let mut failed = false;
     while let Ok(frame) = receiver.recv() {
         if pipeline.stop.load(Ordering::SeqCst) {
             break;
         }
         if let Err(error) = encoder.write_frame(&frame.data) {
-            pipeline.hub.emit(&IpcEvent::session_phase(
-                &pipeline.output,
-                phase::ERROR,
-                Some(format!("encoder stopped: {error}")),
-            ));
+            emit_encoder_error(&pipeline, &error);
+            failed = true;
             break;
         }
-        match encoder.next_access_unit() {
-            Ok(Some(nal)) => {
-                // Stamp at capture: the timestamp comes from the frame that
-                // produced this access unit, not from when it was read.
-                let timestamp =
-                    timestamp_90k(frame.captured_at.saturating_sub(pipeline.session_start));
-                if timestamps.observe(timestamp) == TimestampOrder::Regressed {
-                    tracing::warn!(
-                        module = "encode",
-                        timestamp,
-                        regressions = timestamps.regressions(),
-                        "non-monotonic RTP timestamp"
-                    );
-                }
-                let keyframe = contains_idr(&nal);
-                let packets = packetizer.packetize(
-                    EncodedFrame {
-                        frame_index,
-                        data: &nal,
-                        is_keyframe: keyframe,
-                    },
-                    timestamp,
-                );
-                frame_index = frame_index.wrapping_add(1);
-                for packet in packets {
-                    let delay = pacer.delay_for(packet.len(), start.elapsed());
-                    if !delay.is_zero() {
-                        thread::sleep(delay);
-                    }
-                    if let Some(client) = pipeline.client
-                        && let Err(error) = pipeline.video.send_to(&packet, client)
-                    {
-                        tracing::warn!(%error, "video RTP send failed");
-                    }
+        output.pending.push_back(frame.captured_at);
+        // The encoder holds a frame or two before emitting an access unit, so
+        // blocking here after every write would deadlock: nothing is ready
+        // yet, and the encoder waits for more input. Drain whatever is ready
+        // and keep feeding it instead.
+        loop {
+            match encoder.try_next_access_unit() {
+                Ok(Some(nal)) => output.send(&nal),
+                Ok(None) => break,
+                Err(error) => {
+                    emit_encoder_error(&pipeline, &error);
+                    failed = true;
+                    break;
                 }
             }
-            Ok(None) => break,
-            Err(error) => {
-                pipeline.hub.emit(&IpcEvent::session_phase(
-                    &pipeline.output,
-                    phase::ERROR,
-                    Some(format!("encoder stopped: {error}")),
-                ));
-                break;
+        }
+        if failed {
+            break;
+        }
+    }
+    if !failed {
+        // End of input: close stdin so the encoder flushes, then take the tail.
+        encoder.close_input();
+        loop {
+            match encoder.next_access_unit() {
+                Ok(Some(nal)) => output.send(&nal),
+                Ok(None) => break,
+                Err(error) => {
+                    emit_encoder_error(&pipeline, &error);
+                    break;
+                }
             }
         }
     }
     let _ = encoder.stop();
+}
+
+fn emit_encoder_error(pipeline: &Pipeline, error: &gs_encode::EncodeError) {
+    pipeline.hub.emit(&IpcEvent::session_phase(
+        &pipeline.output,
+        phase::ERROR,
+        Some(format!("encoder stopped: {error}")),
+    ));
+}
+
+/// Packetise and pace encoded access units onto the video RTP socket.
+struct EncoderOutput<'a> {
+    pipeline: &'a Pipeline,
+    pacer: Pacer,
+    packetizer: VideoPacketizer,
+    start: Instant,
+    frame_index: u32,
+    timestamps: TimestampTracker,
+    /// Capture time of each frame written but not yet turned into an access
+    /// unit, so a buffered unit is stamped with the frame that produced it.
+    pending: std::collections::VecDeque<Duration>,
+}
+
+impl EncoderOutput<'_> {
+    fn send(&mut self, nal: &[u8]) {
+        let captured_at = self
+            .pending
+            .pop_front()
+            .unwrap_or_else(|| self.pending.back().copied().unwrap_or_default());
+        // Stamp at capture: the timestamp comes from the frame that produced
+        // this access unit, not from when it was read.
+        let timestamp = timestamp_90k(captured_at.saturating_sub(self.pipeline.session_start));
+        if self.timestamps.observe(timestamp) == TimestampOrder::Regressed {
+            tracing::warn!(
+                module = "encode",
+                timestamp,
+                regressions = self.timestamps.regressions(),
+                "non-monotonic RTP timestamp"
+            );
+        }
+        let keyframe = contains_idr(nal);
+        let packets = self.packetizer.packetize(
+            EncodedFrame {
+                frame_index: self.frame_index,
+                data: nal,
+                is_keyframe: keyframe,
+            },
+            timestamp,
+        );
+        self.frame_index = self.frame_index.wrapping_add(1);
+        for packet in packets {
+            let delay = self.pacer.delay_for(packet.len(), self.start.elapsed());
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            if let Some(client) = self.pipeline.client
+                && let Err(error) = self.pipeline.video.send_to(&packet, client)
+            {
+                tracing::warn!(%error, "video RTP send failed");
+            }
+        }
+    }
 }
 
 /// CLOCK_MONOTONIC, the clock `wlr-screencopy` timestamps frames with.
