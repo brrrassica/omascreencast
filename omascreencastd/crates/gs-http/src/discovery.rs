@@ -15,11 +15,13 @@
 //! state, and every privileged route answers `404` here exactly as the
 //! reference host does.
 //!
-//! # What it refuses
+//! # What it serves and refuses
 //!
-//! Any path other than `/serverinfo` is a `404` envelope. It does not accept
-//! `/pair`, `/launch`, or the pairing phases, so a client that tries to skip
-//! TLS cannot start a pairing or a session over this socket.
+//! `/serverinfo` and the routes that do not require trust are served:
+//! `/applist`, `/getservercert`, and the pairing phases. `/applist` is
+//! intentionally included because it exposes only the synthetic Desktop entry.
+//! Session and operator routes (`/launch`, `/resume`, `/cancel`, `/unpair`) are
+//! a `404` envelope, so a client cannot start or tear down a session here.
 
 use std::io::{BufReader, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};

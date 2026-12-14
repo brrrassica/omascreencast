@@ -12,8 +12,9 @@
 //!
 //! Input is explicitly out of scope (D8): an input-bearing packet is
 //! acknowledged and discarded, never parsed. The channel answers pings, notes
-//! loss statistics, honours an IDR request, and terminates the session on a
-//! client termination or a timeout.
+//! loss statistics and IDR requests (forcing a keyframe is not wired to the
+//! encoder yet), and terminates the session on a client termination or a
+//! timeout.
 
 use std::time::Duration;
 

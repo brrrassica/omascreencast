@@ -1,8 +1,8 @@
 //! `omascreencastd` — the 0.2.0 GameStream host.
 //!
-//! M1 lands the identity, pairing, trust store, and IPC surface. `serve` starts
-//! the HTTPS listener, the event socket, and the control socket; `pair` drives
-//! operator approval over the control socket. RTSP and streaming arrive in M2.
+//! `serve` starts mDNS, the HTTPS control listener, the plaintext discovery
+//! listener, RTSP, the event socket, and the control socket; `pair` drives
+//! operator approval over the control socket.
 //!
 //! One binary with subcommands is D13: there is deliberately no second CLI.
 
@@ -160,7 +160,6 @@ fn serve(
         http_port,
         rtsp_port,
         gs_proto::DEFAULT_CONTROL_PORT,
-        gs_proto::DEFAULT_VIDEO_PORT,
     );
     let conflicts = osc_daemon::check_ports(bind, &specs);
     if !conflicts.is_empty() {
@@ -224,8 +223,9 @@ fn serve(
     let mut ipc = IpcServer::bind(osc_daemon::socket_path()?, event_hub)?;
     let mut control = ControlServer::bind(control_path()?, command_handler(state.clone()))?;
     let mut https = HttpServer::bind(bind, https_port, state.clone())?;
-    // Discovery is a separate plaintext socket that answers only `/serverinfo`,
-    // mirroring the captured host. It never exposes a pairing or launch route.
+    // Discovery is a separate plaintext socket. It serves `/serverinfo` and the
+    // routes open to an unpaired client (including the pairing phases), but no
+    // session route, mirroring the captured host.
     let mut discovery = DiscoveryServer::bind(bind, http_port, state.clone())?;
     let mut rtsp = RtspServer::bind(
         bind,

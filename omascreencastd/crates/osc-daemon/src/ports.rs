@@ -93,20 +93,17 @@ impl std::fmt::Display for PortConflict {
 }
 
 /// The inbound set for a GameStream host, in the order the daemon binds it.
+///
+/// Only ports the host actually binds are included. Video and audio RTP go to
+/// the client's ports, negotiated in `SETUP`, so a process on the host using
+/// the conventional client ports is not a conflict.
 #[must_use]
-pub fn gamestream_ports(
-    https: u16,
-    http: u16,
-    rtsp: u16,
-    control: u16,
-    video: u16,
-) -> Vec<PortSpec> {
+pub fn gamestream_ports(https: u16, http: u16, rtsp: u16, control: u16) -> Vec<PortSpec> {
     vec![
         PortSpec::new(https, Transport::Tcp, "HTTPS control"),
         PortSpec::new(http, Transport::Tcp, "plaintext discovery"),
         PortSpec::new(rtsp, Transport::Tcp, "RTSP"),
         PortSpec::new(control, Transport::Udp, "control channel"),
-        PortSpec::new(video, Transport::Udp, "video RTP"),
     ]
 }
 

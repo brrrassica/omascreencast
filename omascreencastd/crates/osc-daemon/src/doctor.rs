@@ -64,7 +64,6 @@ fn ports(bind: Ipv4Addr) -> DoctorCheck {
         gs_proto::DEFAULT_HTTP_PORT,
         gs_proto::DEFAULT_RTSP_PORT,
         gs_proto::DEFAULT_CONTROL_PORT,
-        gs_proto::DEFAULT_VIDEO_PORT,
     );
     let conflicts = check_ports(bind, &specs);
     if conflicts.is_empty() {

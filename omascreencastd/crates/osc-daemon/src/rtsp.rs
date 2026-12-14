@@ -6,16 +6,14 @@
 //! This server turns the `gs-rtsp` message layer into a live control
 //! conversation: it answers `DESCRIBE` with the SDP for the mode the session
 //! manager committed to, binds a UDP media socket on `SETUP`, reports the port
-//! back, and transitions to streaming on `PLAY`. On `PLAY` it also starts the
-//! **test-pattern** capture loop (M2-T7) so pacing and frame timing are
-//! exercised without a compositor.
+//! back, and transitions to streaming on `PLAY`. On `PLAY` it starts the real
+//! capture -> VAAPI encode -> RTP pipeline, plus the Opus audio path when the
+//! client set up `streamid=1`.
 //!
-//! It deliberately does **not** packetise frames onto the UDP socket: that is
-//! the RTP packetiser, M3-T6. So the capture loop paces and drops frames until
-//! the packetiser lands, and the plan records M2's exit as "control flow reaches
-//! `PLAY`", not "the TV shows pixels". This is the honest boundary: a test
-//! pattern rendered but never packetised would look like a working stream that
-//! is silently blank, which is worse than a recorded gap.
+//! The test-pattern capture backend still exists for pipeline tests, but it is
+//! no longer what `PLAY` runs. A successful `PLAY` means the pipeline started;
+//! it does not by itself prove that a client decoded pixels, which is why the
+//! live interop status is tracked separately in `docs/protocol.md`.
 //!
 //! # Encrypted RTSP
 //!
@@ -464,7 +462,9 @@ fn serve_stream(
     connection.stop_capture();
     // The client is gone without a TEARDOWN: start the bounded reconnect
     // window rather than leaking the output (M6-T3).
-    connection.sessions.mark_disconnected(std::time::Instant::now());
+    connection
+        .sessions
+        .mark_disconnected(std::time::Instant::now());
 }
 
 fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Response {

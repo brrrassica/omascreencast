@@ -46,7 +46,9 @@ impl FfmpegChild {
     pub fn command_args(config: &EncoderConfig) -> Vec<String> {
         let bitrate = config.bitrate_kbps;
         let buffer = bitrate.saturating_mul(config.preset.buffer_multiplier());
-        let gop = config.gop_frames.saturating_mul(config.preset.gop_multiplier());
+        let gop = config
+            .gop_frames
+            .saturating_mul(config.preset.gop_multiplier());
         vec![
             "-hide_banner".into(),
             "-loglevel".into(),

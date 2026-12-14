@@ -151,8 +151,7 @@ pub enum AdvertiseError {
 /// [`AdvertiseError::Daemon`] when the responder cannot start, usually because
 /// the multicast socket cannot be bound.
 pub fn probe() -> Result<(), AdvertiseError> {
-    let daemon =
-        ServiceDaemon::new().map_err(|error| AdvertiseError::Daemon(error.to_string()))?;
+    let daemon = ServiceDaemon::new().map_err(|error| AdvertiseError::Daemon(error.to_string()))?;
     let _ = daemon.shutdown();
     Ok(())
 }

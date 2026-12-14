@@ -48,7 +48,7 @@ pub struct ServerInfo {
     /// Codec capability bitmask; see [`crate::SERVER_CODEC_MODE_SUPPORT`].
     #[serde(rename = "ServerCodecModeSupport")]
     pub server_codec_mode_support: u32,
-    /// `1` when unpaired, `0` when at least one client is paired.
+    /// `0` when no client is paired, `1` when at least one is.
     #[serde(rename = "PairStatus")]
     pub pair_status: u8,
     /// Currently running app id, `0` when idle.

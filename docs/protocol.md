@@ -275,7 +275,7 @@ on `rtspenc` will not complete a session yet (M6-T10).
   DMA-BUF/GBM backend exists behind the same trait, but the ffmpeg child
   encoder consumes shared memory; zero-copy needs the in-process encoder.
 - Video is H.264 4:2:0 8-bit SDR through VAAPI (`/dev/dri/renderD128` on the
-  development machine), CBR low-latency at 25 Mbps with a 60-frame GOP. HEVC,
+  development machine), CBR low-latency at 25 Mbps with a one-second GOP. HEVC,
   AV1, HDR, and 10-bit are not advertised in 0.2.0.
 - Audio is the default sink's monitor, encoded to Opus by ffmpeg. The local
   sink is muted while streaming and restored afterwards. A/V sync has not been

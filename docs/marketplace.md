@@ -59,7 +59,7 @@ fully rootless runtime. Input from the TV is discarded in 0.2.0.
 ## Suggested marketplace copy
 
 **What it does**
-- Turns a Chromecast TV into a genuine second display via a `HEADLESS-*` output.
+- Serves a genuine second display to a Moonlight/GameStream client (or a Chromecast) via a `HEADLESS-*` output.
 - Arranges every display: drag, snap, mode, scale, rotation, disable, mirror.
 - Keeps state honest: trials with auto-revert, crash reconciliation, idempotent teardown.
 
