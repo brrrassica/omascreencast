@@ -33,6 +33,7 @@ Panel {
     if (service) return
     if (!bar || !bar.shell) return
     var resolved = bar.shell.serviceFor("tech.alatcerdas.omascreencast")
+    console.log("omascreencast: panel service resolved:", resolved !== null)
     if (resolved) service = resolved
   }
 

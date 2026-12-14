@@ -56,6 +56,10 @@ Item {
   // "undefined" (undefined assigned to `visible` makes QML fall back to true).
   property bool doctorReady: false
   property string lastError: ""
+  // This plugin's inline entry from shell.json, as last read by the service
+  // or pushed by the bar widget. The panel seeds its settings from it so a
+  // popup instance (which gets no inline entry) keeps the widget's values.
+  property var latestEntry: ({})
   // Active virtual-monitor session (single source of truth: session.py).
   property var activeSession: null
   property var sessionOrphans: []
