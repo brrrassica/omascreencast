@@ -33,7 +33,6 @@ Panel {
     if (service) return
     if (!bar || !bar.shell) return
     var resolved = bar.shell.serviceFor("tech.alatcerdas.omascreencast")
-    console.log("omascreencast: panel service resolved:", resolved !== null)
     if (resolved) service = resolved
   }
 
@@ -312,16 +311,6 @@ Panel {
     if (!button) return
     if (button.tv) service.sendRemoteKey(button.tv)
     else service.sendCastRemote(button.cast)
-  }
-
-  // Diagnostic used by `omarchy-shell shell call` while checking that the
-  // shell injected the shared service into this panel instance.
-  function debugState() {
-    return JSON.stringify({
-      service: service !== null,
-      daemonConnected: gsDaemonConnected,
-      pairingRequests: gsPairingRequests.length,
-    })
   }
 
   function submitPairingCode() {
