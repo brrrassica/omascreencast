@@ -13,9 +13,11 @@
 #![deny(missing_docs)]
 
 pub mod test_pattern;
+pub mod wayland_dmabuf;
 pub mod wayland_shm;
 
 pub use test_pattern::{TestPattern, TestPatternError};
+pub use wayland_dmabuf::{DmabufFrame, WaylandDmabuf, WaylandDmabufError};
 pub use wayland_shm::{WaylandShm, WaylandShmError};
 
 use std::time::Duration;

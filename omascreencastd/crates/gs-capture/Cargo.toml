@@ -15,6 +15,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 nix = { version = "0.31", features = ["fs", "poll"] }
+gbm = { version = "0.18.0", default-features = false, features = ["drm-support"] }
 
 [lints]
 workspace = true
