@@ -97,3 +97,39 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Headless pipeline smoke
         run: python3 tests/headless_smoke.py
+
+  # Golden traces are protocol facts, so they run on the target platform and on
+  # a stock Ubuntu runner. Only the trace-bearing crates are built, which keeps
+  # the job free of Wayland/GBM system dependencies.
+  golden-traces:
+    name: golden traces (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - name: Replay the frozen traces
+        working-directory: omascreencastd
+        run: |
+          cargo test -p gs-http --test golden_traces
+          cargo test -p gs-rtsp --test golden_traces
+          cargo test -p gs-crypto --test golden_traces
+
+  # The media smoke test needs a real compositor, VAAPI, and an awake output,
+  # so it is dispatched by hand on the workstation runner, never a push gate
+  # (D19). The Moonlight-emulator leg is still absent; this covers the host half.
+  stream-smoke:
+    name: capture -> encode -> RTP (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, opencode-sam]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the ignored media smoke test
+        working-directory: omascreencastd
+        env:
+          OMASCREENCAST_SMOKE_OUTPUT: ${{ vars.OMASCREENCAST_SMOKE_OUTPUT || 'eDP-1' }}
+        run: cargo test -p osc-daemon --test pipeline_smoke -- --ignored --nocapture
