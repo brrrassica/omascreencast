@@ -1,7 +1,9 @@
 # Omascreencast
 
-An [Omarchy](https://omarchy.org) Quattro plugin that turns a Chromecast-capable TV into an
-**arrangeable virtual second monitor**, plus a **monitor arranger** for every connected display.
+An [Omarchy](https://omarchy.org) Quattro plugin that turns your TV into an **arrangeable virtual
+second monitor**, plus a **monitor arranger** for every connected display. The 0.2.0 transport serves
+the monitor to a **Moonlight/GameStream** client (the `omascreencastd` daemon); the legacy
+**Chromecast** transport remains selectable until 0.3.0.
 
 Unlike screen *mirroring*, omascreencast creates a Hyprland **headless virtual output**, extends your
 desktop onto it, and streams *that output* to the TV. The TV becomes a real second display you can place,
@@ -9,16 +11,22 @@ resize, scale, rotate, mirror, or disable — alongside your physical monitors.
 
 ![Omascreencast panel: eDP-1 and a virtual HEADLESS-1 output arranged side by side, with a Sony Bravia casting and a Panasonic TV available](preview.png)
 
-> **Status:** v0.2.0. Discovery, the virtual-monitor session (create / remove / reconcile), the
-> capture → encode → LL-HLS → Chromecast pipeline, and the monitor arranger (drag, snap,
-> mode/scale/rotation/disable/mirror, persist) are implemented, including a rootless “Set up”
-> dependency action, crash-out reconciliation, guarded layouts, trial/keep/revert arrangement
-> changes, receiver-drop handling, and idempotent teardown. End-to-end verification against the
-> author's receivers is ongoing; see [CHANGELOG.md](CHANGELOG.md#known-gaps) for the exact gaps.
+> **Status:** v0.2.0. The GameStream host daemon (discovery, HTTPS control, PIN pairing,
+> headless-output launch, RTSP/RTP streaming with `wlr-screencopy` capture, VAAPI H.264 encode,
+> pacing, and Opus audio), the legacy capture → LL-HLS → Chromecast pipeline, the virtual-monitor
+> session (create / remove / reconcile), and the monitor arranger (drag, snap,
+> mode/scale/rotation/disable/mirror, persist) are implemented, including crash-out
+> reconciliation, guarded layouts, trial/keep/revert arrangement changes, receiver-drop handling,
+> and idempotent teardown. Byte-exact pairing interop and end-to-end verification against the
+> author's TV are ongoing; see [CHANGELOG.md](CHANGELOG.md) and
+> [`plans/towards-0.2.0.md`](plans/towards-0.2.0.md) for the exact gaps.
 
 ## What it does
 
 - **Virtual network monitor** — a `HEADLESS-*` output enumerated by Hyprland and streamed to your TV.
+- **GameStream host** — Moonlight on the TV discovers this machine over mDNS, pairs with a PIN you
+  approve in the panel, and launches a stream. The client picks the mode; the host clamps it to
+  1080p60 · 25 Mbps · H.264 4:2:0 SDR.
 - **Monitor arranger** — position, resolution, scale, orientation, enable/disable, and mirror for all
   displays, virtual ones included. Live changes are **trials**: press **Keep** before the timeout or
   they revert automatically, and a layout that would hide every display is refused.
@@ -30,26 +38,31 @@ resize, scale, rotate, mirror, or disable — alongside your physical monitors.
 
 ## Honest limitations
 
-- **One-way and laggy.** Chromecast is a sink; there is no input path. Measured on a Panasonic
-  receiver: **~2 s** glass-to-glass with an LL-HLS-tagged fMP4 playlist (plain HLS was ~4 s; the
-  receiver's buffer dominates). Wired-Ethernet testing confirmed the delay is receiver-side, not
-  Wi-Fi: objective numbers and the subjective clock-comparison method are in
-  [`docs/performance.md`](docs/performance.md). Great for dashboards, terminals, video, and
-  presentations — not for gaming.
+- **No input from the TV in 0.2.0.** The GameStream control channel is answered, but input packets
+  are discarded (D8), so the TV cannot move your cursor or type.
+- **Latency depends on the transport.** GameStream targets sub-frame transport latency (the
+  encoder dominates the budget) with a documented **≤ 100 ms** glass-to-glass goal on a wired LAN.
+  Chromecast is a sink with a measured **~2 s** glass-to-glass delay on a Panasonic receiver
+  (plain HLS was ~4 s; the receiver's buffer dominates). See
+  [`docs/performance.md`](docs/performance.md).
 - **No EDID / hotplug.** The TV cannot report modes or wake the compositor; you pick mode and scale.
 - **Cursor appears on the TV** when the virtual output is placed adjacent to a physical one
   (measured); otherwise the pointer is clamped at the edge and cannot reach it.
 - **One inbound firewall rule is required** for the local stream port (or reuse an already-open
   port), so the receiver can fetch the stream from your machine.
-- **Video only in v0.1.0.** Audio arrives in v0.1.x.
-- **Chromecast only in v0.1.0.** Miracast/WFD and DLNA are out of scope.
+- **Audio is landing.** GameStream captures the default sink's monitor, encodes Opus, and mutes the
+  local sink while streaming; exact A/V sync still needs a client to verify. The Chromecast path is
+  video-only.
+- **Two transports, one release.** Chromecast remains selectable in 0.2.0 and is removed in 0.3.0.
+  Miracast/WFD and DLNA are out of scope.
 
 ## Requirements
 
 - Omarchy Quattro (Hyprland + Quickshell) on Arch. Verified on Omarchy 4.0.6 / Hyprland 0.56.2 /
   Quickshell 0.3.2.
-- `hyprctl`, `wf-recorder` (or `wl-screenrec`), `ffmpeg` (all in the official Arch repos).
-- Python 3 with `pychromecast` and `zeroconf`.
+- `hyprctl`, `ffmpeg`, and a VAAPI driver (all in the official Arch repos) for the GameStream path.
+- For the legacy Chromecast path: `wf-recorder` (or `wl-screenrec`) and Python 3 with
+  `pychromecast` and `zeroconf`.
 
 Dependencies are resolved **without root**: the plugin prefers system-installed
 `python-pychromecast` / `python-zeroconf`, and otherwise provisions a private venv under
@@ -86,17 +99,22 @@ omarchy plugin add file://$HOME/projects/omascreencast --enable --yes
 ## Quick start
 
 1. **Install and enable** the plugin (above).
-2. Open the panel from the bar's **Omascreencast** widget and check **Doctor**. If Python
-   packages are missing, press **Set up** (private venv, no root) or use the optional Arch
-   package command above.
-3. **Allow the stream port once** if your firewall is enabled: `sudo ufw allow 7236/tcp`.
-   Doctor shows the exact rule for the resolved port; the plugin never changes it.
-4. Pick your Chromecast under **Chromecast devices**, then press **Use TV as monitor**. A
-   `HEADLESS-*` output appears in Hyprland, is placed to the right of the primary display,
-   and the TV shows that desktop within a few seconds.
-5. In **Displays & devices**, drag the virtual output next to a physical one so the cursor can
+2. **Run the host daemon.** `omascreencastd serve` starts discovery, the HTTPS control server,
+   RTSP, mDNS, and the panel sockets. From a checkout:
+   `cd omascreencastd && cargo run -p osc-daemon -- serve`.
+3. Open the panel from the bar's **Omascreencast** widget. The **GAMESTREAM** section shows the
+   daemon state, pending pairing requests, the active stream, paired clients, and the host checks.
+4. **Allow the GameStream ports once** if your firewall is enabled: TCP 47984, 47989, 48010 and
+   UDP 47999, 47998. `omascreencastd doctor` reports exact conflicts; the daemon never changes it.
+5. In Moonlight on the TV, discover this host, pair, and approve the PIN in the panel. Launching
+   creates the `HEADLESS-*` output at the requested mode and streams it.
+6. In **Displays & devices**, drag the virtual output next to a physical one so the cursor can
    reach it, then press **Keep** before the trial timeout. **Disconnect** removes the output
    and stops the stream cleanly.
+
+The legacy Chromecast flow is unchanged: switch the transport to **Chromecast**, press
+**Set up** if Python packages are missing, allow TCP 7236, then pick a device and press
+**Use TV as monitor**.
 
 ## Develop
 
@@ -139,7 +157,7 @@ documented step by step in [`docs/m0-runbook.md`](docs/m0-runbook.md).
 Captured protocol traces land in
 [`omascreencastd/tests/fixtures/`](omascreencastd/tests/fixtures/README.md).
 
-The daemon workspace is scaffolded (M1-T1). Build and test it with:
+The daemon serves the GameStream transport today. Build and test it with:
 
 ```sh
 cd omascreencastd
@@ -147,6 +165,8 @@ cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 cargo run -p osc-daemon -- identity   # create/load the server identity
+cargo run -p osc-daemon -- doctor     # check ports, VAAPI, Wayland, Hyprland
+cargo run -p osc-daemon -- serve      # advertise, pair, and stream
 ```
 
 See [`omascreencastd/README.md`](omascreencastd/README.md) for the crate map and
