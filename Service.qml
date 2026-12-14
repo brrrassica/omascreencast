@@ -35,6 +35,7 @@ Item {
   readonly property string sessionScript: scriptsDir + "/session.py"
   readonly property string tvRemote: scriptsDir + "/tv_remote.py"
   readonly property string displayScript: scriptsDir + "/display_config.py"
+  readonly property string daemonScript: scriptsDir + "/daemon.sh"
 
   // --- shared state (read by Panel.qml) ---
   property var monitors: []
@@ -184,6 +185,14 @@ Item {
   function gsConnect() {
     if (!gsActive) return
     if (!gsEventSocket.connected) gsEventSocket.connected = true
+  }
+
+  function gsStartDaemon() {
+    if (!daemonProc.running) daemonProc.running = true
+  }
+
+  function gsStopDaemon() {
+    if (daemonProc.running) daemonProc.running = false
   }
 
   function gsSendCommand(command) {
@@ -851,6 +860,17 @@ Item {
     runDoctor()
     reconcileSession()
     gsConnect()
+    if (gsActive) gsStartDaemon()
+  }
+
+  // The host daemon, started with the shell and stopped with it. If one is
+  // already running (started by the user or a package unit), this instance
+  // exits on the socket guard and the panel simply connects to the first.
+  Process {
+    id: daemonProc
+    command: ["sh", root.daemonScript, "serve"]
+    running: false
+    onExited: if (exitCode !== 0) root.gsNotice = "host daemon exited (" + exitCode + ")"
   }
 
   // --- GameStream daemon sockets ---------------------------------------

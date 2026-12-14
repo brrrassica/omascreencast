@@ -1349,17 +1349,35 @@ Panel {
               }
             }
 
-            Text {
-              textFormat: Text.PlainText
+            Row {
               width: parent.width
-              text: root.gsDaemonConnected
-                ? Model.tr(root.uiLanguage, "daemon_connected")
-                : Model.tr(root.uiLanguage, "daemon_offline")
-              color: root.gsDaemonConnected
-                ? Qt.darker(root.foreground, 1.3) : Color.urgent
-              font.family: root.fontFamily
-              font.pixelSize: root.captionSize
-              wrapMode: Text.Wrap
+              spacing: Style.space(8)
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width - gsDaemonButton.width - parent.spacing
+                text: root.gsDaemonConnected
+                  ? Model.tr(root.uiLanguage, "daemon_connected")
+                  : Model.tr(root.uiLanguage, "daemon_offline")
+                color: root.gsDaemonConnected
+                  ? Qt.darker(root.foreground, 1.3) : Color.urgent
+                font.family: root.fontFamily
+                font.pixelSize: root.captionSize
+                wrapMode: Text.Wrap
+              }
+
+              Button {
+                id: gsDaemonButton
+                text: root.gsDaemonConnected ? "Stop host" : "Start host"
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.space(6)
+                onClicked: root.gsDaemonConnected
+                  ? root.service.gsStopDaemon()
+                  : root.service.gsStartDaemon()
+              }
             }
 
             Text {
