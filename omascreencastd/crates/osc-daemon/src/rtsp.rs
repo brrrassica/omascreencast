@@ -56,6 +56,12 @@ use crate::session::SessionManager;
 /// How long a read may block before the connection re-checks shutdown.
 pub const IO_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// How long a dropped client's output is kept before it is reaped (M6-T3).
+///
+/// Long enough for Moonlight to reconnect after a network blip, short enough
+/// that a forgotten session cannot pin a virtual monitor forever.
+pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
+
 /// How long the accept loop sleeps between polls while shutting down.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -130,6 +136,7 @@ pub struct RtspServer {
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     control_thread: Option<JoinHandle<()>>,
+    reaper_thread: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for RtspServer {
@@ -175,12 +182,25 @@ impl RtspServer {
                 .name(String::from("osc-control"))
                 .spawn(move || control_loop(control, sessions, shutdown))?
         };
+        let reaper_thread = {
+            let shutdown = Arc::clone(&shutdown);
+            let sessions = Arc::clone(&sessions);
+            thread::Builder::new()
+                .name(String::from("osc-reaper"))
+                .spawn(move || {
+                    while !shutdown.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_secs(1));
+                        sessions.reap(std::time::Instant::now(), RECONNECT_GRACE);
+                    }
+                })?
+        };
         Ok(Self {
             address,
             control_address,
             shutdown,
             thread: Some(thread),
             control_thread: Some(control_thread),
+            reaper_thread: Some(reaper_thread),
         })
     }
 
@@ -205,6 +225,9 @@ impl RtspServer {
             let _ = thread.join();
         }
         if let Some(thread) = self.control_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.reaper_thread.take() {
             let _ = thread.join();
         }
     }
@@ -439,6 +462,9 @@ fn serve_stream(
         }
     }
     connection.stop_capture();
+    // The client is gone without a TEARDOWN: start the bounded reconnect
+    // window rather than leaking the output (M6-T3).
+    connection.sessions.mark_disconnected(std::time::Instant::now());
 }
 
 fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Response {
@@ -557,6 +583,8 @@ fn play_with(
         return Response::new(404, "Not Found");
     };
     if connection.capture_thread.is_none() {
+        // A reconnecting client clears the window as soon as it plays again.
+        connection.sessions.clear_disconnected();
         let Some(video) = connection.video_socket.as_ref().map(Arc::clone) else {
             return wrap(Response::new(500, "Internal Server Error"));
         };

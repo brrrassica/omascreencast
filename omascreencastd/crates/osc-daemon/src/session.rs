@@ -21,6 +21,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use gs_http::{LaunchOutcome, SessionController, SessionError};
 use gs_proto::ipc::{IpcEvent, phase};
@@ -56,6 +57,8 @@ pub struct SessionManager {
     outputs: Arc<dyn OutputManager>,
     hub: IpcHub,
     active: Mutex<Option<ActiveSession>>,
+    /// When the client dropped, for the bounded reconnect window (M6-T3).
+    disconnected_since: Mutex<Option<Instant>>,
     /// Where the on-disk record lives; `None` in tests that do not persist.
     state_path: Option<PathBuf>,
 }
@@ -88,6 +91,7 @@ impl SessionManager {
             outputs,
             hub,
             active: Mutex::new(None),
+            disconnected_since: Mutex::new(None),
             state_path,
         }
     }
@@ -133,6 +137,64 @@ impl SessionManager {
         self.lock().clone()
     }
 
+    /// Record that the client connection ended while a session is live.
+    ///
+    /// The session is kept (the TV may reconnect) but the clock starts: after
+    /// [`Self::reap`]'s grace window it is torn down with a terminal phase.
+    pub fn mark_disconnected(&self, now: Instant) {
+        let Some(active) = self.active() else {
+            return;
+        };
+        let mut marker = self
+            .disconnected_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if marker.is_some() {
+            return;
+        }
+        *marker = Some(now);
+        drop(marker);
+        self.hub.emit(&IpcEvent::session_phase(
+            &active.output,
+            phase::DISCONNECTED,
+            Some(String::from("client disconnected; waiting to reconnect")),
+        ));
+    }
+
+    /// A client came back: stop the reconnect countdown.
+    pub fn clear_disconnected(&self) {
+        *self
+            .disconnected_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Tear the session down if the reconnect window has expired.
+    ///
+    /// Returns whether it did. This is the terminal state M6-T3 asks for: a
+    /// dropped client is never left with a `HEADLESS-*` output forever.
+    pub fn reap(&self, now: Instant, grace: Duration) -> bool {
+        let expired = self
+            .disconnected_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|since| now.saturating_duration_since(since) >= grace);
+        if !expired {
+            return false;
+        }
+        let output = self.active().map(|active| active.output);
+        let _ = self.cancel();
+        self.clear_disconnected();
+        if let Some(output) = output {
+            self.hub.emit(&IpcEvent::session_phase(
+                &output,
+                phase::ERROR,
+                Some(String::from("reconnect window expired; output removed")),
+            ));
+        }
+        true
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<ActiveSession>> {
         self.active
             .lock()
@@ -164,6 +226,7 @@ impl SessionController for SessionManager {
         };
         *slot = Some(active.clone());
         drop(slot);
+        self.clear_disconnected();
         self.persist(Some(&active), None);
         self.hub.emit(&IpcEvent::session_phase(
             &output,
@@ -180,6 +243,7 @@ impl SessionController for SessionManager {
         // A resume while a session is live is the same session: report what it
         // already committed to rather than creating a second output.
         if let Some(active) = self.active() {
+            self.clear_disconnected();
             return Ok(LaunchOutcome {
                 mode: active.mode,
                 session_url: String::new(),
@@ -190,6 +254,7 @@ impl SessionController for SessionManager {
 
     fn cancel(&self) -> Result<(), SessionError> {
         let active = self.lock().take();
+        self.clear_disconnected();
         let Some(active) = active else {
             return Ok(());
         };
@@ -329,6 +394,48 @@ mod tests {
         let record = state::load(&path).unwrap();
         assert!(record.active.is_none());
         assert!(record.owned_outputs.is_empty());
+    }
+
+    #[test]
+    fn a_disconnected_session_is_reaped_after_the_grace_window() {
+        let (outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        let now = Instant::now();
+        manager.mark_disconnected(now);
+        assert!(!manager.reap(now + Duration::from_secs(29), Duration::from_secs(30)));
+        assert!(manager.is_streaming());
+        assert!(manager.reap(now + Duration::from_secs(31), Duration::from_secs(30)));
+        assert!(!manager.is_streaming());
+        assert_eq!(
+            outputs.removed.lock().unwrap().as_slice(),
+            [String::from("HEADLESS-1")]
+        );
+    }
+
+    #[test]
+    fn a_resume_clears_the_reconnect_window() {
+        let (_outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        let now = Instant::now();
+        manager.mark_disconnected(now);
+        manager.resume(&params("1920x1080x60")).unwrap();
+        assert!(!manager.reap(now + Duration::from_secs(60), Duration::from_secs(30)));
+        assert!(manager.is_streaming());
+    }
+
+    #[test]
+    fn reaping_without_a_disconnect_is_a_no_op() {
+        let (_outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        assert!(!manager.reap(Instant::now(), Duration::from_secs(0)));
+        assert!(manager.is_streaming());
+    }
+
+    #[test]
+    fn marking_disconnected_without_a_session_is_a_no_op() {
+        let (_outputs, manager) = manager(false);
+        manager.mark_disconnected(Instant::now());
+        assert!(!manager.reap(Instant::now(), Duration::from_secs(0)));
     }
 
     #[test]
