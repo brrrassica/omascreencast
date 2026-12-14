@@ -257,10 +257,12 @@ Item {
   }
 
   function gsStartDaemon() {
+    console.log("omascreencast: gsStartDaemon running=" + daemonProc.running)
     if (!daemonProc.running) daemonProc.running = true
   }
 
   function gsStopDaemon() {
+    console.log("omascreencast: gsStopDaemon running=" + daemonProc.running)
     if (daemonProc.running) daemonProc.running = false
   }
 
@@ -987,6 +989,7 @@ Item {
     command: ["sh", root.daemonScript, "serve"]
     running: false
     onExited: (exitCode) => {
+      console.log("omascreencast: daemon exited " + exitCode)
       if (exitCode !== 0) root.gsNotice = "host daemon exited (" + exitCode + ")"
     }
   }
