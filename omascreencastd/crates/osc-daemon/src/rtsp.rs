@@ -26,7 +26,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
@@ -132,6 +132,12 @@ pub struct RtspServer {
     address: SocketAddr,
     control_address: Option<SocketAddr>,
     shutdown: Arc<AtomicBool>,
+    /// Stream state shared by every RTSP connection.
+    ///
+    /// Moonlight opens a new TCP connection for each RTSP request, so the
+    /// sockets bound at `SETUP` and the capture thread started at `PLAY` must
+    /// outlive the connection that created them.
+    connection: Arc<Mutex<Connection>>,
     thread: Option<JoinHandle<()>>,
     control_thread: Option<JoinHandle<()>>,
     reaper_thread: Option<JoinHandle<()>>,
@@ -166,19 +172,25 @@ impl RtspServer {
         control.set_read_timeout(Some(POLL_INTERVAL))?;
         let control_address = control.local_addr().ok();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let connection = Arc::new(Mutex::new(Connection::new(sessions.clone(), hub.clone())));
+        connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .control_port = control_port;
         let thread = {
             let shutdown = Arc::clone(&shutdown);
-            let sessions = Arc::clone(&sessions);
+            let connection = Arc::clone(&connection);
             thread::Builder::new()
                 .name(String::from("osc-rtsp"))
-                .spawn(move || accept_loop(listener, sessions, hub, shutdown, bind))?
+                .spawn(move || accept_loop(listener, connection, shutdown, bind))?
         };
         let control_thread = {
             let shutdown = Arc::clone(&shutdown);
             let sessions = Arc::clone(&sessions);
+            let connection = Arc::clone(&connection);
             thread::Builder::new()
                 .name(String::from("osc-control"))
-                .spawn(move || control_loop(control, sessions, shutdown))?
+                .spawn(move || control_loop(control, sessions, shutdown, connection))?
         };
         let reaper_thread = {
             let shutdown = Arc::clone(&shutdown);
@@ -196,6 +208,7 @@ impl RtspServer {
             address,
             control_address,
             shutdown,
+            connection,
             thread: Some(thread),
             control_thread: Some(control_thread),
             reaper_thread: Some(reaper_thread),
@@ -228,6 +241,13 @@ impl RtspServer {
         if let Some(thread) = self.reaper_thread.take() {
             let _ = thread.join();
         }
+        // The capture thread is owned by the shared connection, not by the
+        // listener threads, so join it here or the process could exit with it
+        // still sending frames.
+        self.connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reset();
     }
 }
 
@@ -239,20 +259,18 @@ impl Drop for RtspServer {
 
 fn accept_loop(
     listener: TcpListener,
-    sessions: Arc<SessionManager>,
-    hub: IpcHub,
+    connection: Arc<Mutex<Connection>>,
     shutdown: Arc<AtomicBool>,
     bind: Ipv4Addr,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _address)) => {
-                let sessions = Arc::clone(&sessions);
-                let hub = hub.clone();
+                let connection = Arc::clone(&connection);
                 let shutdown = Arc::clone(&shutdown);
                 let _ = thread::Builder::new()
                     .name(String::from("osc-rtsp-conn"))
-                    .spawn(move || serve_connection(stream, sessions, hub, shutdown, bind));
+                    .spawn(move || serve_connection(stream, connection, shutdown, bind));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(POLL_INTERVAL);
@@ -267,7 +285,12 @@ fn accept_loop(
 /// The opcode table is provisional (see `gs_stream::control`), so an
 /// unrecognised packet is discarded rather than treated as a protocol error:
 /// a newer client must not be able to wedge the host.
-fn control_loop(socket: UdpSocket, sessions: Arc<SessionManager>, shutdown: Arc<AtomicBool>) {
+fn control_loop(
+    socket: UdpSocket,
+    sessions: Arc<SessionManager>,
+    shutdown: Arc<AtomicBool>,
+    connection: Arc<Mutex<Connection>>,
+) {
     let mut codec = ControlCodec::new();
     let mut channel = ControlChannel::new(
         monotonic_now(),
@@ -298,6 +321,10 @@ fn control_loop(socket: UdpSocket, sessions: Arc<SessionManager>, shutdown: Arc<
                         ControlAction::Terminate(reason) => {
                             tracing::info!(%reason, "control channel asked to end the session");
                             let _ = sessions.cancel();
+                            connection
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .reset();
                             // The client is gone; start a fresh liveness window
                             // for the next session instead of pinging the old
                             // address.
@@ -341,6 +368,10 @@ fn control_loop(socket: UdpSocket, sessions: Arc<SessionManager>, shutdown: Arc<
                 if sessions.is_streaming() {
                     tracing::info!(%reason, "control channel timed out");
                     let _ = sessions.cancel();
+                    connection
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .reset();
                 }
                 last_client = None;
                 channel = ControlChannel::new(
@@ -368,6 +399,8 @@ struct Connection {
     peer: Option<SocketAddr>,
     /// The default-route interface every socket binds to (D16).
     bind: Ipv4Addr,
+    /// UDP port of the control channel, reported to `SETUP streamid=2`.
+    control_port: u16,
     stop_capture: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
 }
@@ -384,9 +417,22 @@ impl Connection {
             audio_thread: None,
             peer: None,
             bind: Ipv4Addr::UNSPECIFIED,
+            control_port: gs_proto::DEFAULT_CONTROL_PORT,
             stop_capture: Arc::new(AtomicBool::new(false)),
             capture_thread: None,
         }
+    }
+
+    /// Drop the whole stream: capture threads, media sockets and addresses.
+    ///
+    /// The next session starts from a clean slate instead of inheriting the
+    /// previous client's RTP ports.
+    fn reset(&mut self) {
+        self.stop_capture();
+        self.video_socket = None;
+        self.audio_socket = None;
+        self.client_video_addr = None;
+        self.client_audio_addr = None;
     }
 
     fn stop_capture(&mut self) {
@@ -404,39 +450,39 @@ impl Connection {
 
 fn serve_connection(
     mut stream: TcpStream,
-    sessions: Arc<SessionManager>,
-    hub: IpcHub,
+    connection: Arc<Mutex<Connection>>,
     shutdown: Arc<AtomicBool>,
     bind: Ipv4Addr,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let peer = stream.peer_addr().ok();
-    serve_stream(&mut stream, sessions, hub, shutdown, peer, bind);
+    serve_stream(&mut stream, &connection, shutdown, peer, bind);
 }
 
-/// The connection loop over anything readable and writable, so a broken stream
-/// can stand in for a dead TCP client in tests (#106).
+/// Serve one RTSP request on one TCP connection.
+///
+/// Moonlight opens a fresh connection per request and reads the response
+/// until the server closes it, exactly like Sunshine, which shuts the socket
+/// down after every message. The stream state therefore lives in the shared
+/// [`Connection`], not here: closing this socket must not stop a capture that
+/// `PLAY` started.
 fn serve_stream(
     stream: &mut (impl Read + Write),
-    sessions: Arc<SessionManager>,
-    hub: IpcHub,
+    connection: &Arc<Mutex<Connection>>,
     shutdown: Arc<AtomicBool>,
     peer: Option<SocketAddr>,
     bind: Ipv4Addr,
 ) {
-    let mut connection = Connection::new(sessions, hub);
-    connection.peer = peer;
-    connection.bind = bind;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
-            break;
+            return;
         }
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return,
             Ok(count) => buffer.extend_from_slice(&chunk[..count]),
             Err(error)
                 if matches!(
@@ -446,44 +492,34 @@ fn serve_stream(
             {
                 continue;
             }
-            Err(_) => break,
+            Err(_) => return,
         }
 
-        loop {
-            match parse_request(&buffer) {
-                Ok((request, consumed)) => {
-                    buffer.drain(..consumed);
-                    let response = handle_request(&mut connection, &request);
-                    if stream.write_all(&response.serialize()).is_err() {
-                        // A dead socket ends the connection, but a capture
-                        // thread started by an earlier PLAY must not outlive
-                        // it: nothing else will join it (#106).
-                        connection.stop_capture();
-                        return;
-                    }
-                    let _ = stream.flush();
-                    if request.method == Method::Teardown {
-                        connection.stop_capture();
-                        return;
-                    }
-                }
-                Err(MessageError::Incomplete) => break,
-                Err(error) => {
-                    let response = Response::new(400, "Bad Request");
-                    let _ = stream.write_all(&response.serialize());
-                    tracing::debug!(%error, "rejected malformed RTSP request");
-                    connection.stop_capture();
-                    return;
-                }
+        match parse_request(&buffer) {
+            Ok((request, _consumed)) => {
+                let response = {
+                    let mut state = connection
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.peer = peer;
+                    state.bind = bind;
+                    handle_request(&mut state, &request)
+                };
+                let _ = stream.write_all(&response.serialize());
+                let _ = stream.flush();
+                // One request per connection: the client is waiting for this
+                // close to finish reading the response.
+                return;
+            }
+            Err(MessageError::Incomplete) => continue,
+            Err(error) => {
+                let response = Response::new(400, "Bad Request");
+                let _ = stream.write_all(&response.serialize());
+                tracing::debug!(%error, "rejected malformed RTSP request");
+                return;
             }
         }
     }
-    connection.stop_capture();
-    // The client is gone without a TEARDOWN: start the bounded reconnect
-    // window rather than leaking the output (M6-T3).
-    connection
-        .sessions
-        .mark_disconnected(std::time::Instant::now());
 }
 
 fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Response {
@@ -507,7 +543,7 @@ fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Re
         Method::Setup => setup(connection, request, with_cseq),
         Method::Play => play(connection, with_cseq),
         Method::Teardown => {
-            connection.stop_capture();
+            connection.reset();
             let _ = connection.sessions.cancel();
             with_cseq(Response::ok())
         }
@@ -537,8 +573,22 @@ fn setup(
     request: &gs_rtsp::Request,
     wrap: impl FnOnce(Response) -> Response,
 ) -> Response {
-    // Moonlight sets up each stream separately: streamid=0 is video and
-    // streamid=1 is audio, each with its own UDP port pair.
+    // Moonlight sets up each stream separately: streamid=0 is video,
+    // streamid=1 is audio and streamid=2 is the control channel, each with its
+    // own UDP port pair. The control socket is already bound for the whole
+    // daemon lifetime, so report its port instead of binding another one.
+    if request.uri.contains("streamid=2") {
+        let mut transport =
+            format!("RTP/AVP/UDP;unicast;server_port={}", connection.control_port);
+        if let Some(client_port) = parse_client_port(request.headers.get("transport")) {
+            transport.push_str(";client_port=");
+            transport.push_str(&client_port);
+        }
+        let mut response = Response::ok();
+        response.headers.insert("Transport", transport);
+        response.headers.insert("Session", "1");
+        return wrap(response);
+    }
     let is_audio = request.uri.contains("streamid=1");
     let slot = if is_audio {
         &mut connection.audio_socket
@@ -1215,41 +1265,66 @@ mod tests {
         assert!(events.try_recv().is_err());
     }
 
+    /// A TCP stand-in: serves preloaded request bytes and records the reply.
+    struct MemoryStream {
+        input: Vec<u8>,
+        output: Vec<u8>,
+    }
+
+    impl MemoryStream {
+        fn new(request: &[u8]) -> Self {
+            Self {
+                input: request.to_vec(),
+                output: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for MemoryStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.input.len().min(buf.len());
+            buf[..count].copy_from_slice(&self.input[..count]);
+            self.input.drain(..count);
+            Ok(count)
+        }
+    }
+
+    impl Write for MemoryStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
-    fn a_write_failure_after_play_stops_the_capture_thread() {
+    fn a_setup_survives_the_connection_that_served_it() {
+        // Moonlight sends every RTSP request on its own TCP connection, so
+        // the UDP socket bound by SETUP must live in the shared state, not in
+        // the connection that handled the request.
         let (sessions, connection) = connection();
         sessions.launch(&params()).unwrap();
-
-        // Every write fails, as if the client dropped the TCP connection
-        // right after sending PLAY.
-        struct BrokenStream;
-        impl Read for BrokenStream {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                Ok(0)
-            }
-        }
-        impl Write for BrokenStream {
-            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-                Err(io::Error::other("broken pipe"))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut stream = BrokenStream;
+        let shared = Arc::new(Mutex::new(connection));
+        let mut stream = MemoryStream::new(
+            b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n",
+        );
 
         serve_stream(
             &mut stream,
-            sessions,
-            IpcHub::new(),
+            &shared,
             Arc::new(AtomicBool::new(false)),
-            None,
-            Ipv4Addr::UNSPECIFIED,
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
+            Ipv4Addr::LOCALHOST,
         );
 
-        // The capture thread started by PLAY must have been joined, not left
-        // pacing frames against a dead connection.
-        assert!(connection.capture_thread.is_none());
+        let response = String::from_utf8(stream.output).unwrap();
+        assert!(response.starts_with("RTSP/1.0 200 OK"), "{response}");
+        let state = shared.lock().unwrap();
+        assert!(state.video_socket.is_some());
+        assert_eq!(state.client_video_addr.unwrap().port(), 5000);
     }
 
     #[test]
