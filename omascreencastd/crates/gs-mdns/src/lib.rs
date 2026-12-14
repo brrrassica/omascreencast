@@ -140,6 +140,23 @@ pub enum AdvertiseError {
     Register(String),
 }
 
+/// Check that an mDNS responder can start on this host, without registering
+/// anything.
+///
+/// The doctor uses this instead of a real advertisement: a diagnostic must
+/// never leave a service record on the network.
+///
+/// # Errors
+///
+/// [`AdvertiseError::Daemon`] when the responder cannot start, usually because
+/// the multicast socket cannot be bound.
+pub fn probe() -> Result<(), AdvertiseError> {
+    let daemon =
+        ServiceDaemon::new().map_err(|error| AdvertiseError::Daemon(error.to_string()))?;
+    let _ = daemon.shutdown();
+    Ok(())
+}
+
 /// A registered `_nvstream._tcp` advertisement.
 ///
 /// Holds the responder alive; dropping the advertiser withdraws the service.
@@ -217,6 +234,14 @@ pub const WITHDRAW_TIMEOUT: std::time::Duration = std::time::Duration::from_mill
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_responder_can_be_probed_without_advertising() {
+        // On a host with networking this succeeds; in a network namespace with
+        // no multicast it may not, which is exactly what the doctor reports.
+        let result = super::probe();
+        assert!(result.is_ok(), "probe failed: {result:?}");
+    }
+
     use super::*;
 
     fn advertisement() -> Advertisement {

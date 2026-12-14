@@ -22,6 +22,7 @@ pub fn checks(paths: &IdentityPaths, bind: Ipv4Addr) -> Vec<DoctorCheck> {
         ports(bind),
         vaapi(),
         ffmpeg(),
+        mdns(),
         wayland(),
         hyprland(),
         data_directory(paths),
@@ -98,6 +99,13 @@ fn ffmpeg() -> DoctorCheck {
     check("ffmpeg", ok, if ok { "on PATH" } else { "not found" })
 }
 
+fn mdns() -> DoctorCheck {
+    match gs_mdns::probe() {
+        Ok(()) => check("mdns", true, "responder available"),
+        Err(error) => check("mdns", false, error.to_string()),
+    }
+}
+
 fn wayland() -> DoctorCheck {
     let display = std::env::var("WAYLAND_DISPLAY").ok();
     check(
@@ -162,6 +170,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ok, checks) = report(&paths(&dir), Ipv4Addr::LOCALHOST);
         assert_eq!(ok, checks.iter().all(|check| check.ok));
-        assert_eq!(checks.len(), 7);
+        assert_eq!(checks.len(), 8);
     }
 }
