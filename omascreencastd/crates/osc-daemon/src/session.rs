@@ -41,6 +41,46 @@ pub const DEFAULT_MODE: StreamMode = StreamMode {
     fps: 60,
 };
 
+/// What to do with the virtual output when the client drops (M6-T2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DropPolicy {
+    /// Keep the output for the reconnect window so the client can resume.
+    #[default]
+    Keep,
+    /// Remove the output as soon as the drop is observed.
+    Remove,
+}
+
+impl DropPolicy {
+    /// The wire/panel spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Remove => "remove",
+        }
+    }
+
+    /// Parse the panel's spelling; anything else is not a policy.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "keep" => Some(Self::Keep),
+            "remove" => Some(Self::Remove),
+            _ => None,
+        }
+    }
+
+    /// How long the output survives a drop under this policy.
+    #[must_use]
+    pub fn grace(self, keep_grace: Duration) -> Duration {
+        match self {
+            Self::Keep => keep_grace,
+            Self::Remove => Duration::ZERO,
+        }
+    }
+}
+
 /// The one live stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSession {
@@ -59,6 +99,8 @@ pub struct SessionManager {
     active: Mutex<Option<ActiveSession>>,
     /// When the client dropped, for the bounded reconnect window (M6-T3).
     disconnected_since: Mutex<Option<Instant>>,
+    /// Whether a drop keeps or removes the output (M6-T2).
+    drop_policy: Mutex<DropPolicy>,
     /// Where the on-disk record lives; `None` in tests that do not persist.
     state_path: Option<PathBuf>,
 }
@@ -92,6 +134,7 @@ impl SessionManager {
             hub,
             active: Mutex::new(None),
             disconnected_since: Mutex::new(None),
+            drop_policy: Mutex::new(DropPolicy::Keep),
             state_path,
         }
     }
@@ -169,11 +212,29 @@ impl SessionManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
+    /// Set what a client drop does to the output.
+    pub fn set_drop_policy(&self, policy: DropPolicy) {
+        *self
+            .drop_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// The current drop policy.
+    #[must_use]
+    pub fn drop_policy(&self) -> DropPolicy {
+        *self
+            .drop_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Tear the session down if the reconnect window has expired.
     ///
     /// Returns whether it did. This is the terminal state M6-T3 asks for: a
     /// dropped client is never left with a `HEADLESS-*` output forever.
-    pub fn reap(&self, now: Instant, grace: Duration) -> bool {
+    pub fn reap(&self, now: Instant, keep_grace: Duration) -> bool {
+        let grace = self.drop_policy().grace(keep_grace);
         let expired = self
             .disconnected_since
             .lock()
@@ -277,6 +338,16 @@ impl SessionController for SessionManager {
 
     fn is_streaming(&self) -> bool {
         self.active().is_some()
+    }
+
+    fn apply_drop_policy(&self, policy: &str) {
+        if let Some(policy) = DropPolicy::parse(policy) {
+            self.set_drop_policy(policy);
+        }
+    }
+
+    fn drop_policy_name(&self) -> &'static str {
+        self.drop_policy().as_str()
     }
 }
 
@@ -410,6 +481,36 @@ mod tests {
             outputs.removed.lock().unwrap().as_slice(),
             [String::from("HEADLESS-1")]
         );
+    }
+
+    #[test]
+    fn the_remove_policy_reaps_immediately_and_keep_waits() {
+        let (outputs, remove_manager) = manager(false);
+        remove_manager.launch(&params("1920x1080x60")).unwrap();
+        let now = Instant::now();
+        remove_manager.set_drop_policy(DropPolicy::Remove);
+        remove_manager.mark_disconnected(now);
+        assert!(remove_manager.reap(now + Duration::from_millis(1), Duration::from_secs(30)));
+        assert!(!remove_manager.is_streaming());
+        assert_eq!(
+            outputs.removed.lock().unwrap().as_slice(),
+            [String::from("HEADLESS-1")]
+        );
+
+        let (_outputs, keep_manager) = manager(false);
+        keep_manager.launch(&params("1920x1080x60")).unwrap();
+        keep_manager.set_drop_policy(DropPolicy::Keep);
+        keep_manager.mark_disconnected(now);
+        assert!(!keep_manager.reap(now + Duration::from_secs(29), Duration::from_secs(30)));
+        assert!(keep_manager.is_streaming());
+    }
+
+    #[test]
+    fn the_drop_policy_parses_only_known_values() {
+        assert_eq!(DropPolicy::parse("keep"), Some(DropPolicy::Keep));
+        assert_eq!(DropPolicy::parse("remove"), Some(DropPolicy::Remove));
+        assert_eq!(DropPolicy::parse("sometimes"), None);
+        assert_eq!(DropPolicy::default(), DropPolicy::Keep);
     }
 
     #[test]

@@ -118,6 +118,12 @@ pub enum IpcCommand {
     Doctor,
     /// Stop the active stream and remove its output.
     SessionCancel,
+    /// Set what happens to the output when the client drops: `keep` holds it
+    /// for the reconnect window, `remove` tears it down immediately.
+    SetDropPolicy {
+        /// `"keep"` or `"remove"`.
+        policy: String,
+    },
 }
 
 /// A pending pairing request, as shown to the operator.
@@ -161,6 +167,8 @@ pub enum CommandReply {
         pending: usize,
         /// Whether a stream is active.
         streaming: bool,
+        /// What a client drop does: `keep` or `remove`.
+        drop_policy: String,
     },
     /// Response to [`IpcCommand::ClientsList`].
     Clients {
@@ -375,6 +383,13 @@ mod tests {
                 serde_json::to_value(IpcCommand::SessionCancel).unwrap(),
                 serde_json::json!({"command": "session_cancel"})
             );
+            assert_eq!(
+                serde_json::to_value(IpcCommand::SetDropPolicy {
+                    policy: "remove".to_owned(),
+                })
+                .unwrap(),
+                serde_json::json!({"command": "set_drop_policy", "policy": "remove"})
+            );
         }
 
         #[test]
@@ -408,6 +423,7 @@ mod tests {
                     paired_clients: 0,
                     pending: 1,
                     streaming: false,
+                    drop_policy: "keep".to_owned(),
                 })
                 .unwrap(),
                 serde_json::json!({
@@ -417,6 +433,7 @@ mod tests {
                     "paired_clients": 0,
                     "pending": 1,
                     "streaming": false,
+                    "drop_policy": "keep",
                 })
             );
         }

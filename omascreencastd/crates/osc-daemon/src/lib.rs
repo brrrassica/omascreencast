@@ -136,6 +136,18 @@ pub fn execute(state: &DaemonState, command: IpcCommand) -> CommandReply {
             let (ok, checks) = doctor::report(state.paths(), state.config().local_ip);
             CommandReply::Doctor { ok, checks }
         }
+        IpcCommand::SetDropPolicy { policy } => match session::DropPolicy::parse(&policy) {
+            Some(parsed) => {
+                state.sessions().apply_drop_policy(parsed.as_str());
+                CommandReply::Ack {
+                    ok: true,
+                    detail: Some(format!("drop policy set to {}", parsed.as_str())),
+                }
+            }
+            None => CommandReply::Error {
+                detail: String::from("the drop policy must be keep or remove"),
+            },
+        },
         IpcCommand::SessionCancel => match state.sessions().cancel() {
             Ok(()) => CommandReply::Ack {
                 ok: true,
@@ -151,6 +163,7 @@ pub fn execute(state: &DaemonState, command: IpcCommand) -> CommandReply {
             paired_clients: state.paired_count(),
             pending: state.pending_pairings().len(),
             streaming: state.is_streaming(),
+            drop_policy: state.sessions().drop_policy_name().to_owned(),
         },
     }
 }
@@ -222,6 +235,7 @@ mod tests {
                 paired_clients: 0,
                 pending: 0,
                 streaming: false,
+                drop_policy: String::from("keep"),
             }
         );
     }

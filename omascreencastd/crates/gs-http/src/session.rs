@@ -67,6 +67,17 @@ pub trait SessionController: std::fmt::Debug + Send + Sync {
 
     /// Whether a session is currently active.
     fn is_streaming(&self) -> bool;
+
+    /// Apply the client-drop policy (`"keep"` or `"remove"`).
+    ///
+    /// The default does nothing, so a protocol-only implementation needs no
+    /// change; the daemon's session manager overrides it.
+    fn apply_drop_policy(&self, _policy: &str) {}
+
+    /// The current client-drop policy, for status reporting.
+    fn drop_policy_name(&self) -> &'static str {
+        "keep"
+    }
 }
 
 /// A [`SessionController`] that refuses to launch anything.
