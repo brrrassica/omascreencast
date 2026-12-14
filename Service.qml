@@ -1035,10 +1035,9 @@ Item {
     }
     onError: {
       root.gsResetControl()
-      // Quickshell keeps a socket that errored after it connected, so setting
-      // `connected` to true again would be a no-op on a dead socket. Force it
-      // closed, then retry the queued command once the disconnect settles.
-      gsControlSocket.connected = false
+      // Never touch the socket here: Quickshell's own error handler is still
+      // running and dereferences it afterwards, so disconnecting synchronously
+      // crashes the whole shell. The retry timer does the cleanup instead.
       gsControlRetry.restart()
       // While the daemon is still starting its control socket does not exist
       // yet; the queue retries, so only warn once the daemon is up.
@@ -1053,7 +1052,17 @@ Item {
     id: gsControlRetry
     interval: 500
     repeat: false
-    onTriggered: root.gsPumpControl()
+    onTriggered: {
+      // Quickshell keeps a socket that errored after it connected, so setting
+      // `connected` to true again would be a no-op on a dead socket. Force it
+      // closed first, then let the disconnect settle before reconnecting.
+      if (gsControlSocket.connected) {
+        gsControlSocket.connected = false
+        gsControlRetry.restart()
+        return
+      }
+      root.gsPumpControl()
+    }
   }
 
   Timer {
