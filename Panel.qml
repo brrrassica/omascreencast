@@ -1486,6 +1486,10 @@ Panel {
                     foreground: root.foreground
                     font.family: root.fontFamily
                     maximumLength: 4
+                    // The client only waits a few seconds for the challenge
+                    // response, so the field takes focus as soon as a request
+                    // arrives: type the four digits and press Enter.
+                    Component.onCompleted: forceActiveFocus()
                     onTextChanged: root.gsPins[modelData.id] = text
                     onAccepted: root.service.gsApprovePairing(
                       modelData.id, String(root.gsPins[modelData.id] || ""))
