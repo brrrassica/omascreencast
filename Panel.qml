@@ -37,7 +37,6 @@ Panel {
   }
 
   onBarChanged: resolveService()
-  Component.onCompleted: resolveService()
 
   // The service entry can still be loading when the bar builds this widget.
   Timer {
@@ -136,7 +135,10 @@ Panel {
 
   // Only the bar-widget instance receives the inline entry; the popup
   // instance sees {} and must not clobber the real settings with defaults.
-  Component.onCompleted: applySettingsToService()
+  Component.onCompleted: {
+    resolveService()
+    applySettingsToService()
+  }
 
   // The shell delivers the widget's inline settings asynchronously, so the
   // initial Component.onCompleted often sees {}. Re-apply whenever they
