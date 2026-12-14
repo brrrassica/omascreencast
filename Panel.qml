@@ -1390,7 +1390,7 @@ Panel {
 
                 Button {
                   text: Model.tr(root.uiLanguage, "gamestream")
-                  bordered: root.transport !== "gamestream"
+                  bordered: root.transport === "gamestream"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   horizontalPadding: Style.space(4)
@@ -1400,7 +1400,7 @@ Panel {
 
                 Button {
                   text: Model.tr(root.uiLanguage, "chromecast")
-                  bordered: root.transport !== "chromecast"
+                  bordered: root.transport === "chromecast"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   horizontalPadding: Style.space(4)

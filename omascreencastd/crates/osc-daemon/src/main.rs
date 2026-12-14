@@ -247,7 +247,7 @@ fn serve(
         app_version: gs_proto::PROTOCOL_VERSION.to_owned(),
         gfe_version: gs_proto::SERVER_FEATURE_VERSION.to_owned(),
         address: local_ip,
-        https_port: https.local_addr().port(),
+        http_port: discovery.local_addr().port(),
     };
     let advertiser = match gs_mdns::Advertiser::start(&advertisement) {
         Ok(advertiser) => Some(advertiser),

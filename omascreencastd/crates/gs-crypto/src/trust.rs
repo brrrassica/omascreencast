@@ -340,6 +340,22 @@ pub fn certificate_fingerprint(der: &[u8]) -> Result<String, TrustError> {
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Accept a certificate as DER or PEM and return DER.
+///
+/// A Moonlight client sends `clientcert` hex-encoded, and what it encodes is
+/// the PEM text of its certificate. The trust store, the signature checks and
+/// the pairing proofs all work on DER, so the wire bytes are normalised once,
+/// where they enter.
+#[must_use]
+pub fn certificate_to_der(bytes: &[u8]) -> Option<Vec<u8>> {
+    if let Ok(certificate) = openssl::x509::X509::from_pem(bytes) {
+        return certificate.to_der().ok();
+    }
+    openssl::x509::X509::from_der(bytes)
+        .ok()
+        .and_then(|certificate| certificate.to_der().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +381,15 @@ mod tests {
             fingerprint(0),
             1_700_000_000,
         )
+    }
+
+    #[test]
+    fn a_certificate_is_accepted_as_pem_or_der() {
+        let identity = crate::Identity::generate("client").unwrap();
+        let der = identity.certificate_der().unwrap();
+        assert_eq!(certificate_to_der(&der), Some(der.clone()));
+        assert_eq!(certificate_to_der(identity.certificate_pem()), Some(der));
+        assert_eq!(certificate_to_der(b"not a certificate"), None);
     }
 
     #[test]

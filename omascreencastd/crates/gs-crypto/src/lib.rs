@@ -38,5 +38,6 @@ pub use pairing::{
 };
 pub use paths::{IdentityPaths, PathError, data_dir, identity_paths, paths_under};
 pub use trust::{
-    TrustError, TrustStore, TrustedClient, certificate_fingerprint, now_epoch_seconds,
+    TrustError, TrustStore, TrustedClient, certificate_fingerprint, certificate_to_der,
+    now_epoch_seconds,
 };

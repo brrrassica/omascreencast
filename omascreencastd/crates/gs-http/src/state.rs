@@ -433,10 +433,13 @@ impl DaemonState {
             .as_deref()
             .and_then(|value| crate::xml::hex_decode(value).ok())
             .filter(|decoded| !decoded.is_empty());
+        // The client sends its certificate hex-encoded, and what it encodes is
+        // PEM text. Everything downstream works on DER, so normalise here.
         let client_certificate_der = clientcert_hex
             .as_deref()
             .and_then(|value| crate::xml::hex_decode(value).ok())
-            .filter(|decoded| !decoded.is_empty());
+            .filter(|decoded| !decoded.is_empty())
+            .and_then(|decoded| gs_crypto::certificate_to_der(&decoded));
         let (info, event, expired) = {
             let mut shared = self.shared();
             shared.pairing.begin_with_salt(

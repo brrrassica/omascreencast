@@ -701,17 +701,20 @@ mod tests {
     #[test]
     fn pair_stores_the_clientcert_query_parameter() {
         let (_dir, state) = state();
+        // A Moonlight client sends its certificate hex-encoded as PEM text;
+        // the session stores it as DER.
+        let identity = Identity::generate("client").unwrap();
         let mut request = request("GET", "/pair", "");
         request.query = format!(
             "devicename=TV&clientcert={}",
-            xml::hex_encode(b"client-der")
+            xml::hex_encode(identity.certificate_pem())
         );
         assert_eq!(handle(&state, &request, peer("10.0.0.2")).status, 200);
 
         let id = state.session_for_address("10.0.0.2").unwrap();
         assert_eq!(
-            state.client_certificate_der(&id).as_deref(),
-            Some(b"client-der".as_slice())
+            state.client_certificate_der(&id),
+            Some(identity.certificate_der().unwrap())
         );
     }
 

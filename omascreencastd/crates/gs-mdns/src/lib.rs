@@ -75,8 +75,12 @@ pub struct Advertisement {
     pub gfe_version: String,
     /// LAN address the client should connect to.
     pub address: std::net::Ipv4Addr,
-    /// HTTPS control port.
-    pub https_port: u16,
+    /// Plaintext discovery port the client fetches `/serverinfo` from.
+    ///
+    /// Moonlight takes the SRV port as the host's HTTP port, so advertising
+    /// the HTTPS control port here makes it send plain HTTP to the TLS
+    /// listener and the connection fails.
+    pub http_port: u16,
 }
 
 impl Advertisement {
@@ -117,7 +121,7 @@ impl Advertisement {
             &self.hostname,
             &self.mdns_hostname(),
             self.address.to_string(),
-            self.https_port,
+            self.http_port,
             properties,
         )
         .map_err(|error| AdvertiseError::Build(error.to_string()))
@@ -250,7 +254,7 @@ mod tests {
             app_version: String::from("7.1.431.-1"),
             gfe_version: String::from("7.1.431.0"),
             address: std::net::Ipv4Addr::new(192, 168, 1, 2),
-            https_port: 47984,
+            http_port: 47989,
         }
     }
 
@@ -318,7 +322,7 @@ mod tests {
     #[test]
     fn service_info_carries_the_port_and_address() {
         let info = advertisement().service_info().unwrap();
-        assert_eq!(info.get_port(), 47984);
+        assert_eq!(info.get_port(), 47989);
         assert_eq!(info.get_hostname(), "omascreencast-test.local.");
         assert_eq!(
             info.get_fullname(),
