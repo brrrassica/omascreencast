@@ -527,8 +527,8 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(380))
-    contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(560))
+    contentWidth: panel.fittedContentWidth(Style.space(456))
+    contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(672))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -2289,6 +2289,10 @@ Panel {
 
         MouseArea {
           anchors.fill: parent
+          // The panel column lives in a ScrollView; when it overflows, the
+          // flickable would steal vertical drags and the card could only be
+          // moved sideways.
+          preventStealing: true
           cursorShape: card.isDisabled ? Qt.ArrowCursor : Qt.SizeAllCursor
           property real pressX: 0
           property real pressY: 0
