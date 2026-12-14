@@ -1988,12 +1988,15 @@ Panel {
             }
           }
 
-          // ---------- Doctor ----------
-          PanelSeparator { foreground: root.foreground }
+          // ---------- Doctor (legacy Chromecast dependencies) ----------
+          PanelSeparator { foreground: root.foreground; visible: root.transport === "chromecast" }
 
           Column {
             width: parent.width
             spacing: Style.space(8)
+            // The GameStream host checks live in the GAMESTREAM section, so the
+            // Python-dependency doctor only applies to the legacy transport.
+            visible: root.transport === "chromecast"
 
             Item {
               width: parent.width
