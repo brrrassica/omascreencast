@@ -26,8 +26,8 @@
 //! M6-T10 makes `rtspenc` mandatory once the capture pins the derivation.
 
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{TrySendError, sync_channel};
@@ -280,7 +280,9 @@ fn control_loop(socket: UdpSocket, sessions: Arc<SessionManager>, shutdown: Arc<
                         ControlAction::RequestIdr => {
                             tracing::debug!("client requested an IDR; encoder hand-off is pending");
                         }
-                        ControlAction::DiscardInput | ControlAction::None | ControlAction::SendPing => {}
+                        ControlAction::DiscardInput
+                        | ControlAction::None
+                        | ControlAction::SendPing => {}
                     }
                 }
             }
@@ -575,9 +577,10 @@ fn play_with(
         match spawn(pipeline) {
             Ok(thread) => {
                 connection.capture_thread = Some(thread);
-                if let (Some(socket), Some(client)) =
-                    (connection.audio_socket.as_ref(), connection.client_audio_addr)
-                {
+                if let (Some(socket), Some(client)) = (
+                    connection.audio_socket.as_ref(),
+                    connection.client_audio_addr,
+                ) {
                     let audio = AudioPipeline {
                         socket: Arc::clone(socket),
                         client,
@@ -670,7 +673,11 @@ fn capture_loop(pipeline: Pipeline) {
                     Err(TrySendError::Full(_)) => {
                         dropped = dropped.wrapping_add(1);
                         if dropped % u64::from(pipeline.fps.max(1)) == 0 {
-                            tracing::debug!(module = "capture", dropped, "encoder is behind; dropped frames");
+                            tracing::debug!(
+                                module = "capture",
+                                dropped,
+                                "encoder is behind; dropped frames"
+                            );
                         }
                     }
                     Err(TrySendError::Disconnected(_)) => break,
@@ -1093,8 +1100,7 @@ mod tests {
         ));
         sessions.launch(&params()).unwrap();
         let mut connection = Connection::new(sessions, hub);
-        connection.video_socket =
-            Some(Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()));
+        connection.video_socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()));
 
         let response = play_with(
             &mut connection,
@@ -1194,8 +1200,7 @@ mod tests {
             Arc::new(CountingOutputs::default()),
             IpcHub::new(),
         ));
-        let server =
-            RtspServer::bind(Ipv4Addr::LOCALHOST, 0, 0, sessions, IpcHub::new()).unwrap();
+        let server = RtspServer::bind(Ipv4Addr::LOCALHOST, 0, 0, sessions, IpcHub::new()).unwrap();
         let control = server.control_address().unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
@@ -1232,8 +1237,20 @@ mod tests {
         assert_eq!(handle_request(&mut connection, &audio).status, 200);
         assert!(connection.audio_socket.is_some());
         assert_ne!(
-            connection.video_socket.as_ref().unwrap().local_addr().unwrap().port(),
-            connection.audio_socket.as_ref().unwrap().local_addr().unwrap().port()
+            connection
+                .video_socket
+                .as_ref()
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port(),
+            connection
+                .audio_socket
+                .as_ref()
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
         );
     }
 

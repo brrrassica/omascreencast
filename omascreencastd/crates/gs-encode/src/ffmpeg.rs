@@ -230,7 +230,10 @@ mod tests {
             "-video_size 1920x1080",
             "-framerate 60",
         ] {
-            assert!(joined.contains(expected), "missing {expected:?} in {joined}");
+            assert!(
+                joined.contains(expected),
+                "missing {expected:?} in {joined}"
+            );
         }
     }
 

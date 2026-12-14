@@ -85,7 +85,10 @@ mod tests {
     #[test]
     fn a_missing_file_is_an_empty_record() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load(&dir.path().join("none.json")).unwrap(), SessionRecord::default());
+        assert_eq!(
+            load(&dir.path().join("none.json")).unwrap(),
+            SessionRecord::default()
+        );
     }
 
     #[test]
@@ -103,7 +106,11 @@ mod tests {
         save(&path, &record).unwrap();
         assert_eq!(load(&path).unwrap(), record);
         // The v0.1.x field name survives, so the Python and Rust sides agree.
-        assert!(std::fs::read_to_string(&path).unwrap().contains("ownedOutputs"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("ownedOutputs")
+        );
     }
 
     #[test]

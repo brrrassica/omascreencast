@@ -128,10 +128,7 @@ mod tests {
     }
 
     impl OutputManager for FakeOutputs {
-        fn create_headless(
-            &self,
-            _mode: gs_proto::StreamMode,
-        ) -> Result<String, OutputError> {
+        fn create_headless(&self, _mode: gs_proto::StreamMode) -> Result<String, OutputError> {
             Err(OutputError::HyprlandUnavailable)
         }
 

@@ -160,11 +160,8 @@ impl WaylandShm {
             buffer: None,
         };
         state.shm = Some(globals.bind::<wl_shm::WlShm, _, _>(&queue_handle, 1..=1, ())?);
-        state.manager = Some(globals.bind::<ZwlrScreencopyManagerV1, _, _>(
-            &queue_handle,
-            1..=3,
-            (),
-        )?);
+        state.manager =
+            Some(globals.bind::<ZwlrScreencopyManagerV1, _, _>(&queue_handle, 1..=3, ())?);
 
         let output_globals: Vec<_> = globals
             .contents()
@@ -180,10 +177,7 @@ impl WaylandShm {
                 &queue_handle,
                 index,
             );
-            state.outputs.push(OutputEntry {
-                name: None,
-                proxy,
-            });
+            state.outputs.push(OutputEntry { name: None, proxy });
         }
         // The name event arrives asynchronously; one round-trip collects it.
         event_queue.roundtrip(&mut state)?;
@@ -221,10 +215,7 @@ impl WaylandShm {
     }
 
     /// Dispatch events until `done` is true for the current frame, or 2 s pass.
-    fn pump_until(
-        &mut self,
-        done: impl Fn(&CaptureBuffer) -> bool,
-    ) -> Result<(), WaylandShmError> {
+    fn pump_until(&mut self, done: impl Fn(&CaptureBuffer) -> bool) -> Result<(), WaylandShmError> {
         use nix::poll::{PollFd, PollFlags, poll};
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -475,10 +466,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                     }
                 };
                 let len = stride as usize * height as usize;
-                let fd = match memfd_create(
-                    c"omascreencast-frame",
-                    MFdFlags::MFD_CLOEXEC,
-                ) {
+                let fd = match memfd_create(c"omascreencast-frame", MFdFlags::MFD_CLOEXEC) {
                     Ok(fd) => fd,
                     Err(error) => {
                         current.failed = Some(format!("memfd_create: {error}"));
@@ -575,7 +563,10 @@ mod tests {
         capture.start().unwrap();
         let frame = capture.next_frame().unwrap().expect("a frame");
         assert!(frame.width > 0 && frame.height > 0);
-        assert_eq!(capture.frame_data().len(), frame.stride * frame.height as usize);
+        assert_eq!(
+            capture.frame_data().len(),
+            frame.stride * frame.height as usize
+        );
         let second = capture.next_frame().unwrap().expect("a second frame");
         assert_eq!(second.width, frame.width);
         capture.stop().unwrap();

@@ -19,11 +19,15 @@ use gs_stream::{EncodedFrame, RtpHeader, VideoPacketizer, timestamp_90k};
 #[test]
 #[ignore = "needs a live Wayland compositor, VAAPI, and the screen"]
 fn capture_encode_packetize_reaches_udp() {
-    let output = std::env::var("OMASCREENCAST_SMOKE_OUTPUT").unwrap_or_else(|_| String::from("eDP-1"));
+    let output =
+        std::env::var("OMASCREENCAST_SMOKE_OUTPUT").unwrap_or_else(|_| String::from("eDP-1"));
     let mut capture = WaylandShm::connect(&output).expect("connect to the output");
     capture.start().expect("start capture");
     let first = capture.next_frame().expect("capture").expect("a frame");
-    println!("captured {}x{} stride {}", first.width, first.height, first.stride);
+    println!(
+        "captured {}x{} stride {}",
+        first.width, first.height, first.stride
+    );
 
     let config = EncoderConfig {
         width: first.width,
@@ -82,5 +86,8 @@ fn capture_encode_packetize_reaches_udp() {
     let (header, payload_offset) = RtpHeader::parse(&buffer[..read]).expect("parse RTP");
     assert_eq!(header.payload_type, 96);
     assert!(read > payload_offset);
-    println!("received {} bytes of RTP, payload type {}", read, header.payload_type);
+    println!(
+        "received {} bytes of RTP, payload type {}",
+        read, header.payload_type
+    );
 }

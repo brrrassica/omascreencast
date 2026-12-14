@@ -219,9 +219,8 @@ impl VideoPacketizer {
         let mut packets = Vec::with_capacity(chunks.len());
         for (index, chunk) in chunks.into_iter().enumerate() {
             let is_last = index == last;
-            let mut packet = Vec::with_capacity(
-                RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN + chunk.len(),
-            );
+            let mut packet =
+                Vec::with_capacity(RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN + chunk.len());
             RtpHeader {
                 marker: is_last,
                 payload_type: VIDEO_PAYLOAD_TYPE,
@@ -336,13 +335,15 @@ mod tests {
             assert_eq!(header.sequence, index as u16);
             assert_eq!(header.timestamp, 1000);
             assert_eq!(header.marker, index == 2);
-            let frame_word =
-                u32::from_be_bytes(packet[offset + 4..offset + 8].try_into().unwrap());
+            let frame_word = u32::from_be_bytes(packet[offset + 4..offset + 8].try_into().unwrap());
             assert_eq!(frame_word & NV_FRAME_INDEX_MASK, 5);
             assert_eq!(frame_word & NV_FLAG_SOF != 0, index == 0);
             assert_eq!(frame_word & NV_FLAG_EOF != 0, index == 2);
         }
-        assert_eq!(packets[2].len(), RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN + 6);
+        assert_eq!(
+            packets[2].len(),
+            RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN + 6
+        );
     }
 
     #[test]
@@ -357,7 +358,10 @@ mod tests {
             0,
         );
         assert_eq!(packets.len(), 1);
-        assert_eq!(packets[0].len(), RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN);
+        assert_eq!(
+            packets[0].len(),
+            RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN
+        );
     }
 
     #[test]

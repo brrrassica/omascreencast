@@ -153,7 +153,10 @@ impl ControlFrame {
             return Ok(None);
         }
         let payload = buf[CONTROL_HEADER_LEN..CONTROL_HEADER_LEN + length].to_vec();
-        Ok(Some((Self { opcode, payload }, CONTROL_HEADER_LEN + length)))
+        Ok(Some((
+            Self { opcode, payload },
+            CONTROL_HEADER_LEN + length,
+        )))
     }
 }
 
@@ -297,7 +300,10 @@ mod tests {
         let mut bytes = ControlFrame::new(ControlKind::Ping, vec![9]).encode();
         bytes.extend(ControlFrame::new(ControlKind::Termination, Vec::new()).encode());
         codec.push(&bytes);
-        assert_eq!(codec.next_frame().unwrap().unwrap().kind(), ControlKind::Ping);
+        assert_eq!(
+            codec.next_frame().unwrap().unwrap().kind(),
+            ControlKind::Ping
+        );
         assert_eq!(
             codec.next_frame().unwrap().unwrap().kind(),
             ControlKind::Termination
@@ -356,13 +362,23 @@ mod tests {
     #[test]
     fn a_silent_client_times_out_and_a_due_ping_is_sent() {
         let start = Duration::from_secs(1);
-        let mut channel = ControlChannel::new(start, Duration::from_secs(5), Duration::from_secs(15));
-        assert_eq!(channel.poll(start + Duration::from_secs(5)), ControlAction::SendPing);
+        let mut channel =
+            ControlChannel::new(start, Duration::from_secs(5), Duration::from_secs(15));
+        assert_eq!(
+            channel.poll(start + Duration::from_secs(5)),
+            ControlAction::SendPing
+        );
         assert_eq!(
             channel.poll(start + Duration::from_secs(16)),
             ControlAction::Terminate(String::from("control channel timed out"))
         );
-        channel.on_frame(&ControlFrame::new(ControlKind::Ping, Vec::new()), start + Duration::from_secs(17));
-        assert_eq!(channel.poll(start + Duration::from_secs(17)), ControlAction::None);
+        channel.on_frame(
+            &ControlFrame::new(ControlKind::Ping, Vec::new()),
+            start + Duration::from_secs(17),
+        );
+        assert_eq!(
+            channel.poll(start + Duration::from_secs(17)),
+            ControlAction::None
+        );
     }
 }

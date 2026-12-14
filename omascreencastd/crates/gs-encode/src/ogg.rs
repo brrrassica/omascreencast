@@ -155,10 +155,31 @@ mod tests {
         let monitor = format!("{}.monitor", String::from_utf8_lossy(&sink.stdout).trim());
         let mut child = std::process::Command::new("ffmpeg")
             .args([
-                "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "pulse",
-                "-i", &monitor, "-ac", "2", "-ar", "48000", "-c:a", "libopus",
-                "-b:a", "128k", "-frame_duration", "20", "-page_duration", "20000",
-                "-t", "1", "-f", "ogg", "-",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-f",
+                "pulse",
+                "-i",
+                &monitor,
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "128k",
+                "-frame_duration",
+                "20",
+                "-page_duration",
+                "20000",
+                "-t",
+                "1",
+                "-f",
+                "ogg",
+                "-",
             ])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -180,7 +201,10 @@ mod tests {
             }
         }
         let _ = child.wait();
-        assert!(packets > 10, "expected about 50 20 ms packets, got {packets}");
+        assert!(
+            packets > 10,
+            "expected about 50 20 ms packets, got {packets}"
+        );
     }
 
     #[test]

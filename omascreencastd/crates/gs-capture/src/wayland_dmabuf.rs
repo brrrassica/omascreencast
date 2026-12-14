@@ -172,16 +172,10 @@ impl WaylandDmabuf {
             ready: false,
             failed: None,
         };
-        state.linux_dmabuf = Some(globals.bind::<ZwpLinuxDmabufV1, _, _>(
-            &queue_handle,
-            3..=3,
-            (),
-        )?);
-        state.manager = Some(globals.bind::<ZwlrScreencopyManagerV1, _, _>(
-            &queue_handle,
-            1..=3,
-            (),
-        )?);
+        state.linux_dmabuf =
+            Some(globals.bind::<ZwpLinuxDmabufV1, _, _>(&queue_handle, 3..=3, ())?);
+        state.manager =
+            Some(globals.bind::<ZwlrScreencopyManagerV1, _, _>(&queue_handle, 1..=3, ())?);
 
         let output_globals: Vec<_> = globals
             .contents()
@@ -256,7 +250,9 @@ impl WaylandDmabuf {
             .state
             .manager
             .as_ref()
-            .ok_or(WaylandDmabufError::MissingGlobal("zwlr_screencopy_manager_v1"))?
+            .ok_or(WaylandDmabufError::MissingGlobal(
+                "zwlr_screencopy_manager_v1",
+            ))?
             .clone();
         let queue_handle = self.event_queue.handle();
         self.state.frame = Some(manager.capture_output(0, &output, &queue_handle, ()));
@@ -279,8 +275,9 @@ impl WaylandDmabuf {
         let linear: u64 = Modifier::Linear.into();
         let mut modifiers = candidates;
         modifiers.sort_by_key(|modifier| u32::from(*modifier != linear));
-        let format = Format::try_from(self.state.format)
-            .map_err(|_| WaylandDmabufError::Failed(format!("unknown DRM format {:#x}", self.state.format)))?;
+        let format = Format::try_from(self.state.format).map_err(|_| {
+            WaylandDmabufError::Failed(format!("unknown DRM format {:#x}", self.state.format))
+        })?;
         let bo = self.device.create_buffer_object_with_modifiers2::<()>(
             self.state.width,
             self.state.height,
@@ -291,7 +288,9 @@ impl WaylandDmabuf {
         self.state.stride = bo.stride();
         self.state.offset = bo.offset(0);
         self.state.modifier = bo.modifier().into();
-        let fd = bo.fd().map_err(|error| WaylandDmabufError::Failed(error.to_string()))?;
+        let fd = bo
+            .fd()
+            .map_err(|error| WaylandDmabufError::Failed(error.to_string()))?;
         let linux_dmabuf = self
             .state
             .linux_dmabuf

@@ -14,19 +14,19 @@ pub mod ipc;
 pub mod output;
 pub mod ports;
 pub mod reconcile;
-pub mod state;
 pub mod rtsp;
 pub mod session;
+pub mod state;
 
 pub use control::{ControlError, ControlServer, control_path, control_path_for, send_command};
 pub use gs_http::{DaemonState, DiscoveryServer, HttpServer, ServerConfig};
 pub use ipc::{IpcError, IpcHub, IpcServer, socket_path, socket_path_for};
 pub use output::{HyprlandOutput, OutputError, OutputManager};
-pub use reconcile::{ReconcileError, ReconcileReport, reconcile};
-pub use state::{RecordedSession, SessionRecord, state_path};
 pub use ports::{PortConflict, PortProblem, PortSpec, Transport, check_ports, gamestream_ports};
+pub use reconcile::{ReconcileError, ReconcileReport, reconcile};
 pub use rtsp::{RtspServer, RtspServerError};
 pub use session::{ActiveSession, SessionManager};
+pub use state::{RecordedSession, SessionRecord, state_path};
 
 use std::sync::Arc;
 
@@ -133,8 +133,7 @@ pub fn execute(state: &DaemonState, command: IpcCommand) -> CommandReply {
             },
         },
         IpcCommand::Doctor => {
-            let (ok, checks) =
-                doctor::report(state.paths(), state.config().local_ip);
+            let (ok, checks) = doctor::report(state.paths(), state.config().local_ip);
             CommandReply::Doctor { ok, checks }
         }
         IpcCommand::SessionCancel => match state.sessions().cancel() {

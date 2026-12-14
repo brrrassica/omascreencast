@@ -94,7 +94,13 @@ impl std::fmt::Display for PortConflict {
 
 /// The inbound set for a GameStream host, in the order the daemon binds it.
 #[must_use]
-pub fn gamestream_ports(https: u16, http: u16, rtsp: u16, control: u16, video: u16) -> Vec<PortSpec> {
+pub fn gamestream_ports(
+    https: u16,
+    http: u16,
+    rtsp: u16,
+    control: u16,
+    video: u16,
+) -> Vec<PortSpec> {
     vec![
         PortSpec::new(https, Transport::Tcp, "HTTPS control"),
         PortSpec::new(http, Transport::Tcp, "plaintext discovery"),
@@ -117,8 +123,7 @@ pub fn check_ports(bind: Ipv4Addr, specs: &[PortSpec]) -> Vec<PortConflict> {
             continue;
         }
         let result = match spec.transport {
-            Transport::Tcp => TcpListener::bind((bind, spec.port))
-                .map(drop),
+            Transport::Tcp => TcpListener::bind((bind, spec.port)).map(drop),
             Transport::Udp => UdpSocket::bind((bind, spec.port)).map(drop),
         };
         if let Err(error) = result {
@@ -142,15 +147,23 @@ mod tests {
     #[test]
     fn a_free_port_reports_no_conflict() {
         // Port 0 asks the OS, and ephemeral binds are reliably free.
-        assert!(check_ports(Ipv4Addr::LOCALHOST, &[PortSpec::new(0, Transport::Tcp, "test")]).is_empty());
+        assert!(
+            check_ports(
+                Ipv4Addr::LOCALHOST,
+                &[PortSpec::new(0, Transport::Tcp, "test")]
+            )
+            .is_empty()
+        );
     }
 
     #[test]
     fn an_occupied_tcp_port_is_reported() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let conflicts =
-            check_ports(Ipv4Addr::LOCALHOST, &[PortSpec::new(port, Transport::Tcp, "HTTPS")]);
+        let conflicts = check_ports(
+            Ipv4Addr::LOCALHOST,
+            &[PortSpec::new(port, Transport::Tcp, "HTTPS")],
+        );
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].spec.port, port);
         assert_eq!(conflicts[0].problem, PortProblem::InUse);
@@ -161,8 +174,10 @@ mod tests {
     fn an_occupied_udp_port_is_reported() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = socket.local_addr().unwrap().port();
-        let conflicts =
-            check_ports(Ipv4Addr::LOCALHOST, &[PortSpec::new(port, Transport::Udp, "video")]);
+        let conflicts = check_ports(
+            Ipv4Addr::LOCALHOST,
+            &[PortSpec::new(port, Transport::Udp, "video")],
+        );
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].problem, PortProblem::InUse);
     }

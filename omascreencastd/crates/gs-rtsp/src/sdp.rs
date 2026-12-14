@@ -103,7 +103,9 @@ impl VideoSdp {
         ];
         if self.with_audio {
             lines.push(format!("m=audio 0 RTP/AVP {OPUS_PAYLOAD_TYPE}"));
-            lines.push(format!("a=rtpmap:{OPUS_PAYLOAD_TYPE} OPUS/{OPUS_CLOCK_RATE}/2"));
+            lines.push(format!(
+                "a=rtpmap:{OPUS_PAYLOAD_TYPE} OPUS/{OPUS_CLOCK_RATE}/2"
+            ));
             lines.push(format!(
                 "a=fmtp:{OPUS_PAYLOAD_TYPE} stereo=1;sprop-stereo=1"
             ));

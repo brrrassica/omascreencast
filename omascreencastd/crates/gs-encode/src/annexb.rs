@@ -183,7 +183,12 @@ mod tests {
         assert_eq!(assembler.push(&[0x67, 0x01]), None); // SPS
         assert_eq!(assembler.push(&[0x68, 0x02]), None); // PPS
         let au = assembler.push(&[0x65, 0x03]).unwrap(); // IDR slice
-        assert_eq!(au, vec![0, 0, 0, 1, 0x67, 0x01, 0, 0, 0, 1, 0x68, 0x02, 0, 0, 0, 1, 0x65, 0x03]);
+        assert_eq!(
+            au,
+            vec![
+                0, 0, 0, 1, 0x67, 0x01, 0, 0, 0, 1, 0x68, 0x02, 0, 0, 0, 1, 0x65, 0x03
+            ]
+        );
         assert!(contains_idr(&au));
     }
 

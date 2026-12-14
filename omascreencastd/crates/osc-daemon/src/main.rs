@@ -18,8 +18,8 @@ use gs_crypto::{Identity, TrustStore, identity_paths, paths_under};
 use gs_proto::ipc::{CommandReply, IpcCommand};
 use osc_daemon::control::{control_path, send_command};
 use osc_daemon::{
-    ControlServer, HyprlandOutput, DaemonState, DiscoveryServer, HttpServer, HubEventSink, IpcHub, IpcServer,
-    RtspServer, SessionManager, command_handler,
+    ControlServer, DaemonState, DiscoveryServer, HttpServer, HubEventSink, HyprlandOutput, IpcHub,
+    IpcServer, RtspServer, SessionManager, command_handler,
 };
 use tracing_subscriber::EnvFilter;
 

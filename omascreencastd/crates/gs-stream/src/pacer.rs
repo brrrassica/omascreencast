@@ -91,8 +91,8 @@ impl Pacer {
         // A clock that goes backwards must not mint tokens: clamp elapsed to 0.
         let elapsed = now.saturating_sub(self.last_refill);
         self.last_refill = now;
-        self.tokens = (self.tokens + elapsed.as_secs_f64() * self.rate_bytes_per_sec)
-            .min(self.burst_bytes);
+        self.tokens =
+            (self.tokens + elapsed.as_secs_f64() * self.rate_bytes_per_sec).min(self.burst_bytes);
     }
 }
 

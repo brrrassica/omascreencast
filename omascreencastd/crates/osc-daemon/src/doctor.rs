@@ -67,7 +67,11 @@ fn ports(bind: Ipv4Addr) -> DoctorCheck {
     );
     let conflicts = check_ports(bind, &specs);
     if conflicts.is_empty() {
-        check("ports", true, format!("all GameStream ports free on {bind}"))
+        check(
+            "ports",
+            true,
+            format!("all GameStream ports free on {bind}"),
+        )
     } else {
         check(
             "ports",
@@ -83,11 +87,7 @@ fn ports(bind: Ipv4Addr) -> DoctorCheck {
 
 fn vaapi() -> DoctorCheck {
     let device = gs_encode::default_vaapi_device();
-    check(
-        "vaapi",
-        device.exists(),
-        device.display().to_string(),
-    )
+    check("vaapi", device.exists(), device.display().to_string())
 }
 
 fn ffmpeg() -> DoctorCheck {
@@ -95,11 +95,7 @@ fn ffmpeg() -> DoctorCheck {
         .arg("-version")
         .output()
         .is_ok_and(|output| output.status.success());
-    check(
-        "ffmpeg",
-        ok,
-        if ok { "on PATH" } else { "not found" },
-    )
+    check("ffmpeg", ok, if ok { "on PATH" } else { "not found" })
 }
 
 fn wayland() -> DoctorCheck {
@@ -147,7 +143,10 @@ mod tests {
         let paths = paths(&dir);
         let check = identity(&paths);
         assert!(!check.ok);
-        assert!(!paths.cert.exists(), "doctor must not generate the identity");
+        assert!(
+            !paths.cert.exists(),
+            "doctor must not generate the identity"
+        );
     }
 
     #[test]
