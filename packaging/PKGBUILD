@@ -1,0 +1,48 @@
+# Maintainer: Sam Ralial <sam@alatcerdas.tech>
+#
+# Arch package skeleton for omascreencast (M7-T2).
+#
+# It installs the GameStream host daemon to /usr/bin and the plugin payload
+# to /usr/share/omascreencast/plugin. The Omarchy shell only scans
+# ~/.config/omarchy/plugins for third-party plugins, so the post-install
+# message explains the per-user step; a package cannot write into a user's
+# home. Fill in sha256sums at release time (`updpkgsums`).
+
+pkgname=omascreencast
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Moonlight/GameStream (and legacy Chromecast) virtual second monitor for Omarchy"
+arch=('x86_64' 'aarch64')
+url="https://omascreencast.alatcerdas.tech"
+license=('MIT')
+depends=('hyprland' 'ffmpeg' 'mesa' 'quickshell' 'qt6-declarative')
+makedepends=('cargo' 'rust')
+optdepends=(
+  'python-pychromecast: legacy Chromecast transport'
+  'python-zeroconf: legacy Chromecast discovery'
+  'wf-recorder: legacy Chromecast capture'
+  'libva-mesa-driver: VAAPI H.264 encode'
+)
+install=omascreencast.install
+source=("$pkgname-$pkgver.tar.gz::https://github.com/brrrassica/omascreencast/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver/omascreencastd"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+
+  install -Dm755 omascreencastd/target/release/omascreencastd \
+    "$pkgdir/usr/bin/omascreencastd"
+
+  install -d "$pkgdir/usr/share/omascreencast/plugin"
+  install -m644 manifest.json Service.qml Panel.qml Model.js \
+    "$pkgdir/usr/share/omascreencast/plugin/"
+  cp -r scripts "$pkgdir/usr/share/omascreencast/plugin/"
+  chmod 755 "$pkgdir/usr/share/omascreencast/plugin/scripts/"*.sh
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
