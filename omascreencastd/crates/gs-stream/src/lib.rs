@@ -17,6 +17,6 @@ pub use control::{
 };
 pub use pacer::Pacer;
 pub use rtp::{
-    AudioPacketizer, EncodedFrame, RtpError, RtpHeader, VideoPacketizer, timestamp_48k,
-    timestamp_90k,
+    AudioPacketizer, EncodedFrame, RtpError, RtpHeader, TimestampOrder, TimestampTracker,
+    VideoPacketizer, timestamp_48k, timestamp_90k,
 };

@@ -45,6 +45,8 @@ impl FfmpegChild {
     #[must_use]
     pub fn command_args(config: &EncoderConfig) -> Vec<String> {
         let bitrate = config.bitrate_kbps;
+        let buffer = bitrate.saturating_mul(config.preset.buffer_multiplier());
+        let gop = config.gop_frames.saturating_mul(config.preset.gop_multiplier());
         vec![
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -71,15 +73,15 @@ impl FfmpegChild {
             "-profile:v".into(),
             "high".into(),
             "-rc_mode".into(),
-            "CBR".into(),
+            config.preset.rc_mode().into(),
             "-b:v".into(),
             format!("{bitrate}k"),
             "-maxrate".into(),
             format!("{bitrate}k"),
             "-bufsize".into(),
-            format!("{}k", bitrate.saturating_mul(2)),
+            format!("{buffer}k"),
             "-g".into(),
-            config.gop_frames.to_string(),
+            gop.to_string(),
             "-bf".into(),
             "0".into(),
             "-flags".into(),
@@ -212,6 +214,7 @@ mod tests {
             gop_frames: 60,
             vaapi_device: default_vaapi_device(),
             pixel_format: PixelFormat::Bgra,
+            preset: crate::QualityPreset::LowLatency,
         }
     }
 
@@ -235,6 +238,21 @@ mod tests {
                 "missing {expected:?} in {joined}"
             );
         }
+    }
+
+    #[test]
+    fn presets_change_rate_control_gop_and_buffer() {
+        let low = FfmpegChild::command_args(&config()).join(" ");
+        assert!(low.contains("-rc_mode CBR"));
+        assert!(low.contains("-g 60"));
+        assert!(low.contains("-bufsize 25000k"));
+
+        let mut quality = config();
+        quality.preset = crate::QualityPreset::Quality;
+        let quality = FfmpegChild::command_args(&quality).join(" ");
+        assert!(quality.contains("-rc_mode VBR"));
+        assert!(quality.contains("-g 240"));
+        assert!(quality.contains("-bufsize 100000k"));
     }
 
     #[test]

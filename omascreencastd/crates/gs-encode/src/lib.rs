@@ -56,6 +56,64 @@ impl EncodeProfile {
     }
 }
 
+/// Quality/latency preset for the encoder.
+///
+/// All three keep the low-latency structure (no B-frames, short GOP); they
+/// differ in rate control and buffer depth. `LowLatency` is the GameStream
+/// default because the client's jitter buffer, not the host's, should absorb
+/// the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualityPreset {
+    /// CBR with a one-frame-rate GOP and a tight buffer.
+    #[default]
+    LowLatency,
+    /// CBR with a two-frame-rate GOP and a deeper buffer.
+    Balanced,
+    /// VBR with a four-frame-rate GOP for a still or slowly moving desktop.
+    Quality,
+}
+
+impl QualityPreset {
+    /// The VAAPI rate-control mode.
+    #[must_use]
+    pub fn rc_mode(self) -> &'static str {
+        match self {
+            Self::LowLatency | Self::Balanced => "CBR",
+            Self::Quality => "VBR",
+        }
+    }
+
+    /// GOP length in frame-rates: 1x, 2x, or 4x.
+    #[must_use]
+    pub fn gop_multiplier(self) -> u16 {
+        match self {
+            Self::LowLatency => 1,
+            Self::Balanced => 2,
+            Self::Quality => 4,
+        }
+    }
+
+    /// Encoder buffer size as a multiple of the target bitrate.
+    #[must_use]
+    pub fn buffer_multiplier(self) -> u32 {
+        match self {
+            Self::LowLatency => 1,
+            Self::Balanced => 2,
+            Self::Quality => 4,
+        }
+    }
+
+    /// A stable name for logs and the panel.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LowLatency => "low-latency",
+            Self::Balanced => "balanced",
+            Self::Quality => "quality",
+        }
+    }
+}
+
 /// Pixel layout of the frames handed to the encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -99,6 +157,8 @@ pub struct EncoderConfig {
     pub vaapi_device: PathBuf,
     /// Input pixel layout.
     pub pixel_format: PixelFormat,
+    /// Rate-control and buffer preset.
+    pub preset: QualityPreset,
 }
 
 impl EncoderConfig {
@@ -207,6 +267,18 @@ mod tests {
         let profile = EncodeProfile::default_gamestream();
         assert_eq!(profile.backend, Backend::FfmpegChild);
         assert_eq!(profile.bitrate_kbps, 25_000);
+    }
+
+    #[test]
+    fn presets_trade_buffer_depth_for_quality() {
+        assert_eq!(QualityPreset::default(), QualityPreset::LowLatency);
+        assert_eq!(QualityPreset::LowLatency.rc_mode(), "CBR");
+        assert_eq!(QualityPreset::Quality.rc_mode(), "VBR");
+        assert_eq!(QualityPreset::LowLatency.gop_multiplier(), 1);
+        assert_eq!(QualityPreset::Balanced.gop_multiplier(), 2);
+        assert_eq!(QualityPreset::Quality.gop_multiplier(), 4);
+        assert!(QualityPreset::Quality.buffer_multiplier()
+            > QualityPreset::LowLatency.buffer_multiplier());
     }
 
     #[test]

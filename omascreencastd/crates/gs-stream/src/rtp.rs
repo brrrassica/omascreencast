@@ -64,6 +64,56 @@ pub fn timestamp_48k(pts: Duration) -> u32 {
     ticks as u32
 }
 
+/// How a new RTP timestamp relates to the previous one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimestampOrder {
+    /// The first timestamp seen.
+    First,
+    /// Later than the previous one (a wrap counts as forward).
+    Forward,
+    /// Identical to the previous one, as several packets of one frame are.
+    Equal,
+    /// Earlier than the previous one: a bug in the pipeline's clock.
+    Regressed,
+}
+
+/// Tracks RTP timestamp monotonicity, tolerating 32-bit wrap-around.
+///
+/// Timestamps are compared as wrapping signed differences, so the wrap at
+/// `u32::MAX` is a small forward step and a genuine backwards jump is the only
+/// thing reported as a regression.
+#[derive(Debug, Clone, Default)]
+pub struct TimestampTracker {
+    last: Option<u32>,
+    regressions: u64,
+}
+
+impl TimestampTracker {
+    /// Record a timestamp and report its ordering.
+    pub fn observe(&mut self, timestamp: u32) -> TimestampOrder {
+        let Some(last) = self.last else {
+            self.last = Some(timestamp);
+            return TimestampOrder::First;
+        };
+        self.last = Some(timestamp);
+        let delta = timestamp.wrapping_sub(last) as i32;
+        if delta > 0 {
+            TimestampOrder::Forward
+        } else if delta == 0 {
+            TimestampOrder::Equal
+        } else {
+            self.regressions = self.regressions.saturating_add(1);
+            TimestampOrder::Regressed
+        }
+    }
+
+    /// How many backwards jumps have been seen.
+    #[must_use]
+    pub fn regressions(&self) -> u64 {
+        self.regressions
+    }
+}
+
 /// A parsed or to-be-written RTP header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtpHeader {
@@ -380,6 +430,21 @@ mod tests {
         assert_eq!(packets.len(), 2);
         assert_eq!(packetizer.sequence, 1);
         assert_eq!(packetizer.stream_packet_index, 1);
+    }
+
+    #[test]
+    fn timestamp_tracking_tolerates_wrap_and_flags_real_regressions() {
+        let mut tracker = TimestampTracker::default();
+        assert_eq!(tracker.observe(100), TimestampOrder::First);
+        assert_eq!(tracker.observe(100), TimestampOrder::Equal);
+        assert_eq!(tracker.observe(190), TimestampOrder::Forward);
+        assert_eq!(tracker.observe(150), TimestampOrder::Regressed);
+        assert_eq!(tracker.regressions(), 1);
+        // Wrapping past u32::MAX is forward, not a regression.
+        let mut wrapping = TimestampTracker::default();
+        assert_eq!(wrapping.observe(u32::MAX - 5), TimestampOrder::First);
+        assert_eq!(wrapping.observe(4), TimestampOrder::Forward);
+        assert_eq!(wrapping.regressions(), 0);
     }
 
     #[test]

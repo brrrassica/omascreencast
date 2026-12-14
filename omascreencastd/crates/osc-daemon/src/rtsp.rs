@@ -46,7 +46,8 @@ use gs_rtsp::sdp::VideoSdp;
 use gs_rtsp::{Method, Response, RtspError as MessageError};
 use gs_stream::{
     AudioPacketizer, ControlAction, ControlChannel, ControlCodec, ControlFrame, ControlKind,
-    EncodedFrame, Pacer, VideoPacketizer, timestamp_48k, timestamp_90k,
+    EncodedFrame, Pacer, TimestampOrder, TimestampTracker, VideoPacketizer, timestamp_48k,
+    timestamp_90k,
 };
 
 use crate::ipc::IpcHub;
@@ -717,6 +718,7 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
         gop_frames: u16::try_from(pipeline.fps).unwrap_or(60),
         vaapi_device: default_vaapi_device(),
         pixel_format: PixelFormat::Bgra,
+        preset: gs_encode::QualityPreset::LowLatency,
     };
     let mut encoder = FfmpegChild::new();
     if let Err(error) = encoder.start(&config) {
@@ -731,6 +733,7 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
     let mut packetizer = VideoPacketizer::new(VIDEO_SSRC, RTP_MTU);
     let start = Instant::now();
     let mut frame_index: u32 = 0;
+    let mut timestamps = TimestampTracker::default();
     while let Ok(frame) = receiver.recv() {
         if pipeline.stop.load(Ordering::SeqCst) {
             break;
@@ -749,6 +752,14 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
                 // produced this access unit, not from when it was read.
                 let timestamp =
                     timestamp_90k(frame.captured_at.saturating_sub(pipeline.session_start));
+                if timestamps.observe(timestamp) == TimestampOrder::Regressed {
+                    tracing::warn!(
+                        module = "encode",
+                        timestamp,
+                        regressions = timestamps.regressions(),
+                        "non-monotonic RTP timestamp"
+                    );
+                }
                 let keyframe = contains_idr(&nal);
                 let packets = packetizer.packetize(
                     EncodedFrame {
