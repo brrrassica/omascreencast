@@ -117,6 +117,11 @@ Item {
   readonly property string gsEventPath: gsRuntimeDir + "/omascreencast/daemon.sock"
   readonly property string gsControlPath: gsRuntimeDir + "/omascreencast/control.sock"
   readonly property bool gsActive: transport === "gamestream"
+  // The Python session engine is the legacy transport's; under GameStream the
+  // daemon owns the HEADLESS output and session.py must never reconcile or
+  // rearrange it (M4-T7/M4-T8).
+  readonly property bool legacyTransport: transport === "chromecast"
+  property bool legacyActive: false
 
   // --- M5 settings (mirrored from the bar entry by Panel.qml) ------------
   property var settings: ({})
@@ -180,6 +185,7 @@ Item {
     dropPolicy = String(v.dropPolicy || "keep")
     transport = String(v.transport || "gamestream")
     if (transport === "chromecast") gsStopDaemon()
+    syncTransport()
   }
 
   // --- GameStream daemon client ----------------------------------------
@@ -299,11 +305,34 @@ Item {
 
   function gsSetTransport(value) {
     transport = String(value)
-    if (gsActive) {
-      gsConnect()
-    } else {
-      startDiscovery()
+    syncTransport()
+    if (gsActive) gsConnect()
+  }
+
+  // Start or stop the legacy Python session engine with the transport.
+  //
+  // The daemon creates, positions, and removes its own HEADLESS output, so
+  // leaving session.py running would make it see that output as an orphan and
+  // stop or remove it. The display arranger stays independent: only the
+  // session engine is gated.
+  function syncTransport() {
+    if (legacyTransport && !legacyActive) {
+      legacyActive = true
+      runDoctor()
+      reconcileSession()
+      return
     }
+    if (legacyTransport || !legacyActive) return
+    legacyActive = false
+    if (discoveryProc.running) discoveryProc.running = false
+    discovering = false
+    discoveryRetry.stop()
+    restartDiscovery.stop()
+    rearrangeTimer.stop()
+    if (reconcileProc.running) reconcileProc.running = false
+    if (statusProc.running) statusProc.running = false
+    if (rearrangeProc.running) rearrangeProc.running = false
+    stopEvents()
   }
 
   function connectOptions() {
@@ -409,6 +438,7 @@ Item {
   // --- session lifecycle (M2) -------------------------------------------
 
   function refreshSession() {
+    if (!legacyTransport) return
     if (sessionBusy || statusProc.running) return
     statusProc.command = [pythonPath, sessionScript, "status"]
     statusProc.running = true
@@ -535,6 +565,9 @@ Item {
   // Compare recorded state with Hyprland reality: cleans stale sessions and
   // reports untracked HEADLESS-* outputs (never removes them automatically).
   function reconcileSession() {
+    // Last line of defence: even a stray call must not let session.py touch
+    // the daemon's output.
+    if (!legacyTransport) return
     if (sessionBusy || reconcileProc.running) return
     reconcileProc.command = [pythonPath, sessionScript, "reconcile"]
     reconcileProc.running = true
@@ -714,6 +747,7 @@ Item {
   }
 
   function startDiscovery() {
+    if (!legacyTransport) return
     if (discoveryProc.running || !ready) return
     // Discovery only needs the Python modules; capture binaries are required
     // later, at cast time.
@@ -731,6 +765,7 @@ Item {
   // this run's slice and re-emits them on stdout. The panel/service state is
   // therefore driven by events, not by polling session.json.
   function startEvents() {
+    if (!legacyTransport) return
     if (eventsProc.running || activeSession === null) return
     if (String(activeSession.phase || "") === "disconnected") return
     eventPhase = String(activeSession.phase || "")
@@ -846,10 +881,12 @@ Item {
   }
 
   function scheduleRearrange() {
+    if (!legacyTransport) return
     rearrangeTimer.restart()
   }
 
   function runRearrange() {
+    if (!legacyTransport) return
     if (rearrangeProc.running) return
     rearrangeProc.command = [pythonPath, sessionScript, "rearrange"]
     rearrangeProc.running = true
@@ -858,8 +895,7 @@ Item {
   Component.onCompleted: {
     refreshMonitors()
     refreshDisplayRules()
-    runDoctor()
-    reconcileSession()
+    syncTransport()
     gsConnect()
     if (gsActive) gsStartDaemon()
   }
