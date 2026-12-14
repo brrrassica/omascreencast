@@ -62,12 +62,13 @@ enum Command {
         /// HTTPS port; `0` asks the OS for an ephemeral port.
         #[arg(long, default_value_t = gs_proto::DEFAULT_HTTPS_PORT)]
         https_port: u16,
-        /// Plaintext discovery port that answers only `/serverinfo`; `0` asks
-        /// the OS for an ephemeral port. Matches the captured host's split,
-        /// where 47989 is unauthenticated discovery and 47984 is trusted TLS.
+        /// Plaintext discovery port; `0` asks the OS for an ephemeral port.
+        /// It serves `/serverinfo` and the unpaired read/pairing routes, but
+        /// no session route: 47989 is unauthenticated discovery, 47984 is
+        /// trusted TLS.
         #[arg(long, default_value_t = gs_proto::DEFAULT_HTTP_PORT)]
         http_port: u16,
-        /// RTSP port advertised to clients (bound in M2).
+        /// RTSP port advertised to clients and bound by `serve`.
         #[arg(long, default_value_t = gs_proto::DEFAULT_RTSP_PORT)]
         rtsp_port: u16,
         /// MAC address to advertise. Defaults to a locally-administered value

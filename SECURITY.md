@@ -26,14 +26,20 @@ Its security properties are deliberately narrow:
 
 - **Pairing is mandatory.** The trusted HTTPS port (TCP **47984**) authorises
   every session route against a client certificate whose SHA-256 fingerprint is
-  in the trust store. The plaintext discovery port (TCP **47989**) answers only
-  `/serverinfo` and the pairing start; it can never launch a session.
-- **Inbound port set.** TCP 47984 (HTTPS control), TCP 47989 (plaintext
-  discovery), TCP 48010 (RTSP), UDP 47999 (control channel), UDP 47998 (video
-  RTP). Only the port carrying the default route is bound unless the operator
-  explicitly passes `--bind 0.0.0.0`.
-- **Encrypted RTSP is required whenever the client offers it** (`rtspenc`,
-  D7/D16). A silent plaintext fallback is refused.
+  in the trust store. The plaintext discovery port (TCP **47989**) serves only
+  the unauthenticated read and pairing routes (`/serverinfo`, `/applist`,
+  `/getservercert`, and the pairing phases); it can never launch or cancel a
+  session.
+- **Inbound port set.** The host binds TCP 47984 (HTTPS control), TCP 47989
+  (plaintext discovery), TCP 48010 (RTSP), and UDP 47999 (control channel).
+  Video and audio RTP go to the client's ports negotiated in `SETUP`
+  (conventionally UDP 47998 and 48000), so those are outbound, not host
+  listeners. Only the interface carrying the default route is bound unless the
+  operator explicitly passes `--bind 0.0.0.0`.
+- **RTSP is plaintext in 0.2.0.** The client may offer `rtspenc` on `/launch`,
+  but the byte-exact key derivation is still provisional, so the listener logs
+  the offer and does not use it (M6-T10). The control API is TLS-protected;
+  RTSP and RTP on the LAN are not encrypted yet.
 - **Input is not accepted.** The control channel answers pings, loss stats,
   and termination, and discards input packets. This host cannot inject
   keystrokes or mouse events into your desktop.

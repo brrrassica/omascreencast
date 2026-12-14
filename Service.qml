@@ -122,6 +122,9 @@ Item {
   property string gsNotice: ""
   property var gsControlQueue: []
   property bool gsControlBusy: false
+  // The command whose reply we are waiting for, so a dropped connection can
+  // put it back in the queue instead of losing it forever.
+  property var gsControlInFlight: null
   // Last drop policy sent to this daemon connection, so a settings echo does
   // not spam the control socket and a daemon restart re-sends it.
   property string gsSentDropPolicy: ""
@@ -224,7 +227,10 @@ Item {
   function loadShellSettings(raw) {
     try {
       var entry = findPluginEntry(JSON.parse(String(raw || "{}")), pluginId)
-      if (entry) applySettings(entry)
+      if (entry) {
+        latestEntry = entry
+        applySettings(entry)
+      }
     } catch (error) {
       lastError = "could not read shell settings: " + error
     }
@@ -265,13 +271,25 @@ Item {
       return
     }
     var command = gsControlQueue.shift()
+    gsControlInFlight = command
     gsControlBusy = true
     gsControlSocket.write(JSON.stringify(command) + "\n")
     gsControlSocket.flush()
   }
 
+  // A reply will never arrive on a dead socket: requeue the in-flight command
+  // and let the next connection drain the queue.
+  function gsResetControl() {
+    if (gsControlInFlight !== null) {
+      gsControlQueue.unshift(gsControlInFlight)
+      gsControlInFlight = null
+    }
+    gsControlBusy = false
+  }
+
   function gsHandleReply(line) {
     var reply = Model.parseDaemonReply(line)
+    gsControlInFlight = null
     gsControlBusy = false
     if (reply.kind === "pairing_list") {
       gsPairingRequests = reply.pending
@@ -990,9 +1008,12 @@ Item {
   Socket {
     id: gsControlSocket
     path: root.gsControlPath
-    onConnectionStateChanged: if (connected) root.gsPumpControl()
+    onConnectionStateChanged: {
+      if (connected) root.gsPumpControl()
+      else root.gsResetControl()
+    }
     onError: {
-      root.gsControlBusy = false
+      root.gsResetControl()
       root.gsNotice = "control socket unavailable"
     }
     parser: SplitParser {

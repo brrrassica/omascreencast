@@ -335,9 +335,9 @@ Payloads are capped at 16 KiB. The opcode values are **provisional**:
 | `0x0007` | Input (keyboard, mouse, gamepad, touch) | Discarded without parsing (D8). |
 | other | Unknown | Treated like input and discarded. |
 
-The host pings every 5 seconds and cancels the session after 15 seconds of
-silence. Input is never parsed, so the TV cannot move the cursor or type in
-0.2.0.
+While a session is live, the host pings every 5 seconds and cancels the
+session after 15 seconds of silence. An idle daemon keeps the listener open.
+Input is never parsed, so the TV cannot move the cursor or type in 0.2.0.
 
 ## Session lifecycle
 

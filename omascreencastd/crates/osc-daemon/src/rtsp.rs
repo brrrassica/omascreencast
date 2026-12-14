@@ -298,6 +298,15 @@ fn control_loop(socket: UdpSocket, sessions: Arc<SessionManager>, shutdown: Arc<
                         ControlAction::Terminate(reason) => {
                             tracing::info!(%reason, "control channel asked to end the session");
                             let _ = sessions.cancel();
+                            // The client is gone; start a fresh liveness window
+                            // for the next session instead of pinging the old
+                            // address.
+                            last_client = None;
+                            channel = ControlChannel::new(
+                                monotonic_now(),
+                                Duration::from_secs(5),
+                                Duration::from_secs(15),
+                            );
                         }
                         ControlAction::RequestIdr => {
                             tracing::debug!("client requested an IDR; encoder hand-off is pending");
@@ -326,9 +335,19 @@ fn control_loop(socket: UdpSocket, sessions: Arc<SessionManager>, shutdown: Arc<
                 }
             }
             ControlAction::Terminate(reason) => {
-                tracing::info!(%reason, "control channel timed out");
-                let _ = sessions.cancel();
-                break;
+                // Idle daemons have no client and must not let the liveness
+                // timer kill the listener: only a live session is cancelled,
+                // and the channel is reset for the next one.
+                if sessions.is_streaming() {
+                    tracing::info!(%reason, "control channel timed out");
+                    let _ = sessions.cancel();
+                }
+                last_client = None;
+                channel = ControlChannel::new(
+                    monotonic_now(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(15),
+                );
             }
             _ => {}
         }

@@ -88,14 +88,24 @@ Panel {
   // shell.json write comes back as the same value (same pattern as the
   // first-party clock panel).
   function persistSettings(values) {
+    // Merge into the newest known entry, not this instance's copy: settings are
+    // delivered asynchronously and a popup instance may still see {}. The
+    // service singleton watches shell.json, so it holds the authoritative one.
+    var base = root.settings || {}
+    if (root.service && root.service.latestEntry
+        && Object.keys(root.service.latestEntry).length > 0)
+      base = root.service.latestEntry
     var entry = { id: root.moduleName }
-    for (var existing in root.settings) {
-      if (existing !== "id") entry[existing] = root.settings[existing]
+    for (var existing in base) {
+      if (existing !== "id"
+          && Object.prototype.hasOwnProperty.call(base, existing))
+        entry[existing] = base[existing]
     }
     for (var key in values) {
       if (Object.prototype.hasOwnProperty.call(values, key)) entry[key] = values[key]
     }
     root.settings = entry
+    if (root.service) root.service.latestEntry = entry
     if (root.bar && root.bar.shell
         && typeof root.bar.shell.updateEntryInline === "function")
       root.bar.shell.updateEntryInline(root.moduleName, entry)
