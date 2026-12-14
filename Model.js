@@ -317,6 +317,46 @@ function parseDaemonReply(raw) {
   }
 }
 
+// --- settings migration (M4-T6) -------------------------------------------
+// The GameStream caps are the server's, not user choices (D14): the client
+// requests a mode and the host clamps it. These are the values the host
+// enforces, shown so the panel and the daemon cannot drift.
+var GAMESTREAM_CAPS = { width: 1920, height: 1080, fps: 60, bitrateMbps: 25 }
+
+function gamestreamCapsLabel() {
+  return GAMESTREAM_CAPS.width + "x" + GAMESTREAM_CAPS.height + " · "
+    + GAMESTREAM_CAPS.fps + " fps · " + GAMESTREAM_CAPS.bitrateMbps + " Mbps"
+}
+
+// Normalise stored settings for the 0.2.0 transport split.
+//
+// A pre-0.2.0 install has no `transport` key, and the manifest default would
+// otherwise silently move an existing Chromecast user to GameStream. If any
+// Chromecast-only setting was customised, keep that transport; otherwise adopt
+// the new default. Unknown keys are preserved so a newer shell can add its own.
+function migrateSettings(values) {
+  var v = values || {}
+  var out = {}
+  for (var key in v) {
+    if (Object.prototype.hasOwnProperty.call(v, key)) out[key] = v[key]
+  }
+  var transport = String(out.transport || "")
+  if (transport !== "gamestream" && transport !== "chromecast") {
+    var customised =
+      String(out.deviceNickname || "") !== "" ||
+      String(out.codec || "auto") !== "auto" ||
+      (out.resolution !== undefined && String(out.resolution) !== "1920x1080@60") ||
+      (out.fps !== undefined && Number(out.fps) !== 30) ||
+      (out.bitrateMbps !== undefined && Number(out.bitrateMbps) !== 6) ||
+      String(out.audio || "Off") !== "Off" ||
+      out.autoReconnect === true ||
+      String(out.dropPolicy || "keep") !== "keep"
+    transport = customised ? "chromecast" : "gamestream"
+  }
+  out.transport = transport
+  return out
+}
+
 function parseDoctor(raw) {
   var result = {
     ok: false,

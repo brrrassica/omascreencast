@@ -35,7 +35,9 @@ Panel {
   readonly property string deviceNickname: setting("deviceNickname", "")
   readonly property bool autoReconnect: setting("autoReconnect", false) === true
   readonly property string dropPolicy: setting("dropPolicy", "keep")
-  readonly property string transport: setting("transport", "gamestream")
+  // M4-T6 migration: a pre-0.2.0 install has no transport key, so infer it
+  // from the stored Chromecast settings instead of blindly taking the default.
+  readonly property string transport: Model.migrateSettings(root.settings || {}).transport
   readonly property string uiLanguage: language === "auto" ? "en" : language
 
   // Tunables handed to session.py create (M3).
@@ -93,7 +95,13 @@ Panel {
     applySettingsToService()
   }
 
-  Component.onCompleted: applySettingsToService()
+  Component.onCompleted: {
+    // Persist the inferred transport once, so the service and the manifest
+    // agree from then on.
+    if ((root.settings || {}).transport === undefined)
+      root.persistSettings({ transport: root.transport })
+    applySettingsToService()
+  }
 
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
@@ -1383,7 +1391,8 @@ Panel {
             Text {
               textFormat: Text.PlainText
               width: parent.width
-              text: "The client chooses the mode; this host clamps it to 1080p60 · 25 Mbps · H.264 4:2:0 8-bit SDR."
+              text: "The client chooses the mode; this host clamps it to "
+                + Model.gamestreamCapsLabel() + " · H.264 4:2:0 8-bit SDR."
               color: Qt.darker(root.foreground, 1.4)
               font.family: root.fontFamily
               font.pixelSize: root.captionSize

@@ -168,7 +168,7 @@ Item {
 
   // --- settings / notifications -----------------------------------------
   function applySettings(values) {
-    var v = values || {}
+    var v = Model.migrateSettings(values || {})
     settings = v
     language = String(v.language || "auto")
     autoReconnect = v.autoReconnect === true
@@ -179,6 +179,7 @@ Item {
     codec = String(v.codec || "auto")
     dropPolicy = String(v.dropPolicy || "keep")
     transport = String(v.transport || "gamestream")
+    if (transport === "chromecast") gsStopDaemon()
   }
 
   // --- GameStream daemon client ----------------------------------------
