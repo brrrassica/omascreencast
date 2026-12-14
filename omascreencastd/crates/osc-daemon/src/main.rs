@@ -227,7 +227,13 @@ fn serve(
     // Discovery is a separate plaintext socket that answers only `/serverinfo`,
     // mirroring the captured host. It never exposes a pairing or launch route.
     let mut discovery = DiscoveryServer::bind(bind, http_port, state.clone())?;
-    let mut rtsp = RtspServer::bind(bind, rtsp_port, sessions, hub.clone())?;
+    let mut rtsp = RtspServer::bind(
+        bind,
+        rtsp_port,
+        gs_proto::DEFAULT_CONTROL_PORT,
+        sessions,
+        hub.clone(),
+    )?;
 
     // Advertise last, so the host is not discoverable before it can answer.
     // A responder that cannot start is reported and skipped rather than fatal:

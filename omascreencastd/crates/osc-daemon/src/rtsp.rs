@@ -45,7 +45,8 @@ use gs_rtsp::message::parse_request;
 use gs_rtsp::sdp::VideoSdp;
 use gs_rtsp::{Method, Response, RtspError as MessageError};
 use gs_stream::{
-    AudioPacketizer, EncodedFrame, Pacer, VideoPacketizer, timestamp_48k, timestamp_90k,
+    AudioPacketizer, ControlAction, ControlChannel, ControlCodec, ControlFrame, ControlKind,
+    EncodedFrame, Pacer, VideoPacketizer, timestamp_48k, timestamp_90k,
 };
 
 use crate::ipc::IpcHub;
@@ -124,14 +125,17 @@ pub enum RtspServerError {
 /// A bound RTSP listener and its accept thread.
 pub struct RtspServer {
     address: SocketAddr,
+    control_address: Option<SocketAddr>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    control_thread: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for RtspServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RtspServer")
             .field("address", &self.address)
+            .field("control_address", &self.control_address)
             .finish_non_exhaustive()
     }
 }
@@ -145,23 +149,37 @@ impl RtspServer {
     pub fn bind(
         bind: Ipv4Addr,
         port: u16,
+        control_port: u16,
         sessions: Arc<SessionManager>,
         hub: IpcHub,
     ) -> Result<Self, RtspServerError> {
         let listener = TcpListener::bind(SocketAddr::from((bind, port)))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
+        let control = UdpSocket::bind(SocketAddr::from((bind, control_port)))?;
+        control.set_read_timeout(Some(POLL_INTERVAL))?;
+        let control_address = control.local_addr().ok();
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread = {
             let shutdown = Arc::clone(&shutdown);
+            let sessions = Arc::clone(&sessions);
             thread::Builder::new()
                 .name(String::from("osc-rtsp"))
                 .spawn(move || accept_loop(listener, sessions, hub, shutdown, bind))?
         };
+        let control_thread = {
+            let shutdown = Arc::clone(&shutdown);
+            let sessions = Arc::clone(&sessions);
+            thread::Builder::new()
+                .name(String::from("osc-control"))
+                .spawn(move || control_loop(control, sessions, shutdown))?
+        };
         Ok(Self {
             address,
+            control_address,
             shutdown,
             thread: Some(thread),
+            control_thread: Some(control_thread),
         })
     }
 
@@ -171,12 +189,21 @@ impl RtspServer {
         self.address
     }
 
+    /// The UDP control-channel address, when it was bound.
+    #[must_use]
+    pub fn control_address(&self) -> Option<SocketAddr> {
+        self.control_address
+    }
+
     /// Stop accepting and join the accept thread. Idempotent.
     pub fn shutdown(&mut self) {
         if self.shutdown.swap(true, Ordering::SeqCst) {
             return;
         }
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.control_thread.take() {
             let _ = thread.join();
         }
     }
@@ -209,6 +236,77 @@ fn accept_loop(
                 thread::sleep(POLL_INTERVAL);
             }
             Err(_) => thread::sleep(POLL_INTERVAL),
+        }
+    }
+}
+
+/// Serve the GameStream control channel.
+///
+/// The opcode table is provisional (see `gs_stream::control`), so an
+/// unrecognised packet is discarded rather than treated as a protocol error:
+/// a newer client must not be able to wedge the host.
+fn control_loop(socket: UdpSocket, sessions: Arc<SessionManager>, shutdown: Arc<AtomicBool>) {
+    let mut codec = ControlCodec::new();
+    let mut channel = ControlChannel::new(
+        monotonic_now(),
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+    );
+    let mut last_client: Option<SocketAddr> = None;
+    let mut buffer = [0u8; 2048];
+    while !shutdown.load(Ordering::SeqCst) {
+        match socket.recv_from(&mut buffer) {
+            Ok((read, source)) => {
+                last_client = Some(source);
+                codec.push(&buffer[..read]);
+                loop {
+                    let frame = match codec.next_frame() {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => break,
+                        Err(error) => {
+                            tracing::warn!(%error, "control frame rejected");
+                            break;
+                        }
+                    };
+                    match channel.on_frame(&frame, monotonic_now()) {
+                        ControlAction::ReplyPing(payload) => {
+                            let reply = ControlFrame::new(ControlKind::Ping, payload);
+                            let _ = socket.send_to(&reply.encode(), source);
+                        }
+                        ControlAction::Terminate(reason) => {
+                            tracing::info!(%reason, "control channel asked to end the session");
+                            let _ = sessions.cancel();
+                        }
+                        ControlAction::RequestIdr => {
+                            tracing::debug!("client requested an IDR; encoder hand-off is pending");
+                        }
+                        ControlAction::DiscardInput | ControlAction::None | ControlAction::SendPing => {}
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => {
+                tracing::warn!(%error, "control channel read failed");
+                break;
+            }
+        }
+        match channel.poll(monotonic_now()) {
+            ControlAction::SendPing => {
+                if let Some(client) = last_client {
+                    let ping = ControlFrame::new(ControlKind::Ping, Vec::new());
+                    let _ = socket.send_to(&ping.encode(), client);
+                }
+            }
+            ControlAction::Terminate(reason) => {
+                tracing::info!(%reason, "control channel timed out");
+                let _ = sessions.cancel();
+                break;
+            }
+            _ => {}
         }
     }
 }
@@ -1088,6 +1186,28 @@ mod tests {
         // The capture thread started by PLAY must have been joined, not left
         // pacing frames against a dead connection.
         assert!(connection.capture_thread.is_none());
+    }
+
+    #[test]
+    fn a_control_ping_is_echoed_on_the_bound_udp_port() {
+        let sessions = Arc::new(SessionManager::with_outputs(
+            Arc::new(CountingOutputs::default()),
+            IpcHub::new(),
+        ));
+        let server =
+            RtspServer::bind(Ipv4Addr::LOCALHOST, 0, 0, sessions, IpcHub::new()).unwrap();
+        let control = server.control_address().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let frame = ControlFrame::new(ControlKind::Ping, vec![1, 2, 3]).encode();
+        client.send_to(&frame, control).unwrap();
+        let mut buffer = [0u8; 64];
+        let (read, _) = client.recv_from(&mut buffer).unwrap();
+        let (reply, _) = ControlFrame::decode(&buffer[..read]).unwrap().unwrap();
+        assert_eq!(reply.kind(), ControlKind::Ping);
+        assert_eq!(reply.payload, vec![1, 2, 3]);
     }
 
     #[test]
