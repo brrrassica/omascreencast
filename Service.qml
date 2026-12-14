@@ -205,8 +205,8 @@ Item {
     dropPolicy = String(v.dropPolicy || "keep")
     transport = String(v.transport || "gamestream")
     gsSyncDropPolicy()
-    if (transport === "chromecast") gsStopDaemon()
     syncTransport()
+    syncGameStream()
   }
 
   // Find this plugin's entry anywhere in the shell.json tree.
@@ -257,12 +257,10 @@ Item {
   }
 
   function gsStartDaemon() {
-    console.log("omascreencast: gsStartDaemon running=" + daemonProc.running)
     if (!daemonProc.running) daemonProc.running = true
   }
 
   function gsStopDaemon() {
-    console.log("omascreencast: gsStopDaemon running=" + daemonProc.running)
     if (daemonProc.running) daemonProc.running = false
   }
 
@@ -387,7 +385,19 @@ Item {
   function gsSetTransport(value) {
     transport = String(value)
     syncTransport()
-    if (gsActive) gsConnect()
+    syncGameStream()
+  }
+
+  // The daemon follows the transport: started and connected for GameStream,
+  // stopped for Chromecast. Called on every transport change so switching
+  // back from Chromecast does not leave the host down until a shell restart.
+  function syncGameStream() {
+    if (gsActive) {
+      gsConnect()
+      gsStartDaemon()
+    } else {
+      gsStopDaemon()
+    }
   }
 
   // Start or stop the legacy Python session engine with the transport.
@@ -977,8 +987,7 @@ Item {
     refreshMonitors()
     refreshDisplayRules()
     syncTransport()
-    gsConnect()
-    if (gsActive) gsStartDaemon()
+    syncGameStream()
   }
 
   // The host daemon, started with the shell and stopped with it. If one is
@@ -989,7 +998,6 @@ Item {
     command: ["sh", root.daemonScript, "serve"]
     running: false
     onExited: (exitCode) => {
-      console.log("omascreencast: daemon exited " + exitCode)
       if (exitCode !== 0) root.gsNotice = "host daemon exited (" + exitCode + ")"
     }
   }
