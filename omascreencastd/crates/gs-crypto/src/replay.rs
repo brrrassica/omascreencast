@@ -52,14 +52,18 @@ pub struct PairingFixture {
     pub pin: String,
     /// The salt the host issued, hex-encoded.
     pub salt_hex: String,
-    /// The client's challenge, hex-encoded, when the vector covers the host's
+    /// The client's secret, hex-encoded, when the vector covers the host's
     /// proof of it.
     #[serde(default)]
-    pub client_challenge_hex: Option<String>,
-    /// The host's challenge, hex-encoded, when the vector covers the value the
+    pub client_secret_hex: Option<String>,
+    /// The host's secret, hex-encoded, when the vector covers the proof the
     /// client must return for it.
     #[serde(default)]
-    pub server_challenge_hex: Option<String>,
+    pub server_secret_hex: Option<String>,
+    /// The client certificate DER, hex-encoded, when the vector covers the
+    /// client's proof (which hashes its certificate signature).
+    #[serde(default)]
+    pub client_certificate_der_hex: Option<String>,
     /// The values the protocol fixes for this vector.
     pub expect: ExpectedValues,
 }
@@ -239,12 +243,16 @@ pub fn replay(crypto: &dyn PairingCrypto, fixture: &PairingFixture) -> Result<()
     }
 
     if let Some(expected_proof) = &expected.server_proof_hex {
-        let challenge = fixture.client_challenge_hex.as_deref().ok_or_else(|| {
-            fixture.mismatch("server_proof_hex asserted without client_challenge_hex")
+        let client_secret = fixture.client_secret_hex.as_deref().ok_or_else(|| {
+            fixture.mismatch("server_proof_hex asserted without client_secret_hex")
         })?;
-        let challenge = fixture.hex("client_challenge_hex", challenge)?;
+        let server_secret = fixture.server_secret_hex.as_deref().ok_or_else(|| {
+            fixture.mismatch("server_proof_hex asserted without server_secret_hex")
+        })?;
+        let client_secret = fixture.hex("client_secret_hex", client_secret)?;
+        let server_secret = fixture.hex("server_secret_hex", server_secret)?;
         let proof = crypto
-            .server_proof(&key, &challenge)
+            .server_proof(&client_secret, &server_secret)
             .map_err(|error| fixture.mismatch(error.to_string()))?;
         let expected_proof = fixture.hex("server_proof_hex", expected_proof)?;
         if proof != expected_proof {
@@ -257,12 +265,23 @@ pub fn replay(crypto: &dyn PairingCrypto, fixture: &PairingFixture) -> Result<()
     }
 
     if let Some(expected_proof) = &expected.client_proof_hex {
-        let challenge = fixture.server_challenge_hex.as_deref().ok_or_else(|| {
-            fixture.mismatch("client_proof_hex asserted without server_challenge_hex")
+        let server_secret = fixture.server_secret_hex.as_deref().ok_or_else(|| {
+            fixture.mismatch("client_proof_hex asserted without server_secret_hex")
         })?;
-        let challenge = fixture.hex("server_challenge_hex", challenge)?;
+        let client_secret = fixture.client_secret_hex.as_deref().ok_or_else(|| {
+            fixture.mismatch("client_proof_hex asserted without client_secret_hex")
+        })?;
+        let certificate = fixture
+            .client_certificate_der_hex
+            .as_deref()
+            .ok_or_else(|| {
+                fixture.mismatch("client_proof_hex asserted without client_certificate_der_hex")
+            })?;
+        let server_secret = fixture.hex("server_secret_hex", server_secret)?;
+        let client_secret = fixture.hex("client_secret_hex", client_secret)?;
+        let certificate = fixture.hex("client_certificate_der_hex", certificate)?;
         let proof = crypto
-            .expected_client_proof(&key, &challenge)
+            .client_proof(&certificate, &client_secret, &server_secret)
             .map_err(|error| fixture.mismatch(error.to_string()))?;
         let expected_proof = fixture.hex("client_proof_hex", expected_proof)?;
         if proof != expected_proof {
@@ -328,15 +347,31 @@ fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pairing::ReferenceCrypto;
+    use crate::pairing::GameStreamCrypto;
+
+    const CLIENT_SECRET: &[u8] = b"0123456789abcdef";
+    const SERVER_SECRET: &[u8] = b"fedcba9876543210";
+
+    fn crypto() -> GameStreamCrypto {
+        let identity = crate::Identity::generate("replay-host").unwrap();
+        GameStreamCrypto::new(identity.certificate(), identity.key())
+    }
+
+    fn client_certificate() -> Vec<u8> {
+        crate::Identity::generate("replay-client")
+            .unwrap()
+            .certificate_der()
+            .unwrap()
+    }
 
     fn fixture(name: &str, expect: ExpectedValues) -> PairingFixture {
         PairingFixture {
             name: name.to_owned(),
             pin: String::from("1234"),
             salt_hex: encode_hex(b"fixed-salt-bytes"),
-            client_challenge_hex: Some(encode_hex(b"client-challenge")),
-            server_challenge_hex: Some(encode_hex(b"server-challenge")),
+            client_secret_hex: Some(encode_hex(CLIENT_SECRET)),
+            server_secret_hex: Some(encode_hex(SERVER_SECRET)),
+            client_certificate_der_hex: Some(encode_hex(&client_certificate())),
             expect,
         }
     }
@@ -384,16 +419,16 @@ mod tests {
 
     #[test]
     fn a_matching_fixture_replays_and_a_mismatch_is_reported() {
-        let crypto = ReferenceCrypto;
+        let crypto = crypto();
+        let certificate = client_certificate();
         let pin = Pin::parse("1234").unwrap();
-        let salt = b"fixed-salt-bytes";
-        let key = crypto.derive_pin_key(&pin, salt).unwrap();
-        let server_proof = crypto.server_proof(&key, b"client-challenge").unwrap();
+        let key = crypto.derive_pin_key(&pin, b"fixed-salt-bytes").unwrap();
+        let server_proof = crypto.server_proof(CLIENT_SECRET, SERVER_SECRET).unwrap();
         let client_proof = crypto
-            .expected_client_proof(&key, b"server-challenge")
+            .client_proof(&certificate, CLIENT_SECRET, SERVER_SECRET)
             .unwrap();
 
-        let ok = fixture(
+        let mut ok = fixture(
             "all-values",
             ExpectedValues {
                 pin_key_hex: Some(encode_hex(&key)),
@@ -401,6 +436,7 @@ mod tests {
                 client_proof_hex: Some(encode_hex(&client_proof)),
             },
         );
+        ok.client_certificate_der_hex = Some(encode_hex(&certificate));
         replay(&crypto, &ok).unwrap();
 
         let mut wrong = ok.clone();
@@ -413,7 +449,7 @@ mod tests {
 
     #[test]
     fn a_fixture_that_asserts_nothing_is_refused() {
-        let crypto = ReferenceCrypto;
+        let crypto = crypto();
         let empty = fixture(
             "empty",
             ExpectedValues {
@@ -429,17 +465,17 @@ mod tests {
     }
 
     #[test]
-    fn a_proof_asserted_without_its_challenge_is_refused() {
-        let crypto = ReferenceCrypto;
+    fn a_proof_asserted_without_its_inputs_is_refused() {
+        let crypto = crypto();
         let mut missing = fixture(
-            "missing-challenge",
+            "missing-inputs",
             ExpectedValues {
                 pin_key_hex: None,
                 server_proof_hex: Some(String::from("aabb")),
                 client_proof_hex: None,
             },
         );
-        missing.client_challenge_hex = None;
+        missing.client_secret_hex = None;
         assert!(matches!(
             replay(&crypto, &missing),
             Err(ReplayError::Mismatch { .. })
@@ -448,7 +484,7 @@ mod tests {
 
     #[test]
     fn malformed_hex_and_pins_are_reported() {
-        let crypto = ReferenceCrypto;
+        let crypto = crypto();
         let mut bad_hex = fixture(
             "bad-hex",
             ExpectedValues {

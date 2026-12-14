@@ -40,7 +40,7 @@ use std::time::{Duration, SystemTime};
 use gs_proto::PAIRING_SESSION_TTL_SECONDS;
 use serde::{Deserialize, Serialize};
 
-use super::crypto::{KEY_LEN, PairingCrypto};
+use super::crypto::{KEY_LEN, SECRET_LEN, PairingCrypto};
 use super::{PairingError, PairingEvent, Pin};
 
 /// How many pairing sessions may be pending at once unless configured
@@ -50,9 +50,6 @@ use super::{PairingError, PairingEvent, Pin};
 /// already an attack or a stuck client. Eight leaves room for retries without
 /// making the store worth exhausting.
 pub const DEFAULT_MAX_PENDING: usize = 8;
-
-/// Bytes the host puts in the server challenge.
-const SERVER_CHALLENGE_LEN: usize = 16;
 
 /// Bytes identifying a pairing session in URLs and IPC events.
 const PAIRING_ID_LEN: usize = 4;
@@ -166,7 +163,12 @@ pub struct PairingSession {
     /// delivered to the client on a later request (approval may happen after
     /// the `/clientchallenge` response was already sent).
     server_proof: Option<Vec<u8>>,
-    expected_client_proof: Option<Vec<u8>>,
+    /// The host's random secret. Kept because the client proves against it and
+    /// the final pairing secret signs it.
+    server_secret: Option<Vec<u8>>,
+    /// The client's encrypted proof from `/serverchallengeresp`. It can only be
+    /// checked at the last phase, when the client sends the secret it proved.
+    client_proof_encrypted: Option<Vec<u8>>,
     /// Client certificate supplied on the first `/pair` request
     /// (`clientcert=<hex DER>`). Used as a trust anchor when the transport
     /// cannot present a TLS peer certificate (#93).
@@ -409,7 +411,8 @@ impl PairingManager {
             client_challenge: None,
             server_challenge: None,
             server_proof: None,
-            expected_client_proof: None,
+            server_secret: None,
+            client_proof_encrypted: None,
             client_certificate_der,
         };
         let info = session.pending_info();
@@ -458,16 +461,15 @@ impl PairingManager {
         // fallible crypto work runs before any mutation: a failure leaves the
         // session where the client can retry the challenge (#105).
         if let Some(key) = session.pin_key {
-            let state = issue_server_challenge(&*crypto, &key)?;
-            let proof = crypto.server_proof(&key, &challenge)?;
+            let state = issue_server_challenge(&*crypto, &key, &challenge)?;
             session.client_challenge = Some(challenge);
             session.server_challenge = Some(state.challenge.clone());
-            session.server_proof = Some(proof.clone());
-            session.expected_client_proof = Some(state.expected_proof);
+            session.server_proof = Some(state.proof.clone());
+            session.server_secret = Some(state.server_secret);
             session.phase = PairingPhase::AwaitingClientSecret;
             return Ok(Some(ServerChallenge {
                 challenge: state.challenge,
-                proof,
+                proof: state.proof,
             }));
         }
         session.client_challenge = Some(challenge);
@@ -519,16 +521,15 @@ impl PairingManager {
         // The fallible challenge issuance runs before any mutation: a failure
         // leaves the session where the operator can simply retry the approval,
         // with no half-committed key or phase (#109).
-        let state = issue_server_challenge(&*crypto, &key)?;
-        let proof = crypto.server_proof(&key, &client_challenge)?;
+        let state = issue_server_challenge(&*crypto, &key, &client_challenge)?;
         session.pin_key = Some(key);
         session.server_challenge = Some(state.challenge.clone());
-        session.server_proof = Some(proof.clone());
-        session.expected_client_proof = Some(state.expected_proof);
+        session.server_proof = Some(state.proof.clone());
+        session.server_secret = Some(state.server_secret);
         session.phase = PairingPhase::AwaitingClientSecret;
         Ok(Some(ServerChallenge {
             challenge: state.challenge,
-            proof,
+            proof: state.proof,
         }))
     }
 
@@ -570,6 +571,73 @@ impl PairingManager {
                     && !session.is_expired(now)
             })
             .max_by_key(|session| session.created)
+    }
+
+    /// Anchor the client certificate on a session.
+    ///
+    /// The first request normally carries `clientcert`, but a client may only
+    /// present its certificate on the connection or with the final request.
+    /// Recording it here lets the proof check use it either way.
+    ///
+    /// # Errors
+    ///
+    /// [`PairingError::UnknownSession`]/[`PairingError::Expired`] for a dead
+    /// session.
+    pub fn set_client_certificate(
+        &mut self,
+        id: &str,
+        certificate: Vec<u8>,
+        now: SystemTime,
+    ) -> Result<(), PairingError> {
+        let session = self.mutable(id, now)?;
+        session.client_certificate_der = Some(certificate);
+        Ok(())
+    }
+
+    /// Record the client's encrypted proof (`/serverchallengeresp`).
+    ///
+    /// The proof is a hash over a secret the client only reveals in the last
+    /// phase, so it is stored now and checked in [`Self::verify_client_secret`].
+    ///
+    /// # Errors
+    ///
+    /// [`PairingError::OutOfOrder`] when the session is not awaiting the
+    /// client's secret.
+    pub fn record_client_proof(
+        &mut self,
+        id: &str,
+        proof: Vec<u8>,
+        now: SystemTime,
+    ) -> Result<(), PairingError> {
+        let session = self.mutable(id, now)?;
+        session.require(PairingPhase::AwaitingClientSecret)?;
+        session.client_proof_encrypted = Some(proof);
+        Ok(())
+    }
+
+    /// The pairing secret the host sends: `server_secret || signature`.
+    ///
+    /// The signature is the host's RSA-SHA256 signature over the server secret,
+    /// made with the key whose certificate the client fetched. `None` until a
+    /// server challenge has been issued.
+    ///
+    /// # Errors
+    ///
+    /// [`PairingError::UnknownSession`]/[`PairingError::Expired`] for a dead
+    /// session, [`PairingError::Crypto`] when signing fails.
+    pub fn server_pairing_secret(
+        &self,
+        id: &str,
+        now: SystemTime,
+    ) -> Result<Option<Vec<u8>>, PairingError> {
+        let session = self.get(id, now)?;
+        let Some(server_secret) = session.server_secret.as_deref() else {
+            return Ok(None);
+        };
+        let signature = self.crypto.sign_server_secret(server_secret)?;
+        let mut secret = server_secret.to_vec();
+        secret.extend_from_slice(&signature);
+        Ok(Some(secret))
     }
 
     /// Accept the client's proof (`/clientpairingsecret`).
@@ -618,11 +686,37 @@ impl PairingManager {
     ) -> Result<PairedClient, PairingError> {
         let session = self.get(id, now)?;
         session.require(PairingPhase::AwaitingClientSecret)?;
-        let expected = session
-            .expected_client_proof
+        let certificate = session
+            .client_certificate_der
             .as_deref()
             .ok_or(PairingError::ChallengeRejected)?;
-        if !self.crypto.proofs_match(expected, proof) {
+        let key = session.pin_key.as_ref().ok_or(PairingError::ChallengeRejected)?;
+        let server_secret = session
+            .server_secret
+            .as_deref()
+            .ok_or(PairingError::ChallengeRejected)?;
+        let encrypted = session
+            .client_proof_encrypted
+            .as_deref()
+            .ok_or(PairingError::ChallengeRejected)?;
+        // The client sends `client_secret || RSA-SHA256-sign(secret)`: the
+        // signature proves it holds the certificate's key, the secret is what
+        // its earlier proof was computed from.
+        if proof.len() <= SECRET_LEN {
+            return Err(PairingError::ChallengeRejected);
+        }
+        let (client_secret, signature) = proof.split_at(SECRET_LEN);
+        if !self
+            .crypto
+            .verify_client_secret(certificate, client_secret, signature)
+        {
+            return Err(PairingError::ChallengeRejected);
+        }
+        let expected = self
+            .crypto
+            .client_proof(certificate, client_secret, server_secret)?;
+        let received = self.crypto.decrypt(key, encrypted)?;
+        if !self.crypto.proofs_match(&expected, &received) {
             return Err(PairingError::ChallengeRejected);
         }
         Ok(PairedClient {
@@ -699,19 +793,29 @@ impl PairingManager {
 
 /// The values derived when a server challenge is issued.
 struct IssuedChallenge {
+    /// `AES-ECB(key, proof || server_secret)`, sent to the client.
     challenge: Vec<u8>,
-    expected_proof: Vec<u8>,
+    /// `SHA-256(client_secret || server_cert_sig || server_secret)`.
+    proof: Vec<u8>,
+    /// The host's random secret.
+    server_secret: Vec<u8>,
 }
 
 fn issue_server_challenge(
     crypto: &dyn PairingCrypto,
     key: &[u8; KEY_LEN],
+    client_challenge: &[u8],
 ) -> Result<IssuedChallenge, PairingError> {
-    let challenge = random_bytes(SERVER_CHALLENGE_LEN)?;
-    let expected_proof = crypto.expected_client_proof(key, &challenge)?;
+    let client_secret = crypto.decrypt(key, client_challenge)?;
+    let server_secret = random_bytes(SECRET_LEN)?;
+    let proof = crypto.server_proof(&client_secret, &server_secret)?;
+    let mut plaintext = proof.clone();
+    plaintext.extend_from_slice(&server_secret);
+    let challenge = crypto.encrypt(key, &plaintext)?;
     Ok(IssuedChallenge {
         challenge,
-        expected_proof,
+        proof,
+        server_secret,
     })
 }
 
@@ -734,16 +838,39 @@ fn random_bytes(len: usize) -> Result<Vec<u8>, PairingError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pairing::ReferenceCrypto;
+    use crate::Identity;
+    use crate::pairing::GameStreamCrypto;
+    use openssl::hash::MessageDigest;
+    use openssl::sign::Signer;
     use std::sync::atomic::AtomicBool;
     use std::time::UNIX_EPOCH;
 
+    const PIN: &str = "1234";
+    const SALT: &[u8] = b"0123456789abcdef";
+    /// The secret the client encrypts in `/clientchallenge`.
+    const CLIENT_SECRET: &[u8] = b"client-secret-01";
+    /// The fresh secret the client proves against the server challenge.
+    const CLIENT_SECRET2: &[u8] = b"client-secret-02";
+
+    fn crypto() -> GameStreamCrypto {
+        let identity = Identity::generate("test-host").unwrap();
+        GameStreamCrypto::new(identity.certificate(), identity.key())
+    }
+
     fn manager() -> PairingManager {
-        PairingManager::with_defaults(Arc::new(ReferenceCrypto))
+        PairingManager::with_defaults(Arc::new(crypto()))
     }
 
     fn t0() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_000_000)
+    }
+
+    fn later(seconds: u64) -> SystemTime {
+        t0() + Duration::from_secs(seconds)
+    }
+
+    fn pin() -> Pin {
+        Pin::parse(PIN).unwrap()
     }
 
     /// The error from looking a session up, for assertions that do not want to
@@ -755,29 +882,84 @@ mod tests {
         }
     }
 
-    fn later(seconds: u64) -> SystemTime {
-        t0() + Duration::from_secs(seconds)
+    /// A client identity and the session it opened.
+    struct Client {
+        identity: Identity,
+        id: String,
+        salt: Vec<u8>,
+    }
+
+    fn open(manager: &mut PairingManager) -> Client {
+        let identity = Identity::generate("TV").unwrap();
+        let der = identity.certificate_der().unwrap();
+        let (info, _, _) = manager
+            .begin_with_salt(
+                ClientInfo::new("TV", "10.0.0.2"),
+                t0(),
+                Some(SALT.to_vec()),
+                Some(der),
+            )
+            .unwrap();
+        Client {
+            identity,
+            id: info.id,
+            salt: SALT.to_vec(),
+        }
+    }
+
+    fn key(manager: &PairingManager, client: &Client, pin: &str) -> [u8; KEY_LEN] {
+        manager
+            .crypto
+            .derive_pin_key(&Pin::parse(pin).unwrap(), &client.salt)
+            .unwrap()
+    }
+
+    /// Send the client challenge, approve with the PIN, return the challenge.
+    fn approve(manager: &mut PairingManager, client: &Client, pin: &str) -> ServerChallenge {
+        let key = key(manager, client, pin);
+        let encrypted = manager.crypto.encrypt(&key, CLIENT_SECRET).unwrap();
+        assert!(
+            manager
+                .accept_client_challenge(&client.id, encrypted, t0())
+                .unwrap()
+                .is_none()
+        );
+        manager
+            .approve(&client.id, &Pin::parse(pin).unwrap(), later(1))
+            .unwrap()
+            .expect("challenge should be issued once the client challenge exists")
+    }
+
+    /// Record the client's proof and send its final secret and signature.
+    fn finish(
+        manager: &mut PairingManager,
+        client: &Client,
+        pin: &str,
+        challenge: &ServerChallenge,
+    ) -> Result<PairedClient, PairingError> {
+        let key = key(manager, client, pin);
+        let plaintext = manager.crypto.decrypt(&key, &challenge.challenge).unwrap();
+        let server_secret = &plaintext[32..48];
+        let certificate = client.identity.certificate_der().unwrap();
+        let proof = manager
+            .crypto
+            .client_proof(&certificate, CLIENT_SECRET2, server_secret)
+            .unwrap();
+        let encrypted = manager.crypto.encrypt(&key, &proof).unwrap();
+        manager.record_client_proof(&client.id, encrypted, later(2))?;
+        let mut signer = Signer::new(MessageDigest::sha256(), client.identity.key()).unwrap();
+        signer.update(CLIENT_SECRET2).unwrap();
+        let signature = signer.sign_to_vec().unwrap();
+        let mut blob = CLIENT_SECRET2.to_vec();
+        blob.extend_from_slice(&signature);
+        manager.accept_client_secret(&client.id, &blob, later(3))
     }
 
     /// Drive a session to `Complete` and return the paired client.
-    fn complete_pairing(manager: &mut PairingManager, id: &str, pin: &str) -> PairedClient {
-        manager
-            .accept_client_challenge(id, b"client-challenge".to_vec(), t0())
-            .unwrap();
-        let challenge = manager
-            .approve(id, &Pin::parse(pin).unwrap(), later(1))
-            .unwrap()
-            .expect("challenge should be issued once the client challenge exists");
-        let key = ReferenceCrypto
-            .derive_pin_key(
-                &Pin::parse(pin).unwrap(),
-                manager.get(id, t0()).unwrap().salt(),
-            )
-            .unwrap();
-        let proof = ReferenceCrypto
-            .expected_client_proof(&key, &challenge.challenge)
-            .unwrap();
-        manager.accept_client_secret(id, &proof, later(2)).unwrap()
+    fn complete_pairing(manager: &mut PairingManager, pin: &str) -> PairedClient {
+        let client = open(manager);
+        let challenge = approve(manager, &client, pin);
+        finish(manager, &client, pin, &challenge).unwrap()
     }
 
     #[test]
@@ -800,14 +982,13 @@ mod tests {
     #[test]
     fn the_happy_path_reaches_complete() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
-        let paired = complete_pairing(&mut manager, &info.id, "1234");
-        assert_eq!(paired.id, info.id);
+        let client = open(&mut manager);
+        let challenge = approve(&mut manager, &client, PIN);
+        let paired = finish(&mut manager, &client, PIN, &challenge).unwrap();
+        assert_eq!(paired.id, client.id);
         assert_eq!(paired.name, "TV");
         assert_eq!(
-            manager.get(&info.id, t0()).unwrap().phase(),
+            manager.get(&client.id, t0()).unwrap().phase(),
             PairingPhase::Complete
         );
         // A completed session no longer counts against the pending bound.
@@ -817,16 +998,16 @@ mod tests {
     #[test]
     fn a_client_challenge_is_refused_out_of_order() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
+        let client = open(&mut manager);
+        let key = key(&manager, &client, PIN);
+        let encrypted = manager.crypto.encrypt(&key, CLIENT_SECRET).unwrap();
         manager
-            .accept_client_challenge(&info.id, b"c".to_vec(), t0())
+            .accept_client_challenge(&client.id, encrypted.clone(), t0())
             .unwrap();
         // The second challenge arrives in AwaitingApproval, not
         // AwaitingClientChallenge.
         assert!(matches!(
-            manager.accept_client_challenge(&info.id, b"c".to_vec(), t0()),
+            manager.accept_client_challenge(&client.id, encrypted, t0()),
             Err(PairingError::OutOfOrder { .. })
         ));
     }
@@ -834,14 +1015,14 @@ mod tests {
     #[test]
     fn a_client_secret_before_approval_is_refused_out_of_order() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
+        let client = open(&mut manager);
+        let key = key(&manager, &client, PIN);
+        let encrypted = manager.crypto.encrypt(&key, CLIENT_SECRET).unwrap();
         manager
-            .accept_client_challenge(&info.id, b"c".to_vec(), t0())
+            .accept_client_challenge(&client.id, encrypted, t0())
             .unwrap();
         assert!(matches!(
-            manager.accept_client_secret(&info.id, b"proof", t0()),
+            manager.accept_client_secret(&client.id, b"proof", t0()),
             Err(PairingError::OutOfOrder { .. })
         ));
     }
@@ -849,26 +1030,21 @@ mod tests {
     #[test]
     fn approval_before_the_challenge_defers_the_server_challenge() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
+        let client = open(&mut manager);
         // Approve first: there is nothing to prove against yet.
+        assert_eq!(manager.approve(&client.id, &pin(), t0()).unwrap(), None);
         assert_eq!(
-            manager
-                .approve(&info.id, &Pin::parse("1234").unwrap(), t0())
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            manager.get(&info.id, t0()).unwrap().phase(),
+            manager.get(&client.id, t0()).unwrap().phase(),
             PairingPhase::AwaitingClientChallenge
         );
         // The client challenge then drives the transition in one step.
+        let key = key(&manager, &client, PIN);
+        let encrypted = manager.crypto.encrypt(&key, CLIENT_SECRET).unwrap();
         manager
-            .accept_client_challenge(&info.id, b"client-challenge".to_vec(), t0())
+            .accept_client_challenge(&client.id, encrypted, t0())
             .unwrap();
         assert_eq!(
-            manager.get(&info.id, t0()).unwrap().phase(),
+            manager.get(&client.id, t0()).unwrap().phase(),
             PairingPhase::AwaitingClientSecret
         );
     }
@@ -876,49 +1052,35 @@ mod tests {
     #[test]
     fn a_wrong_client_proof_is_rejected_and_the_session_stays_open() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
+        let client = open(&mut manager);
+        let challenge = approve(&mut manager, &client, PIN);
+        let key = key(&manager, &client, PIN);
+        let encrypted = manager.crypto.encrypt(&key, b"not-the-proof-16").unwrap();
         manager
-            .accept_client_challenge(&info.id, b"client-challenge".to_vec(), t0())
+            .record_client_proof(&client.id, encrypted, later(2))
             .unwrap();
-        manager
-            .approve(&info.id, &Pin::parse("1234").unwrap(), t0())
-            .unwrap()
-            .unwrap();
+        let mut blob = CLIENT_SECRET2.to_vec();
+        blob.extend_from_slice(&[0u8; 256]);
         assert_eq!(
-            manager.accept_client_secret(&info.id, b"wrong", later(1)),
+            manager.accept_client_secret(&client.id, &blob, later(3)),
             Err(PairingError::ChallengeRejected)
         );
         // A retry is still possible.
         assert_eq!(
-            manager.get(&info.id, later(1)).unwrap().phase(),
+            manager.get(&client.id, later(3)).unwrap().phase(),
             PairingPhase::AwaitingClientSecret
         );
+        let _ = challenge;
     }
 
     #[test]
     fn a_pin_derived_from_the_wrong_pin_cannot_complete() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
-        manager
-            .accept_client_challenge(&info.id, b"client-challenge".to_vec(), t0())
-            .unwrap();
-        let challenge = manager
-            .approve(&info.id, &Pin::parse("1234").unwrap(), t0())
-            .unwrap()
-            .unwrap();
-        let salt = manager.get(&info.id, t0()).unwrap().salt().to_vec();
-        let wrong_key = ReferenceCrypto
-            .derive_pin_key(&Pin::parse("9999").unwrap(), &salt)
-            .unwrap();
-        let wrong_proof = ReferenceCrypto
-            .expected_client_proof(&wrong_key, &challenge.challenge)
-            .unwrap();
+        let client = open(&mut manager);
+        // The client encrypted with the PIN it shows; the operator typed another.
+        let challenge = approve(&mut manager, &client, "9999");
         assert_eq!(
-            manager.accept_client_secret(&info.id, &wrong_proof, later(1)),
+            finish(&mut manager, &client, PIN, &challenge),
             Err(PairingError::ChallengeRejected)
         );
     }
@@ -926,12 +1088,9 @@ mod tests {
     #[test]
     fn approving_a_completed_session_is_refused() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
-        complete_pairing(&mut manager, &info.id, "1234");
+        let paired = complete_pairing(&mut manager, PIN);
         assert!(matches!(
-            manager.approve(&info.id, &Pin::parse("1234").unwrap(), later(3)),
+            manager.approve(&paired.id, &pin(), later(3)),
             Err(PairingError::OutOfOrder { .. })
         ));
     }
@@ -1052,7 +1211,7 @@ mod tests {
 
     #[test]
     fn the_pending_store_is_bounded() {
-        let mut manager = PairingManager::new(Arc::new(ReferenceCrypto), 2);
+        let mut manager = PairingManager::new(Arc::new(crypto()), 2);
         manager
             .begin(ClientInfo::new("A", "10.0.0.2"), t0())
             .unwrap();
@@ -1105,19 +1264,12 @@ mod tests {
     #[test]
     fn session_debug_never_prints_key_material() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
-        manager
-            .accept_client_challenge(&info.id, b"client-challenge".to_vec(), t0())
-            .unwrap();
-        manager
-            .approve(&info.id, &Pin::parse("1234").unwrap(), t0())
-            .unwrap();
-        let debug = format!("{:?}", manager.get(&info.id, t0()).unwrap());
+        let client = open(&mut manager);
+        approve(&mut manager, &client, PIN);
+        let debug = format!("{:?}", manager.get(&client.id, t0()).unwrap());
         assert!(debug.contains("approved: true"));
-        assert!(!debug.contains("expected_client_proof"));
-        assert!(!format!("{manager:?}").contains("1234"));
+        assert!(!debug.contains("client-secret"));
+        assert!(!format!("{manager:?}").contains(PIN));
     }
 
     #[test]
@@ -1129,39 +1281,43 @@ mod tests {
         assert_eq!(PairingPhase::AwaitingApproval.as_str(), "awaiting_approval");
     }
 
-    fn prepare_client_secret(manager: &mut PairingManager, id: &str, pin: &str) -> Vec<u8> {
+    /// Drive to a recorded client proof and return the final client blob.
+    fn prepare_client_secret(
+        manager: &mut PairingManager,
+        client: &Client,
+    ) -> ([u8; KEY_LEN], Vec<u8>) {
+        let challenge = approve(manager, client, PIN);
+        let key = key(manager, client, PIN);
+        let plaintext = manager.crypto.decrypt(&key, &challenge.challenge).unwrap();
+        let server_secret = &plaintext[32..48];
+        let certificate = client.identity.certificate_der().unwrap();
+        let proof = manager
+            .crypto
+            .client_proof(&certificate, CLIENT_SECRET2, server_secret)
+            .unwrap();
+        let encrypted = manager.crypto.encrypt(&key, &proof).unwrap();
         manager
-            .accept_client_challenge(id, b"client-challenge".to_vec(), t0())
+            .record_client_proof(&client.id, encrypted, later(2))
             .unwrap();
-        let challenge = manager
-            .approve(id, &Pin::parse(pin).unwrap(), later(1))
-            .unwrap()
-            .expect("challenge should be issued once the client challenge exists");
-        let key = ReferenceCrypto
-            .derive_pin_key(
-                &Pin::parse(pin).unwrap(),
-                manager.get(id, t0()).unwrap().salt(),
-            )
-            .unwrap();
-        ReferenceCrypto
-            .expected_client_proof(&key, &challenge.challenge)
-            .unwrap()
+        let mut signer = Signer::new(MessageDigest::sha256(), client.identity.key()).unwrap();
+        signer.update(CLIENT_SECRET2).unwrap();
+        let signature = signer.sign_to_vec().unwrap();
+        let mut blob = CLIENT_SECRET2.to_vec();
+        blob.extend_from_slice(&signature);
+        (key, blob)
     }
 
     #[test]
     fn verify_client_secret_does_not_mutate_session_state() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
-        let proof = prepare_client_secret(&mut manager, &info.id, "1234");
-
+        let client = open(&mut manager);
+        let (_, blob) = prepare_client_secret(&mut manager, &client);
         let paired = manager
-            .verify_client_secret(&info.id, &proof, later(2))
+            .verify_client_secret(&client.id, &blob, later(3))
             .unwrap();
-        assert_eq!(paired.id, info.id);
+        assert_eq!(paired.id, client.id);
         assert_eq!(
-            manager.get(&info.id, later(2)).unwrap().phase(),
+            manager.get(&client.id, later(3)).unwrap().phase(),
             PairingPhase::AwaitingClientSecret
         );
     }
@@ -1169,18 +1325,15 @@ mod tests {
     #[test]
     fn complete_client_secret_marks_session_complete() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
-        let proof = prepare_client_secret(&mut manager, &info.id, "1234");
-
+        let client = open(&mut manager);
+        let (_, blob) = prepare_client_secret(&mut manager, &client);
         manager
-            .verify_client_secret(&info.id, &proof, later(2))
+            .verify_client_secret(&client.id, &blob, later(3))
             .unwrap();
-        let paired = manager.complete_client_secret(&info.id, later(2)).unwrap();
-        assert_eq!(paired.id, info.id);
+        let paired = manager.complete_client_secret(&client.id, later(3)).unwrap();
+        assert_eq!(paired.id, client.id);
         assert_eq!(
-            manager.get(&info.id, later(2)).unwrap().phase(),
+            manager.get(&client.id, later(3)).unwrap().phase(),
             PairingPhase::Complete
         );
     }
@@ -1188,29 +1341,25 @@ mod tests {
     #[test]
     fn verify_then_external_failure_allows_retry() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
-        let proof = prepare_client_secret(&mut manager, &info.id, "1234");
-
+        let client = open(&mut manager);
+        let (_, blob) = prepare_client_secret(&mut manager, &client);
         // Simulate external validation/persistence failure after verification:
         // the caller does not complete the session.
         manager
-            .verify_client_secret(&info.id, &proof, later(2))
+            .verify_client_secret(&client.id, &blob, later(3))
             .unwrap();
         assert_eq!(
-            manager.get(&info.id, later(2)).unwrap().phase(),
+            manager.get(&client.id, later(3)).unwrap().phase(),
             PairingPhase::AwaitingClientSecret
         );
-
         // The client can retry with the same proof once the external issue is
         // resolved.
         let paired = manager
-            .accept_client_secret(&info.id, &proof, later(3))
+            .accept_client_secret(&client.id, &blob, later(4))
             .unwrap();
-        assert_eq!(paired.id, info.id);
+        assert_eq!(paired.id, client.id);
         assert_eq!(
-            manager.get(&info.id, later(3)).unwrap().phase(),
+            manager.get(&client.id, later(4)).unwrap().phase(),
             PairingPhase::Complete
         );
     }
@@ -1229,32 +1378,55 @@ mod tests {
 
     /// A crypto handle whose `server_proof` always fails, to inject the
     /// transient crypto/RNG failure from #105.
-    #[derive(Debug, Default)]
-    struct FailingCrypto;
+    #[derive(Debug)]
+    struct FailingCrypto(GameStreamCrypto);
 
     impl PairingCrypto for FailingCrypto {
         fn new_salt(&self) -> Result<Vec<u8>, PairingError> {
-            ReferenceCrypto.new_salt()
+            self.0.new_salt()
         }
 
         fn derive_pin_key(&self, pin: &Pin, salt: &[u8]) -> Result<[u8; KEY_LEN], PairingError> {
-            ReferenceCrypto.derive_pin_key(pin, salt)
+            self.0.derive_pin_key(pin, salt)
+        }
+
+        fn decrypt(&self, key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, PairingError> {
+            self.0.decrypt(key, data)
+        }
+
+        fn encrypt(&self, key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, PairingError> {
+            self.0.encrypt(key, data)
         }
 
         fn server_proof(
             &self,
-            _key: &[u8; KEY_LEN],
-            _client_challenge: &[u8],
+            _client_secret: &[u8],
+            _server_secret: &[u8],
         ) -> Result<Vec<u8>, PairingError> {
             Err(PairingError::Crypto(String::from("injected failure")))
         }
 
-        fn expected_client_proof(
+        fn client_proof(
             &self,
-            key: &[u8; KEY_LEN],
-            server_challenge: &[u8],
+            certificate: &[u8],
+            client_secret: &[u8],
+            server_secret: &[u8],
         ) -> Result<Vec<u8>, PairingError> {
-            ReferenceCrypto.expected_client_proof(key, server_challenge)
+            self.0.client_proof(certificate, client_secret, server_secret)
+        }
+
+        fn sign_server_secret(&self, server_secret: &[u8]) -> Result<Vec<u8>, PairingError> {
+            self.0.sign_server_secret(server_secret)
+        }
+
+        fn verify_client_secret(
+            &self,
+            certificate: &[u8],
+            client_secret: &[u8],
+            signature: &[u8],
+        ) -> bool {
+            self.0
+                .verify_client_secret(certificate, client_secret, signature)
         }
     }
 
@@ -1262,15 +1434,21 @@ mod tests {
     fn a_crypto_failure_leaves_the_session_retryable() {
         // Approve before the challenge so `accept_client_challenge` runs the
         // fallible server-challenge work that must not commit the session.
-        let mut manager = PairingManager::new(Arc::new(FailingCrypto), 4);
+        let mut manager = PairingManager::new(Arc::new(FailingCrypto(crypto())), 4);
         let (info, _) = manager
             .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
             .unwrap();
-        manager
-            .approve(&info.id, &Pin::parse("1234").unwrap(), t0())
+        manager.approve(&info.id, &pin(), t0()).unwrap();
+        let key = manager
+            .crypto
+            .derive_pin_key(&pin(), manager.get(&info.id, t0()).unwrap().salt())
             .unwrap();
+        let encrypted = manager
+            .crypto
+            .encrypt(&key, CLIENT_SECRET)
+            .unwrap_or_else(|_| CLIENT_SECRET.to_vec());
         assert_eq!(
-            manager.accept_client_challenge(&info.id, b"c".to_vec(), t0()),
+            manager.accept_client_challenge(&info.id, encrypted, t0()),
             Err(PairingError::Crypto(String::from("injected failure")))
         );
         // The session never left AwaitingClientChallenge, so the client can
@@ -1283,37 +1461,61 @@ mod tests {
 
     /// A crypto handle whose `server_proof` fails exactly once, to inject the
     /// transient crypto failure from #109 and then let a retry succeed.
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct FlakyCrypto {
+        inner: GameStreamCrypto,
         failed: AtomicBool,
     }
 
     impl PairingCrypto for FlakyCrypto {
         fn new_salt(&self) -> Result<Vec<u8>, PairingError> {
-            ReferenceCrypto.new_salt()
+            self.inner.new_salt()
         }
 
         fn derive_pin_key(&self, pin: &Pin, salt: &[u8]) -> Result<[u8; KEY_LEN], PairingError> {
-            ReferenceCrypto.derive_pin_key(pin, salt)
+            self.inner.derive_pin_key(pin, salt)
+        }
+
+        fn decrypt(&self, key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, PairingError> {
+            self.inner.decrypt(key, data)
+        }
+
+        fn encrypt(&self, key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, PairingError> {
+            self.inner.encrypt(key, data)
         }
 
         fn server_proof(
             &self,
-            key: &[u8; KEY_LEN],
-            client_challenge: &[u8],
+            client_secret: &[u8],
+            server_secret: &[u8],
         ) -> Result<Vec<u8>, PairingError> {
             if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return ReferenceCrypto.server_proof(key, client_challenge);
+                return self.inner.server_proof(client_secret, server_secret);
             }
             Err(PairingError::Crypto(String::from("injected failure")))
         }
 
-        fn expected_client_proof(
+        fn client_proof(
             &self,
-            key: &[u8; KEY_LEN],
-            server_challenge: &[u8],
+            certificate: &[u8],
+            client_secret: &[u8],
+            server_secret: &[u8],
         ) -> Result<Vec<u8>, PairingError> {
-            ReferenceCrypto.expected_client_proof(key, server_challenge)
+            self.inner.client_proof(certificate, client_secret, server_secret)
+        }
+
+        fn sign_server_secret(&self, server_secret: &[u8]) -> Result<Vec<u8>, PairingError> {
+            self.inner.sign_server_secret(server_secret)
+        }
+
+        fn verify_client_secret(
+            &self,
+            certificate: &[u8],
+            client_secret: &[u8],
+            signature: &[u8],
+        ) -> bool {
+            self.inner
+                .verify_client_secret(certificate, client_secret, signature)
         }
     }
 
@@ -1321,43 +1523,38 @@ mod tests {
     fn a_failed_approval_commits_nothing_and_is_retryable() {
         // The client's challenge is already present, so `approve` runs the
         // fallible challenge issuance; `server_proof` fails on the first call.
-        let mut manager = PairingManager::new(Arc::new(FlakyCrypto::default()), 4);
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
+        let mut manager = PairingManager::new(
+            Arc::new(FlakyCrypto {
+                inner: crypto(),
+                failed: AtomicBool::new(false),
+            }),
+            4,
+        );
+        let client = open(&mut manager);
+        let key = key(&manager, &client, PIN);
+        let encrypted = manager.crypto.encrypt(&key, CLIENT_SECRET).unwrap();
         manager
-            .accept_client_challenge(&info.id, b"c".to_vec(), t0())
+            .accept_client_challenge(&client.id, encrypted, t0())
             .unwrap();
         assert_eq!(
-            manager.approve(&info.id, &Pin::parse("1234").unwrap(), t0()),
+            manager.approve(&client.id, &pin(), t0()),
             Err(PairingError::Crypto(String::from("injected failure")))
         );
         // Nothing was committed: the phase is unchanged, so the operator can
         // simply approve again instead of wedging the exchange until TTL
         // expiry.
         assert_eq!(
-            manager.get(&info.id, t0()).unwrap().phase(),
+            manager.get(&client.id, t0()).unwrap().phase(),
             PairingPhase::AwaitingApproval
         );
         let challenge = manager
-            .approve(&info.id, &Pin::parse("1234").unwrap(), later(1))
+            .approve(&client.id, &pin(), later(1))
             .expect("retry approval should succeed once the crypto recovers")
             .expect("the client challenge is present");
-        let key = ReferenceCrypto
-            .derive_pin_key(
-                &Pin::parse("1234").unwrap(),
-                manager.get(&info.id, t0()).unwrap().salt(),
-            )
-            .unwrap();
-        let proof = ReferenceCrypto
-            .expected_client_proof(&key, &challenge.challenge)
-            .unwrap();
-        let paired = manager
-            .accept_client_secret(&info.id, &proof, later(2))
-            .unwrap();
-        assert_eq!(paired.id, info.id);
+        let paired = finish(&mut manager, &client, PIN, &challenge).unwrap();
+        assert_eq!(paired.id, client.id);
         assert_eq!(
-            manager.get(&info.id, later(2)).unwrap().phase(),
+            manager.get(&client.id, later(3)).unwrap().phase(),
             PairingPhase::Complete
         );
     }
@@ -1365,10 +1562,7 @@ mod tests {
     #[test]
     fn an_expired_completed_session_is_not_reported_as_a_failure() {
         let mut manager = manager();
-        let (info, _) = manager
-            .begin(ClientInfo::new("TV", "10.0.0.2"), t0())
-            .unwrap();
-        complete_pairing(&mut manager, &info.id, "1234");
+        let paired = complete_pairing(&mut manager, PIN);
         // The TTL passes after success: the session is swept, but a success
         // event already went out, so no rejected result may follow it.
         assert_eq!(
@@ -1376,7 +1570,7 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(
-            lookup_error(&manager, &info.id, later(PAIRING_SESSION_TTL_SECONDS + 1)),
+            lookup_error(&manager, &paired.id, later(PAIRING_SESSION_TTL_SECONDS + 1)),
             PairingError::UnknownSession
         );
     }

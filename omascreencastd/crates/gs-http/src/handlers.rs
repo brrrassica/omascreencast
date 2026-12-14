@@ -180,8 +180,8 @@ fn pair(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Respon
     if let Some(challenge) = request.query_param("clientchallenge") {
         return pair_client_challenge(state, &challenge, peer.address);
     }
-    if request.query_param("serverchallengeresp").is_some() {
-        return pair_server_challenge_response(state, peer.address);
+    if let Some(proof) = request.query_param("serverchallengeresp") {
+        return pair_server_challenge_response(state, &proof, peer.address);
     }
     if let Some(secret) = request.query_param("clientpairingsecret") {
         return pair_client_pairing_secret(state, request, &secret, peer);
@@ -228,7 +228,9 @@ fn pair(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Respon
         "clientchallenge" => Err(HttpError::BadRequest(String::from(
             "missing clientchallenge",
         ))),
-        "serverchallengeresp" => pair_server_challenge_response(state, peer.address),
+        "serverchallengeresp" => Err(HttpError::BadRequest(String::from(
+            "missing serverchallengeresp",
+        ))),
         "clientpairingsecret" => Err(HttpError::BadRequest(String::from(
             "missing clientpairingsecret",
         ))),
@@ -261,6 +263,11 @@ fn pair_client_challenge(
         )));
     }
     if let Some(response) = state.accept_client_challenge(&id, challenge)? {
+        tracing::debug!(
+            challenge = %xml::hex_encode(&response.challenge),
+            proof = %xml::hex_encode(&response.proof),
+            "pairing: clientchallenge answered"
+        );
         return Ok(xml_response(xml::challengeresponse(
             &response.challenge,
             &response.proof,
@@ -289,8 +296,11 @@ fn pair_client_challenge(
 /// Phase 3 driven by a `/pair?serverchallengeresp=<hex>` request.
 fn pair_server_challenge_response(
     state: &DaemonState,
+    hex: &str,
     address: &str,
 ) -> Result<Response, HttpError> {
+    let proof = xml::hex_decode(hex)
+        .map_err(|error| HttpError::BadRequest(format!("invalid server challenge response: {error}")))?;
     let Some(id) = state.session_for_address(address) else {
         return Err(HttpError::BadRequest(String::from("no pairing request")));
     };
@@ -302,8 +312,9 @@ fn pair_server_challenge_response(
         }
         None => return Err(HttpError::BadRequest(String::from("no pairing request"))),
     }
-    match state.challenge_response(&id) {
-        Some(response) => Ok(xml_response(xml::pairingsecret(&response.proof))),
+    state.record_client_proof(&id, proof)?;
+    match state.server_pairing_secret(&id)? {
+        Some(secret) => Ok(xml_response(xml::pairingsecret(&secret))),
         None => Ok(xml_response(xml::status(false))),
     }
 }
@@ -709,10 +720,8 @@ mod tests {
         use gs_crypto::PairingCrypto as _;
 
         let (_dir, state) = state();
-        let der = Identity::generate("client")
-            .unwrap()
-            .certificate_der()
-            .unwrap();
+        let client = Identity::generate("client").unwrap();
+        let der = client.certificate_der().unwrap();
         let salt = b"fixed-salt-bytes";
         let pin = Pin::parse("1234").unwrap();
 
@@ -725,40 +734,62 @@ mod tests {
         assert_eq!(handle(&state, &start, peer("10.0.0.2")).status, 200);
         let id = state.session_for_address("10.0.0.2").unwrap();
 
+        let crypto = gs_crypto::GameStreamCrypto::new(
+            state.identity().certificate(),
+            state.identity().key(),
+        );
+        let key = crypto.derive_pin_key(&pin, salt).unwrap();
+        // The operator approves before the client challenge arrives, so the
+        // challenge request is answered at once instead of being held for it.
+        assert!(state.approve_pairing(&id, &pin).unwrap().is_none());
+
+        let client_secret = b"client-secret-01";
         let mut challenge = request("GET", "/pair", "");
         challenge.query = format!(
             "phrase=clientchallenge&clientchallenge={}",
-            xml::hex_encode(b"client-challenge")
+            xml::hex_encode(&crypto.encrypt(&key, client_secret).unwrap())
         );
-        assert_eq!(handle(&state, &challenge, peer("10.0.0.2")).status, 200);
-        assert_eq!(state.phase_of(&id), Some(PairingPhase::AwaitingApproval));
+        let reply = handle(&state, &challenge, peer("10.0.0.2"));
+        assert_eq!(reply.status, 200);
+        let doc = Element::parse(&String::from_utf8(reply.body).unwrap()).unwrap();
+        assert_eq!(doc.child_text("paired"), Some("1"));
+        let response =
+            xml::hex_decode(doc.child_text("challengeresponse").unwrap()).unwrap();
+        let plaintext = crypto.decrypt(&key, &response).unwrap();
+        let server_secret = &plaintext[32..48];
 
-        let server_challenge = state
-            .approve_pairing(&id, &pin)
-            .unwrap()
-            .expect("client challenge was recorded");
+        let client_secret2 = b"client-secret-02";
+        let proof = crypto
+            .client_proof(&der, client_secret2, server_secret)
+            .unwrap();
+        let encrypted_proof = crypto.encrypt(&key, &proof).unwrap();
         let mut response = request("GET", "/pair", "");
-        response.query = String::from("phrase=serverchallengeresp&serverchallengeresp=00");
+        response.query = format!(
+            "phrase=serverchallengeresp&serverchallengeresp={}",
+            xml::hex_encode(&encrypted_proof)
+        );
         let reply = handle(&state, &response, peer("10.0.0.2"));
         assert_eq!(reply.status, 200);
         let doc = Element::parse(&String::from_utf8(reply.body).unwrap()).unwrap();
         assert_eq!(doc.child_text("paired"), Some("1"));
-        let expected_secret = xml::hex_encode(&server_challenge.proof);
-        assert_eq!(
-            doc.child_text("pairingsecret"),
-            Some(expected_secret.as_str())
-        );
+        let pairing_secret =
+            xml::hex_decode(doc.child_text("pairingsecret").unwrap()).unwrap();
+        assert_eq!(&pairing_secret[..16], server_secret);
+        assert!(pairing_secret.len() > 16, "the signature is appended");
 
-        let key = gs_crypto::ReferenceCrypto
-            .derive_pin_key(&pin, salt)
-            .unwrap();
-        let proof = gs_crypto::ReferenceCrypto
-            .expected_client_proof(&key, &server_challenge.challenge)
-            .unwrap();
+        let mut signer = openssl::sign::Signer::new(
+            openssl::hash::MessageDigest::sha256(),
+            client.key(),
+        )
+        .unwrap();
+        signer.update(client_secret2).unwrap();
+        let signature = signer.sign_to_vec().unwrap();
+        let mut blob = client_secret2.to_vec();
+        blob.extend_from_slice(&signature);
         let mut secret = request("GET", "/pair", "");
         secret.query = format!(
             "phrase=clientpairingsecret&clientpairingsecret={}",
-            xml::hex_encode(&proof)
+            xml::hex_encode(&blob)
         );
         let reply = handle(&state, &secret, peer("10.0.0.2"));
         assert_eq!(reply.status, 200);

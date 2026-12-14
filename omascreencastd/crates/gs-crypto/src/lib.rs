@@ -33,7 +33,7 @@ pub mod trust;
 pub use identity::{Identity, IdentityError};
 pub use pairing::{
     ClientInfo, DEFAULT_MAX_PENDING, PairedClient, PairingCrypto, PairingError, PairingEvent,
-    PairingManager, PairingPhase, PairingSession, PendingInfo, Pin, ReferenceCrypto,
+    PairingManager, PairingPhase, PairingSession, PendingInfo, Pin, GameStreamCrypto,
     ServerChallenge,
 };
 pub use paths::{IdentityPaths, PathError, data_dir, identity_paths, paths_under};

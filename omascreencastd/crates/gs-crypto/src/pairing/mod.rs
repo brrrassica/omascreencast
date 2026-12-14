@@ -13,32 +13,25 @@
 //! - the events the IPC layer forwards to the panel (`pairing_pending`,
 //!   `pairing_result` in [`plans/towards-0.2.0.md`] §5.1).
 //!
-//! # Provisional crypto
+//! # Crypto
 //!
-//! The exact bytes of the GameStream pairing exchange — salts, nonce/IV
-//! derivation, key derivation, and the challenge hash — are **not** guessed
-//! here. They sit behind the [`PairingCrypto`] trait and are supplied by
-//! [`ReferenceCrypto`], an intentionally provisional implementation that is
-//! self-consistent and testable but is **not** claimed to interoperate with a
-//! real Moonlight client.
-//!
-//! The M0 trace corpus (M0-T5) is what pins those bytes; when it lands, a
-//! production `PairingCrypto` implementation is added and
-//! [`ReferenceCrypto`] either becomes a test double or is replaced. Until then
-//! no code outside `crypto.rs` changes, and the state machine below is already
-//! the shape the real handshake needs.
+//! The byte-level detail sits behind the [`PairingCrypto`] trait, implemented
+//! by [`GameStreamCrypto`]: `SHA-256(salt || pin)` for the AES-128 key,
+//! AES-ECB challenges, SHA-256 proofs and RSA-SHA256 signatures over the
+//! secrets. The exact exchange is documented in `crypto.rs`, and a real
+//! Moonlight client completes it.
 //!
 //! # Clean-room note
 //!
 //! No Sunshine or `moonlight-common-c` source is transcribed. The phase names
 //! and the request paths they correspond to are part of the public protocol
-//! and are declared in [`gs_http`]'s route table; the algorithm choices behind
-//! the trait are this project's own until a capture says otherwise.
+//! and are declared in [`gs_http`]'s route table; the crypto is built on the
+//! public OpenSSL API from the observed wire behaviour.
 
 mod crypto;
 mod session;
 
-pub use crypto::{PairingCrypto, ReferenceCrypto};
+pub use crypto::{GameStreamCrypto, PairingCrypto};
 pub use session::{
     ClientInfo, DEFAULT_MAX_PENDING, PairedClient, PairingManager, PairingPhase, PairingSession,
     PendingInfo, ServerChallenge,
