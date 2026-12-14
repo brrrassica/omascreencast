@@ -1085,7 +1085,10 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
-    onExited: root.pairingActive = false
+    onExited: {
+      root.pairingActive = false
+      root.pairingCodeNeeded = false
+    }
   }
 
   // --- remote key sends (D-pad / back / home / power) --------------------
