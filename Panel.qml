@@ -189,6 +189,7 @@ Panel {
   readonly property bool provisioning: service ? service.provisioning : false
   // --- GameStream host state (0.2.0 transport) ---------------------------
   readonly property bool gsDaemonConnected: service ? service.gsDaemonConnected : false
+  readonly property bool gsIdentifyActive: service ? service.identifyActive : false
   readonly property var gsPairingRequests: service ? service.gsPairingRequests : []
   readonly property var gsPairedClients: service ? service.gsPairedClients : []
   readonly property var gsDoctorChecks: service ? service.gsDoctorChecks : []
@@ -415,7 +416,6 @@ Panel {
   // --- selected display (arranger detail card) --------------------------
   property string selectedDisplayName: ""
   property var detailEdits: ({})
-  property bool identifyActive: false
 
   onTrialActiveChanged: if (!trialActive) refreshSelectedEdits()
 
@@ -476,19 +476,6 @@ Panel {
     if (!display) return
     updateSelected("disabled", detailEdits.disabled !== true)
     applyDisplay(display, detailEdits)
-  }
-
-  // Flash the numbering inside the arranger (no layer-shell overlays).
-  function identify() {
-    identifyActive = true
-    identifyTimer.restart()
-  }
-
-  Timer {
-    id: identifyTimer
-    interval: 1400
-    repeat: false
-    onTriggered: root.identifyActive = false
   }
 
   // --- arranger actions (M4) --------------------------------------------
@@ -829,15 +816,15 @@ Panel {
                 visible: root.monitors.length > 0
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                text: root.identifyActive ? "Identify…" : "Identify"
+                text: root.gsIdentifyActive ? "Identify…" : "Identify"
                 iconText: "󰍹"
-                tooltipText: "Flash each display's number in this arrangement"
+                tooltipText: "Show each display's number on the display itself"
                 bordered: true
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 horizontalPadding: Style.space(4)
                 verticalPadding: Style.space(6)
-                onClicked: root.identify()
+                onClicked: if (root.service) root.service.identify()
               }
             }
 
@@ -2245,7 +2232,7 @@ Panel {
         readonly property bool isDisabled: modelData.disabled === true
         readonly property bool isSelected:
           String(modelData.name || "") === canvas.selectedName
-        readonly property bool highlighted: isSelected || root.identifyActive
+        readonly property bool highlighted: isSelected || root.gsIdentifyActive
 
         x: Math.round(canvas.pxX(dragging ? dragX : modelData.x))
         y: Math.round(canvas.pxY(dragging ? dragY : modelData.y))

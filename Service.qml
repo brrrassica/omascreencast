@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
 import "Model.js" as Model
 
 // omascreencast — headless service singleton (`kind: service`).
@@ -256,7 +257,6 @@ Item {
   }
 
   function gsStartDaemon() {
-    console.log("omascreencast: gsStartDaemon running=" + daemonProc.running + " command=" + daemonScript)
     if (!daemonProc.running) daemonProc.running = true
   }
 
@@ -976,7 +976,6 @@ Item {
     refreshDisplayRules()
     syncTransport()
     gsConnect()
-    console.log("omascreencast: transport=" + transport + " gsActive=" + gsActive)
     if (gsActive) gsStartDaemon()
   }
 
@@ -988,7 +987,6 @@ Item {
     command: ["sh", root.daemonScript, "serve"]
     running: false
     onExited: (exitCode) => {
-      console.log("omascreencast: host daemon exited (" + exitCode + ")")
       if (exitCode !== 0) root.gsNotice = "host daemon exited (" + exitCode + ")"
     }
   }
@@ -1646,9 +1644,100 @@ Item {
     onTriggered: root.refreshMonitors()
   }
 
+  // --- identify: a number on each physical output ------------------------
+  //
+  // The arranger can flash its cards, but that does not tell an operator
+  // standing in front of the screens which output is which. These overlays
+  // sit on every real output for a couple of seconds with its number and
+  // name. They live in the service so they outlive the popup that asked for
+  // them and can be triggered from a keybind.
+  property bool identifyActive: false
+
+  function identify() {
+    identifyActive = true
+    identifyTimer.restart()
+  }
+
+  Timer {
+    id: identifyTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.identifyActive = false
+  }
+
+  component IdentifyOverlay: PanelWindow {
+    id: overlay
+
+    property int number: 0
+    property var targetScreen: null
+
+    screen: targetScreen
+    visible: root.identifyActive && targetScreen !== null
+    color: "transparent"
+    anchors { top: true; left: true; bottom: true; right: true }
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    WlrLayershell.namespace: "omascreencast-identify"
+    mask: Region {}
+
+    Rectangle {
+      id: badge
+      anchors.centerIn: parent
+      width: Math.min(overlay.width, overlay.height) * 0.3
+      height: width
+      radius: width / 2
+      color: "#e6000000"
+      border.width: 4
+      border.color: "#4a9eff"
+
+      Column {
+        anchors.centerIn: parent
+        spacing: 4
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          text: overlay.number
+          color: "white"
+          font.pixelSize: Math.round(badge.width * 0.42)
+          font.bold: true
+        }
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          text: overlay.targetScreen ? String(overlay.targetScreen.name || "") : ""
+          color: "white"
+          font.pixelSize: Math.round(badge.width * 0.09)
+        }
+      }
+    }
+  }
+
+  IdentifyOverlay {
+    number: 1
+    targetScreen: Quickshell.screens.length > 0 ? Quickshell.screens[0] : null
+  }
+  IdentifyOverlay {
+    number: 2
+    targetScreen: Quickshell.screens.length > 1 ? Quickshell.screens[1] : null
+  }
+  IdentifyOverlay {
+    number: 3
+    targetScreen: Quickshell.screens.length > 2 ? Quickshell.screens[2] : null
+  }
+  IdentifyOverlay {
+    number: 4
+    targetScreen: Quickshell.screens.length > 3 ? Quickshell.screens[3] : null
+  }
+
   // --- IPC surface for keybinds and scripts (M5) ------------------------
   IpcHandler {
     target: "omascreencast"
+
+    function identify(): string {
+      root.identify()
+      return "ok"
+    }
 
     function start(payloadJson: string): string {
       try {
