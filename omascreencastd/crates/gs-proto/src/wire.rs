@@ -85,7 +85,11 @@ pub fn server_info(info: &ServerInfo) -> Element {
 /// the daemon is self-consistent until a capture pins the real shape.
 #[must_use]
 pub fn app_list(list: &AppList) -> Element {
-    let mut root = envelope(STATUS_OK).child(text("AppState", &list.app_state));
+    // No AppState element: Moonlight's app-list parser calls
+    // `appList.getLast()` for every text node, so any text before the first
+    // `<App>` throws on the empty list and the TV returns to its server list.
+    // Sunshine does not send AppState here either.
+    let mut root = envelope(STATUS_OK);
     for app in &list.apps {
         root = root.child(
             Element::new("App")
@@ -163,6 +167,8 @@ mod tests {
         let xml = app_list(&AppList::desktop_only()).to_xml().unwrap();
         assert!(xml.contains("<AppTitle>Desktop</AppTitle>"));
         assert!(xml.contains("<ID>1</ID>"));
+        // Text before the first <App> makes Moonlight's parser throw.
+        assert!(!xml.contains("AppState"));
     }
 
     #[test]

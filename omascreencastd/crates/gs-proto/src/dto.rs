@@ -104,6 +104,9 @@ impl ServerInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppList {
     /// Host state string, matching `/serverinfo`'s `state`.
+    ///
+    /// Not sent in the `/applist` XML: Moonlight's parser throws on any text
+    /// node before the first `<App>`, and Sunshine omits it too.
     #[serde(rename = "AppState")]
     pub app_state: String,
     /// Advertised apps.
