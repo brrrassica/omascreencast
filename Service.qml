@@ -963,7 +963,9 @@ Item {
     id: daemonProc
     command: ["sh", root.daemonScript, "serve"]
     running: false
-    onExited: if (exitCode !== 0) root.gsNotice = "host daemon exited (" + exitCode + ")"
+    onExited: (exitCode) => {
+      if (exitCode !== 0) root.gsNotice = "host daemon exited (" + exitCode + ")"
+    }
   }
 
   // --- GameStream daemon sockets ---------------------------------------

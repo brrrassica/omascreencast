@@ -84,11 +84,32 @@ sudo pacman -S python-pychromecast python-zeroconf wf-recorder ffmpeg
 
 ## Install
 
-Via the standard Omarchy plugin flow:
+One copy-pastable script installs (or updates) the plugin, reloads the shell,
+and sets up the GameStream host daemon. It is safe to re-run and needs no root.
 
 ```sh
-omarchy plugin add https://github.com/brrrassica/omascreencast --enable
+PLUGIN_ID=tech.alatcerdas.omascreencast
+PLUGIN="$HOME/.config/omarchy/plugins/$PLUGIN_ID"
+
+# 1. Install from git, or update an existing copy (this keeps your settings).
+if omarchy plugin list --json | grep -q "\"$PLUGIN_ID\""; then
+  omarchy plugin update "$PLUGIN_ID" --yes
+else
+  omarchy plugin add https://github.com/brrrassica/omascreencast --enable --yes
+fi
+
+# 2. Reload the shell so the plugin loads and starts the daemon.
+omarchy restart shell
+
+# 3. Create the host identity (idempotent) and check the environment.
+"$PLUGIN/bin/omascreencastd" identity
+"$PLUGIN/bin/omascreencastd" doctor
 ```
+
+`doctor` should report every check as `ok`. A port reported as in use just
+means the daemon is already running. If a tool is missing, install the Arch
+packages listed under Requirements (or the optional one-time `pacman` line
+there), then re-run the script.
 
 For local development against this checkout:
 
