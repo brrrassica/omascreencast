@@ -1013,12 +1013,19 @@ Item {
     id: gsControlSocket
     path: root.gsControlPath
     onConnectionStateChanged: {
-      if (connected) root.gsPumpControl()
-      else root.gsResetControl()
+      if (connected) {
+        // A stale failure notice outlives the connection that caused it.
+        if (root.gsNotice === "control socket unavailable") root.gsNotice = ""
+        root.gsPumpControl()
+      } else {
+        root.gsResetControl()
+      }
     }
     onError: {
       root.gsResetControl()
-      root.gsNotice = "control socket unavailable"
+      // While the daemon is still starting its control socket does not exist
+      // yet; the queue retries, so only warn once the daemon is up.
+      if (root.gsDaemonConnected) root.gsNotice = "control socket unavailable"
     }
     parser: SplitParser {
       onRead: (line) => root.gsHandleReply(line)

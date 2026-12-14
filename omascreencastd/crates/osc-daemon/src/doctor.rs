@@ -17,9 +17,25 @@ use crate::ports::{check_ports, gamestream_ports};
 /// Run every check against `paths` and the address the host binds.
 #[must_use]
 pub fn checks(paths: &IdentityPaths, bind: Ipv4Addr) -> Vec<DoctorCheck> {
+    checks_with(paths, bind, false)
+}
+
+/// Run every check from inside the serving daemon.
+///
+/// The port preflight binds each GameStream port to see if it is free, which
+/// from inside the daemon only ever finds its own listeners: every port would
+/// be reported "already in use". When the daemon is asked, it already holds
+/// them (it exits at startup if it cannot), so the ports check reports that
+/// instead of a false conflict.
+#[must_use]
+pub fn checks_serving(paths: &IdentityPaths, bind: Ipv4Addr) -> Vec<DoctorCheck> {
+    checks_with(paths, bind, true)
+}
+
+fn checks_with(paths: &IdentityPaths, bind: Ipv4Addr, serving: bool) -> Vec<DoctorCheck> {
     vec![
         identity(paths),
-        ports(bind),
+        ports(bind, serving),
         vaapi(),
         ffmpeg(),
         mdns(),
@@ -32,7 +48,16 @@ pub fn checks(paths: &IdentityPaths, bind: Ipv4Addr) -> Vec<DoctorCheck> {
 /// Run the checks and report whether every one passed.
 #[must_use]
 pub fn report(paths: &IdentityPaths, bind: Ipv4Addr) -> (bool, Vec<DoctorCheck>) {
-    let checks = checks(paths, bind);
+    report_of(checks(paths, bind))
+}
+
+/// Run the checks from inside the serving daemon (see [`checks_serving`]).
+#[must_use]
+pub fn report_serving(paths: &IdentityPaths, bind: Ipv4Addr) -> (bool, Vec<DoctorCheck>) {
+    report_of(checks_serving(paths, bind))
+}
+
+fn report_of(checks: Vec<DoctorCheck>) -> (bool, Vec<DoctorCheck>) {
     let ok = checks.iter().all(|check| check.ok);
     (ok, checks)
 }
@@ -58,13 +83,25 @@ fn identity(paths: &IdentityPaths) -> DoctorCheck {
     )
 }
 
-fn ports(bind: Ipv4Addr) -> DoctorCheck {
+fn ports(bind: Ipv4Addr, serving: bool) -> DoctorCheck {
     let specs = gamestream_ports(
         gs_proto::DEFAULT_HTTPS_PORT,
         gs_proto::DEFAULT_HTTP_PORT,
         gs_proto::DEFAULT_RTSP_PORT,
         gs_proto::DEFAULT_CONTROL_PORT,
     );
+    if serving {
+        let held = specs
+            .iter()
+            .map(|spec| format!("{} {}", spec.transport.as_str(), spec.port))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return check(
+            "ports",
+            true,
+            format!("this daemon is listening on {bind} ({held})"),
+        );
+    }
     let conflicts = check_ports(bind, &specs);
     if conflicts.is_empty() {
         check(
@@ -170,5 +207,16 @@ mod tests {
         let (ok, checks) = report(&paths(&dir), Ipv4Addr::LOCALHOST);
         assert_eq!(ok, checks.iter().all(|check| check.ok));
         assert_eq!(checks.len(), 8);
+    }
+
+    #[test]
+    fn a_serving_daemon_does_not_report_its_own_ports_as_conflicts() {
+        let check = ports(Ipv4Addr::LOCALHOST, true);
+        assert!(check.ok, "the serving ports check must not self-conflict");
+        assert!(
+            check
+                .detail
+                .contains(&gs_proto::DEFAULT_HTTPS_PORT.to_string())
+        );
     }
 }
