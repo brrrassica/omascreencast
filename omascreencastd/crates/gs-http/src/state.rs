@@ -24,7 +24,7 @@ use gs_crypto::{
     certificate_fingerprint, now_epoch_seconds,
 };
 use gs_proto::dto::ServerInfo;
-use gs_proto::{PAIR_STATUS_PAIRED, PAIR_STATUS_UNPAIRED};
+
 
 use crate::session::{NullSessions, SessionController};
 
@@ -353,14 +353,15 @@ impl DaemonState {
     }
 
     /// A `/serverinfo` payload for the current state.
+    ///
+    /// `pair_status` is per request, not per host: it answers "is *this*
+    /// client already paired?", which is what Moonlight uses to decide
+    /// whether adding the computer still needs the PIN exchange. Reporting
+    /// the host-wide trust state here makes a new client skip pairing and
+    /// then fail every HTTPS request it has no certificate for.
     #[must_use]
-    pub fn server_info(&self) -> ServerInfo {
+    pub fn server_info(&self, pair_status: u8) -> ServerInfo {
         let config = &self.inner.config;
-        let pair_status = if self.is_paired() {
-            PAIR_STATUS_PAIRED
-        } else {
-            PAIR_STATUS_UNPAIRED
-        };
         ServerInfo::idle(
             &config.hostname,
             &config.uniqueid,
@@ -778,6 +779,7 @@ impl DaemonState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gs_proto::PAIR_STATUS_UNPAIRED;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -818,7 +820,10 @@ mod tests {
     #[test]
     fn serverinfo_reports_unpaired_then_paired() {
         let (_dir, state) = state();
-        assert_eq!(state.server_info().pair_status, PAIR_STATUS_UNPAIRED);
+        assert_eq!(
+            state.server_info(PAIR_STATUS_UNPAIRED).pair_status,
+            PAIR_STATUS_UNPAIRED
+        );
         let info = state
             .begin_pairing("Living Room TV", "192.168.1.40")
             .unwrap();

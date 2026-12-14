@@ -109,7 +109,7 @@ pub fn handle(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Respons
         return Response::error(route, &HttpError::Unauthorized);
     }
     let result = match route {
-        Route::ServerInfo => server_info(state),
+        Route::ServerInfo => server_info(state, peer),
         Route::AppList => app_list(state),
         Route::ServerCertificate => server_certificate(state),
         Route::Pair => pair(state, request, peer),
@@ -143,8 +143,17 @@ const fn route_placeholder() -> Route {
     Route::ServerInfo
 }
 
-fn server_info(state: &DaemonState) -> Result<Response, HttpError> {
-    let info = state.server_info();
+fn server_info(state: &DaemonState, peer: Peer<'_>) -> Result<Response, HttpError> {
+    // Sunshine's rule, and what Moonlight expects: a client is only "paired"
+    // once it has presented a certificate the host trusts. On the plaintext
+    // discovery port no certificate is presented at all, so the answer is
+    // always 0 there and a new client is offered the PIN exchange.
+    let pair_status = if state.is_trusted(peer.fingerprint) {
+        gs_proto::PAIR_STATUS_PAIRED
+    } else {
+        gs_proto::PAIR_STATUS_UNPAIRED
+    };
+    let info = state.server_info(pair_status);
     Ok(xml_response(gs_proto::wire::server_info(&info)))
 }
 
@@ -647,6 +656,28 @@ mod tests {
         assert_eq!(doc.child_text("hostname"), Some("host"));
         assert_eq!(doc.child_text("PairStatus"), Some("0"));
         assert_eq!(doc.child_text("HttpsPort"), Some("47984"));
+    }
+
+    #[test]
+    fn pair_status_is_per_client_not_per_host() {
+        // One paired client must not make the host look paired to everyone:
+        // Moonlight then skips the PIN exchange and every HTTPS request it
+        // makes afterwards fails for the lack of a trusted certificate.
+        let (_dir, state, _trust) = state_with_trust();
+
+        let response = handle(
+            &state,
+            &request("GET", "/serverinfo", ""),
+            peer("10.0.0.3"),
+        );
+        let text = String::from_utf8(response.body).unwrap();
+        let doc = Element::parse(&text).unwrap();
+        assert_eq!(doc.child_text("PairStatus"), Some("0"));
+
+        let response = handle(&state, &request("GET", "/serverinfo", ""), trusted_peer());
+        let text = String::from_utf8(response.body).unwrap();
+        let doc = Element::parse(&text).unwrap();
+        assert_eq!(doc.child_text("PairStatus"), Some("1"));
     }
 
     #[test]
