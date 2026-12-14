@@ -43,10 +43,11 @@ use gs_rtsp::message::parse_request;
 use gs_rtsp::sdp::VideoSdp;
 use gs_rtsp::{Method, Response, RtspError as MessageError};
 use gs_stream::{
-    AudioPacketizer, ControlAction, ControlChannel, ControlCodec, ControlFrame, ControlKind,
-    EncodedFrame, Pacer, TimestampOrder, TimestampTracker, VideoPacketizer, timestamp_48k,
-    timestamp_90k,
+    AudioPacketizer, ControlKey, ControlKind, ControlMessage, EncodedFrame, Pacer, TimestampOrder,
+    TimestampTracker, VideoPacketizer, timestamp_48k, timestamp_90k,
 };
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use rusty_enet::{Event, Host, HostSettings};
 
 use crate::ipc::IpcHub;
 use crate::session::SessionManager;
@@ -282,106 +283,104 @@ fn accept_loop(
 
 /// Serve the GameStream control channel.
 ///
-/// The opcode table is provisional (see `gs_stream::control`), so an
-/// unrecognised packet is discarded rather than treated as a protocol error:
-/// a newer client must not be able to wedge the host.
+/// The channel is ENet over UDP, and every application message on it is
+/// AES-GCM encrypted with the `rikey` from `/launch`. An unrecognised message
+/// is discarded rather than treated as a protocol error: a newer client must
+/// not be able to wedge the host.
 fn control_loop(
     socket: UdpSocket,
     sessions: Arc<SessionManager>,
     shutdown: Arc<AtomicBool>,
     connection: Arc<Mutex<Connection>>,
 ) {
-    let mut codec = ControlCodec::new();
-    let mut channel = ControlChannel::new(
-        monotonic_now(),
-        Duration::from_secs(5),
-        Duration::from_secs(15),
-    );
-    let mut last_client: Option<SocketAddr> = None;
-    let mut buffer = [0u8; 2048];
+    let mut host = match Host::new(socket, HostSettings::default()) {
+        Ok(host) => host,
+        Err(error) => {
+            tracing::warn!(?error, "control channel could not start");
+            return;
+        }
+    };
     while !shutdown.load(Ordering::SeqCst) {
-        match socket.recv_from(&mut buffer) {
-            Ok((read, source)) => {
-                last_client = Some(source);
-                codec.push(&buffer[..read]);
-                loop {
-                    let frame = match codec.next_frame() {
-                        Ok(Some(frame)) => frame,
-                        Ok(None) => break,
-                        Err(error) => {
-                            tracing::warn!(%error, "control frame rejected");
-                            break;
-                        }
-                    };
-                    match channel.on_frame(&frame, monotonic_now()) {
-                        ControlAction::ReplyPing(payload) => {
-                            let reply = ControlFrame::new(ControlKind::Ping, payload);
-                            let _ = socket.send_to(&reply.encode(), source);
-                        }
-                        ControlAction::Terminate(reason) => {
-                            tracing::info!(%reason, "control channel asked to end the session");
-                            let _ = sessions.cancel();
-                            connection
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .reset();
-                            // The client is gone; start a fresh liveness window
-                            // for the next session instead of pinging the old
-                            // address.
-                            last_client = None;
-                            channel = ControlChannel::new(
-                                monotonic_now(),
-                                Duration::from_secs(5),
-                                Duration::from_secs(15),
-                            );
-                        }
-                        ControlAction::RequestIdr => {
-                            tracing::debug!("client requested an IDR; encoder hand-off is pending");
-                        }
-                        ControlAction::DiscardInput
-                        | ControlAction::None
-                        | ControlAction::SendPing => {}
-                    }
+        loop {
+            match host.service() {
+                Ok(Some(event)) => handle_control_event(event, &sessions, &connection),
+                Ok(None) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    tracing::warn!(%error, "control channel failed");
+                    break;
                 }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => {
-                tracing::warn!(%error, "control channel read failed");
-                break;
             }
         }
-        match channel.poll(monotonic_now()) {
-            ControlAction::SendPing => {
-                if let Some(client) = last_client {
-                    let ping = ControlFrame::new(ControlKind::Ping, Vec::new());
-                    let _ = socket.send_to(&ping.encode(), client);
-                }
-            }
-            ControlAction::Terminate(reason) => {
-                // Idle daemons have no client and must not let the liveness
-                // timer kill the listener: only a live session is cancelled,
-                // and the channel is reset for the next one.
-                if sessions.is_streaming() {
-                    tracing::info!(%reason, "control channel timed out");
-                    let _ = sessions.cancel();
-                    connection
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .reset();
-                }
-                last_client = None;
-                channel = ControlChannel::new(
-                    monotonic_now(),
-                    Duration::from_secs(5),
-                    Duration::from_secs(15),
-                );
-            }
-            _ => {}
+        host.flush();
+        // Wait for the next datagram (or the shutdown flag) instead of
+        // spinning; the ENet socket is non-blocking.
+        let mut fds = [PollFd::new(host.socket().as_fd(), PollFlags::POLLIN)];
+        let _ = poll(&mut fds, PollTimeout::from(20u16));
+    }
+}
+
+fn handle_control_event(
+    event: Event<'_, UdpSocket>,
+    sessions: &SessionManager,
+    connection: &Mutex<Connection>,
+) {
+    match event {
+        Event::Connect { peer, data } => {
+            tracing::debug!(connect_data = data, "control channel connected");
+            // Match the client's own patience: a silent peer is gone.
+            peer.set_timeout(2, 10_000, 10_000);
         }
+        Event::Disconnect { data, .. } => {
+            tracing::info!(data, "control channel disconnected");
+            // The client may be reconnecting: keep the output for the grace
+            // window instead of tearing the session down immediately.
+            if sessions.is_streaming() {
+                sessions.mark_disconnected(Instant::now());
+                connection
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reset();
+            }
+        }
+        Event::Receive { packet, .. } => {
+            let key = sessions
+                .active()
+                .and_then(|active| active.rikey)
+                .and_then(|key| ControlKey::from_bytes(key.as_bytes()).ok());
+            let Some(key) = key else {
+                tracing::warn!("control message arrived without a launch key");
+                return;
+            };
+            match key.decrypt(packet.data()) {
+                Ok(Some(message)) => handle_control_message(&message, sessions, connection),
+                Ok(None) => tracing::debug!("control envelope not supported"),
+                Err(error) => tracing::warn!(%error, "control message rejected"),
+            }
+        }
+    }
+}
+
+fn handle_control_message(
+    message: &ControlMessage,
+    sessions: &SessionManager,
+    connection: &Mutex<Connection>,
+) {
+    match message.kind() {
+        ControlKind::Ping => tracing::debug!("control ping"),
+        ControlKind::LossStats => {}
+        ControlKind::RequestIdr => {
+            tracing::debug!("client requested an IDR; encoder hand-off is pending");
+        }
+        ControlKind::Termination => {
+            tracing::info!("control channel asked to end the session");
+            let _ = sessions.cancel();
+            connection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reset();
+        }
+        ControlKind::Input | ControlKind::Unknown(_) => {}
     }
 }
 
@@ -710,6 +709,7 @@ fn play_with(
             }
         }
     }
+    connection.sessions.mark_played();
     let mut response = Response::ok();
     response.headers.insert("Session", "1");
     wrap(response)
@@ -1380,24 +1380,29 @@ mod tests {
     }
 
     #[test]
-    fn a_control_ping_is_echoed_on_the_bound_udp_port() {
+    fn a_control_client_completes_the_enet_handshake() {
         let sessions = Arc::new(SessionManager::with_outputs(
             Arc::new(CountingOutputs::default()),
             IpcHub::new(),
         ));
         let server = RtspServer::bind(Ipv4Addr::LOCALHOST, 0, 0, sessions, IpcHub::new()).unwrap();
         let control = server.control_address().unwrap();
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let frame = ControlFrame::new(ControlKind::Ping, vec![1, 2, 3]).encode();
-        client.send_to(&frame, control).unwrap();
-        let mut buffer = [0u8; 64];
-        let (read, _) = client.recv_from(&mut buffer).unwrap();
-        let (reply, _) = ControlFrame::decode(&buffer[..read]).unwrap().unwrap();
-        assert_eq!(reply.kind(), ControlKind::Ping);
-        assert_eq!(reply.payload, vec![1, 2, 3]);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client = Host::new(socket, HostSettings::default()).unwrap();
+        client.connect(control, 2, 0).unwrap();
+        let mut connected = false;
+        for _ in 0..100 {
+            while let Some(event) = client.service().unwrap() {
+                if matches!(event, Event::Connect { .. }) {
+                    connected = true;
+                }
+            }
+            if connected {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(connected, "the ENet connect handshake never completed");
     }
 
     #[test]

@@ -21,6 +21,7 @@ use gs_proto::xml::Element;
 
 use crate::request::Request;
 use crate::route::Route;
+use crate::session::SessionError;
 use crate::state::{DaemonState, HttpError};
 use crate::xml;
 
@@ -450,7 +451,19 @@ fn launch(state: &DaemonState, request: &Request) -> Result<Response, HttpError>
     state
         .events()
         .session_request(params.mode.as_deref().unwrap_or("default"), app_id);
-    state.sessions().launch(&params)?;
+    // A previous attempt that never reached PLAY (or whose client already
+    // dropped) is not a stream: a retrying client replaces it instead of
+    // getting "host is already streaming" forever.
+    match state.sessions().launch(&params) {
+        Ok(_) => {}
+        Err(SessionError::Busy(_))
+            if !state.sessions().has_played() || state.sessions().is_disconnected() =>
+        {
+            let _ = state.sessions().cancel();
+            state.sessions().launch(&params)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     Ok(xml_response(gs_proto::wire::launch_response(
         &LaunchResponse::new(
             &state.config().local_ip.to_string(),

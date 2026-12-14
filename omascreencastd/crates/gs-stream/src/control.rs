@@ -1,12 +1,23 @@
 //! The GameStream control channel (M3-T8).
 //!
-//! # Provisional wire format
+//! # Wire format
 //!
-//! The framing is the documented GameStream shape: a 4-byte big-endian header
-//! of `opcode: u16` followed by `payload length: u16`, then the payload. The
-//! **opcode values** are provisional: they are a capture fact that M0-T5 has
-//! not pinned yet. They are declared in one place ([`opcode`]) and fixed by
-//! tests, so a trace corrects this module and nothing else.
+//! The control channel runs over ENet (reliable UDP) and every application
+//! message is AES-GCM encrypted with the `rikey` from `/launch`, using
+//! Nvidia's legacy 16-byte IV (`iv[0] = sequence` truncated to one byte). The
+//! encrypted packet is
+//!
+//! ```text
+//! encryptedHeaderType: u16 LE (0x0001)
+//! length:              u16 LE (sequence + tag + plaintext)
+//! sequence:            u32 LE
+//! tag:                 16 bytes
+//! ciphertext:          AES-128-GCM of the plaintext below
+//! ```
+//!
+//! and the plaintext is a little-endian header `opcode: u16` followed by
+//! `payload length: u16`, then the payload. [`ControlKey`] performs that
+//! decryption; the opcode table below is the one Moonlight and Sunshine use.
 //!
 //! # What the host does with the channel
 //!
@@ -18,8 +29,20 @@
 
 use std::time::Duration;
 
+use openssl::symm::{Cipher, decrypt_aead};
+
 /// Length of the control-channel header.
 pub const CONTROL_HEADER_LEN: usize = 4;
+
+/// Length of the AES-128 key the control channel uses.
+pub const CONTROL_KEY_LEN: usize = 16;
+
+/// Length of the AES-GCM authentication tag.
+pub const CONTROL_TAG_LEN: usize = 16;
+
+/// Length of the encrypted envelope header: type (u16 LE), length (u16 LE)
+/// and sequence (u32 LE).
+const ENCRYPTED_HEADER_LEN: usize = 8;
 
 /// Largest payload accepted from a client.
 ///
@@ -27,7 +50,8 @@ pub const CONTROL_HEADER_LEN: usize = 4;
 /// field from making the host buffer gigabytes.
 pub const MAX_CONTROL_PAYLOAD: usize = 16 * 1024;
 
-/// Provisional opcode values, pending the M0-T5 capture.
+/// Control opcodes, matching Moonlight's `ControlStream.c` and Sunshine's
+/// `packetTypes` table.
 pub mod opcode {
     /// Keep-alive from the client.
     pub const PING: u16 = 0x0200;
@@ -36,9 +60,9 @@ pub mod opcode {
     /// The client asks for a keyframe.
     pub const REQUEST_IDR: u16 = 0x0302;
     /// The client ends the session.
-    pub const TERMINATION: u16 = 0x0100;
+    pub const TERMINATION: u16 = 0x0109;
     /// Any input-bearing packet (keyboard, mouse, gamepad, touch).
-    pub const INPUT: u16 = 0x0007;
+    pub const INPUT: u16 = 0x0206;
 }
 
 /// What a control opcode means to the host.
@@ -86,6 +110,20 @@ pub enum ControlError {
     /// The length field exceeds [`MAX_CONTROL_PAYLOAD`].
     #[error("control payload of {0} bytes exceeds the {MAX_CONTROL_PAYLOAD}-byte limit")]
     Oversized(usize),
+    /// The AES key was not [`CONTROL_KEY_LEN`] bytes.
+    #[error("the control key must be {CONTROL_KEY_LEN} bytes, got {0}")]
+    KeyLength(usize),
+    /// The key was not valid hexadecimal.
+    #[error("the control key is not valid hexadecimal")]
+    KeyHex,
+    /// The packet was shorter than its header and tag, or its length field
+    /// disagreed with the bytes received.
+    #[error("control packet is truncated")]
+    Truncated,
+    /// The GCM tag did not verify: the key is wrong or the packet was
+    /// tampered with.
+    #[error("control packet authentication failed")]
+    Authentication,
 }
 
 /// One control-channel message.
@@ -118,10 +156,10 @@ impl ControlFrame {
         ControlKind::from_opcode(self.opcode)
     }
 
-    /// Append the wire form to `out`.
+    /// Append the wire form (little-endian, as Moonlight sends it) to `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.opcode.to_be_bytes());
-        out.extend_from_slice(&(self.payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.opcode.to_le_bytes());
+        out.extend_from_slice(&(self.payload.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.payload);
     }
 
@@ -145,8 +183,8 @@ impl ControlFrame {
         if buf.len() < CONTROL_HEADER_LEN {
             return Ok(None);
         }
-        let opcode = u16::from_be_bytes([buf[0], buf[1]]);
-        let length = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+        let opcode = u16::from_le_bytes([buf[0], buf[1]]);
+        let length = usize::from(u16::from_le_bytes([buf[2], buf[3]]));
         if length > MAX_CONTROL_PAYLOAD {
             return Err(ControlError::Oversized(length));
         }
@@ -159,6 +197,133 @@ impl ControlFrame {
             CONTROL_HEADER_LEN + length,
         )))
     }
+}
+
+/// AES-128-GCM key for the control channel, from `/launch`'s `rikey`.
+///
+/// The key is never printed: [`Debug`] redacts it so a log line cannot leak it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ControlKey {
+    key: [u8; CONTROL_KEY_LEN],
+}
+
+impl ControlKey {
+    /// Build a key from raw bytes, which must be exactly
+    /// [`CONTROL_KEY_LEN`] long.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError::KeyLength`] when the slice is the wrong size.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ControlError> {
+        let key: [u8; CONTROL_KEY_LEN] = bytes
+            .try_into()
+            .map_err(|_| ControlError::KeyLength(bytes.len()))?;
+        Ok(Self { key })
+    }
+
+    /// Build a key from the hexadecimal `rikey` string.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError::KeyHex`] when the string is not hexadecimal, or
+    /// [`ControlError::KeyLength`] when it does not decode to
+    /// [`CONTROL_KEY_LEN`] bytes.
+    pub fn from_hex(hex: &str) -> Result<Self, ControlError> {
+        Self::from_bytes(&decode_hex(hex).ok_or(ControlError::KeyHex)?)
+    }
+
+    /// Decrypt one ENet payload from the client.
+    ///
+    /// Returns `Ok(None)` for an envelope this build does not speak (a jumbo
+    /// packet, or one without the Nvidia encrypted-header type).
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError::Truncated`] when the packet disagrees with its own
+    /// length field, and [`ControlError::Authentication`] when the tag does
+    /// not verify.
+    pub fn decrypt(&self, packet: &[u8]) -> Result<Option<ControlMessage>, ControlError> {
+        if packet.len() < ENCRYPTED_HEADER_LEN + CONTROL_TAG_LEN {
+            return Err(ControlError::Truncated);
+        }
+        let header_type = u16::from_le_bytes([packet[0], packet[1]]);
+        // 0x0002 is the jumbo envelope, which needs SS_ENC_CONTROL_V2; this
+        // host never advertises it.
+        if header_type != 0x0001 {
+            return Ok(None);
+        }
+        let length = usize::from(u16::from_le_bytes([packet[2], packet[3]]));
+        let sequence = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        let tag = &packet[ENCRYPTED_HEADER_LEN..ENCRYPTED_HEADER_LEN + CONTROL_TAG_LEN];
+        let ciphertext = &packet[ENCRYPTED_HEADER_LEN + CONTROL_TAG_LEN..];
+        let plaintext_len = length
+            .checked_sub(4 + CONTROL_TAG_LEN)
+            .ok_or(ControlError::Truncated)?;
+        if ciphertext.len() < plaintext_len {
+            return Err(ControlError::Truncated);
+        }
+        // Nvidia's legacy IV: 16 bytes, only the low byte of the sequence.
+        let mut iv = [0u8; 16];
+        iv[0] = sequence as u8;
+        let plaintext = decrypt_aead(
+            Cipher::aes_128_gcm(),
+            &self.key,
+            Some(&iv),
+            &[],
+            &ciphertext[..plaintext_len],
+            tag,
+        )
+        .map_err(|_| ControlError::Authentication)?;
+        if plaintext.len() < CONTROL_HEADER_LEN {
+            return Err(ControlError::Truncated);
+        }
+        let opcode = u16::from_le_bytes([plaintext[0], plaintext[1]]);
+        let payload_len = usize::from(u16::from_le_bytes([plaintext[2], plaintext[3]]));
+        let payload = plaintext
+            .get(CONTROL_HEADER_LEN..CONTROL_HEADER_LEN + payload_len)
+            .ok_or(ControlError::Truncated)?;
+        Ok(Some(ControlMessage {
+            opcode,
+            payload: payload.to_vec(),
+        }))
+    }
+}
+
+impl std::fmt::Debug for ControlKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlKey(<redacted>)")
+    }
+}
+
+/// A decrypted control message: the application opcode and its payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlMessage {
+    /// Application opcode (see [`opcode`]).
+    pub opcode: u16,
+    /// Opaque payload.
+    pub payload: Vec<u8>,
+}
+
+impl ControlMessage {
+    /// What this message means to the host.
+    #[must_use]
+    pub fn kind(&self) -> ControlKind {
+        ControlKind::from_opcode(self.opcode)
+    }
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out.push(((high << 4) | low) as u8);
+    }
+    Some(out)
 }
 
 /// A buffering decoder for a byte stream that arrives in arbitrary chunks.
@@ -358,6 +523,63 @@ mod tests {
             channel.on_frame(&ControlFrame::new(ControlKind::Input, vec![1]), now),
             ControlAction::DiscardInput
         );
+    }
+
+    /// Build the encrypted envelope Moonlight sends for `plaintext`.
+    fn envelope(key: &ControlKey, sequence: u32, plaintext: &[u8]) -> Vec<u8> {
+        use openssl::symm::{Cipher, encrypt_aead};
+
+        let mut iv = [0u8; 16];
+        iv[0] = sequence as u8;
+        let mut tag = [0u8; CONTROL_TAG_LEN];
+        let ciphertext = encrypt_aead(
+            Cipher::aes_128_gcm(),
+            &key.key,
+            Some(&iv),
+            &[],
+            plaintext,
+            &mut tag,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(
+            &u16::try_from(4 + CONTROL_TAG_LEN + ciphertext.len())
+                .unwrap()
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(&sequence.to_le_bytes());
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&ciphertext);
+        out
+    }
+
+    #[test]
+    fn an_encrypted_control_message_is_decrypted() {
+        let key = ControlKey::from_bytes(&[0x42; CONTROL_KEY_LEN]).unwrap();
+        // opcode 0x0200 (ping) and a 3-byte payload, little-endian.
+        let plaintext = [0x00, 0x02, 0x03, 0x00, 0xAA, 0xBB, 0xCC];
+        let packet = envelope(&key, 7, &plaintext);
+        let message = key.decrypt(&packet).unwrap().unwrap();
+        assert_eq!(message.opcode, opcode::PING);
+        assert_eq!(message.kind(), ControlKind::Ping);
+        assert_eq!(message.payload, vec![0xAA, 0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn a_wrong_key_fails_authentication() {
+        let key = ControlKey::from_bytes(&[0x42; CONTROL_KEY_LEN]).unwrap();
+        let wrong = ControlKey::from_bytes(&[0x43; CONTROL_KEY_LEN]).unwrap();
+        let packet = envelope(&key, 1, &[0x00, 0x02, 0x00, 0x00]);
+        assert_eq!(wrong.decrypt(&packet), Err(ControlError::Authentication));
+    }
+
+    #[test]
+    fn a_jumbo_or_unknown_envelope_is_skipped() {
+        let key = ControlKey::from_bytes(&[0x42; CONTROL_KEY_LEN]).unwrap();
+        let mut packet = vec![2, 0];
+        packet.extend_from_slice(&[0u8; 32]);
+        assert_eq!(key.decrypt(&packet), Ok(None));
     }
 
     #[test]
