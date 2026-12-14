@@ -109,8 +109,8 @@ pub fn app_list(list: &AppList) -> Element {
 #[must_use]
 pub fn launch_response(response: &LaunchResponse) -> Element {
     envelope(STATUS_OK)
-        .child(text("Gamesession", &response.gamesession))
-        .child(text("SessionUrl0", &response.session_url0))
+        .child(text("gamesession", &response.gamesession))
+        .child(text("sessionUrl0", &response.session_url0))
 }
 
 /// Render a pairing acknowledgement carrying the `paired` flag.
@@ -176,7 +176,7 @@ mod tests {
         let xml = launch_response(&LaunchResponse::new("192.168.1.9", 48_010))
             .to_xml()
             .unwrap();
-        assert!(xml.contains("<Gamesession>1</Gamesession>"));
-        assert!(xml.contains("<SessionUrl0>rtsp://192.168.1.9:48010</SessionUrl0>"));
+        assert!(xml.contains("<gamesession>1</gamesession>"));
+        assert!(xml.contains("<sessionUrl0>rtsp://192.168.1.9:48010</sessionUrl0>"));
     }
 }

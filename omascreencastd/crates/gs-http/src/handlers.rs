@@ -930,9 +930,9 @@ mod tests {
         assert_eq!(response.status, 200);
         let text = String::from_utf8(response.body).unwrap();
         let doc = Element::parse(&text).unwrap();
-        assert_eq!(doc.child_text("Gamesession"), Some("1"));
+        assert_eq!(doc.child_text("gamesession"), Some("1"));
         assert_eq!(
-            doc.child_text("SessionUrl0"),
+            doc.child_text("sessionUrl0"),
             Some("rtsp://192.168.1.2:48010")
         );
     }

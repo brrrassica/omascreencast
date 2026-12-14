@@ -160,10 +160,13 @@ impl App {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchResponse {
     /// Session id as a string; `"1"` is a single-session host.
-    #[serde(rename = "Gamesession")]
+    ///
+    /// Lowercase on the wire: Moonlight looks up the exact tag
+    /// `gamesession`, and an uppercase `Gamesession` reads as missing.
+    #[serde(rename = "gamesession")]
     pub gamesession: String,
     /// RTSP URL the client should `DESCRIBE` next.
-    #[serde(rename = "SessionUrl0")]
+    #[serde(rename = "sessionUrl0")]
     pub session_url0: String,
 }
 
@@ -319,8 +322,8 @@ mod tests {
     fn launch_response_points_at_the_rtsp_port() {
         let response = LaunchResponse::new("192.168.1.9", 48010);
         let json = serde_json::to_value(&response).unwrap();
-        assert_eq!(json["Gamesession"], "1");
-        assert_eq!(json["SessionUrl0"], "rtsp://192.168.1.9:48010");
+        assert_eq!(json["gamesession"], "1");
+        assert_eq!(json["sessionUrl0"], "rtsp://192.168.1.9:48010");
     }
 
     #[test]
