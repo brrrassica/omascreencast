@@ -289,6 +289,16 @@ Panel {
     else service.sendCastRemote(button.cast)
   }
 
+  // Diagnostic used by `omarchy-shell shell call` while checking that the
+  // shell injected the shared service into this panel instance.
+  function debugState() {
+    return JSON.stringify({
+      service: service !== null,
+      daemonConnected: gsDaemonConnected,
+      pairingRequests: gsPairingRequests.length,
+    })
+  }
+
   function submitPairingCode() {
     if (!service) return
     service.submitPairingCode(pairingCodeField.text)
