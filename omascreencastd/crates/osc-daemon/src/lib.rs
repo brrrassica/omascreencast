@@ -211,6 +211,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             Ipv4Addr::new(192, 168, 1, 2),
             47984,
+            47989,
             48010,
         );
         let state = DaemonState::new(

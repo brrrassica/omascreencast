@@ -91,6 +91,7 @@ impl ServerSpec {
                 .and_then(|ip| ip.parse().ok())
                 .unwrap_or(Ipv4Addr::LOCALHOST),
             self.https_port.unwrap_or(47984),
+            47989,
             self.rtsp_port.unwrap_or(48010),
         )
     }
@@ -517,6 +518,7 @@ mod tests {
             "00:11:22:33:44:55",
             Ipv4Addr::LOCALHOST,
             47984,
+            47989,
             48010,
         );
         let state = DaemonState::new(

@@ -521,6 +521,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             Ipv4Addr::new(192, 168, 1, 2),
             47984,
+            47989,
             48010,
         );
         let mut trust = TrustStore::empty();
@@ -546,6 +547,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             Ipv4Addr::new(192, 168, 1, 2),
             47984,
+            47989,
             48010,
         );
         let state = DaemonState::new(
@@ -629,7 +631,20 @@ mod tests {
         );
         assert_eq!(response.status, 200);
         let body = String::from_utf8(response.body).unwrap();
-        assert!(body.contains("BEGIN CERTIFICATE"));
+        let doc = Element::parse(&body).unwrap();
+        assert_eq!(
+            doc.attributes
+                .first()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(("status_code", "200"))
+        );
+        assert_eq!(doc.child_text("paired"), Some("1"));
+        let cert = crate::xml::hex_decode(doc.child_text("plaincert").unwrap()).unwrap();
+        assert!(
+            String::from_utf8(cert)
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
     }
 
     #[test]

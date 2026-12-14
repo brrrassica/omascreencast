@@ -37,7 +37,9 @@ pub struct ServerInfo {
     /// HTTPS control port the client should use for subsequent requests.
     #[serde(rename = "HttpsPort")]
     pub https_port: u16,
-    /// External port; identical to [`Self::https_port`] on a LAN.
+    /// External port a remote client should use for the plaintext HTTP
+    /// service (Sunshine's extension for a WAN port mapping). On a LAN it is
+    /// the HTTP discovery port, not [`Self::https_port`].
     #[serde(rename = "ExternalPort")]
     pub external_port: u16,
     /// Host MAC address, lowercase colon-separated.
@@ -65,6 +67,9 @@ pub struct ServerInfo {
 
 impl ServerInfo {
     /// Build a `/serverinfo` payload for an idle host.
+    // The arguments are the wire fields themselves; grouping them into a
+    // struct would only move the same list somewhere else.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn idle(
         hostname: impl Into<String>,
@@ -72,6 +77,7 @@ impl ServerInfo {
         mac: impl Into<String>,
         local_ip: impl Into<String>,
         https_port: u16,
+        http_port: u16,
         rtsp_port: u16,
         pair_status: u8,
     ) -> Self {
@@ -82,7 +88,7 @@ impl ServerInfo {
             gfe_version: crate::SERVER_FEATURE_VERSION.to_owned(),
             uniqueid: uniqueid.into(),
             https_port,
-            external_port: https_port,
+            external_port: http_port,
             mac: mac.into(),
             session_url0: format!("rtsp://{local_ip}:{rtsp_port}"),
             local_ip,
@@ -261,6 +267,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             "10.0.0.5",
             47984,
+            47989,
             48010,
             1,
         );
@@ -288,7 +295,7 @@ mod tests {
 
     #[test]
     fn serverinfo_round_trips() {
-        let info = ServerInfo::idle("host", "u", "m", "1.2.3.4", 1, 2, 0);
+        let info = ServerInfo::idle("host", "u", "m", "1.2.3.4", 1, 2, 3, 0);
         let text = serde_json::to_string(&info).unwrap();
         assert_eq!(serde_json::from_str::<ServerInfo>(&text).unwrap(), info);
     }

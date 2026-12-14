@@ -40,6 +40,7 @@ impl Harness {
             "00:11:22:33:44:55",
             Ipv4Addr::new(127, 0, 0, 1),
             47984,
+            47989,
             48010,
         );
         let state = DaemonState::new(
@@ -134,8 +135,13 @@ fn getservercert_returns_the_pem_that_matches_the_identity() {
     let (status, body) = harness.request("GET", "/getservercert", None);
     assert_eq!(status, 200);
     let expected = String::from_utf8(harness.identity.certificate_pem().to_vec()).unwrap();
+    let expected_hex: String = expected
+        .trim()
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     assert!(
-        body.contains(expected.trim()),
+        body.contains(&expected_hex),
         "served certificate should be byte-identical to the identity certificate"
     );
 }

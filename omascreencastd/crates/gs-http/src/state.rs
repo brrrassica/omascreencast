@@ -101,6 +101,8 @@ pub struct ServerConfig {
     pub local_ip: Ipv4Addr,
     /// HTTPS port the client should use.
     pub https_port: u16,
+    /// Plaintext HTTP discovery port, advertised as `ExternalPort`.
+    pub http_port: u16,
     /// RTSP port advertised in `SessionUrl0`.
     pub rtsp_port: u16,
 }
@@ -114,6 +116,7 @@ impl ServerConfig {
         mac: impl Into<String>,
         local_ip: Ipv4Addr,
         https_port: u16,
+        http_port: u16,
         rtsp_port: u16,
     ) -> Self {
         Self {
@@ -122,6 +125,7 @@ impl ServerConfig {
             mac: mac.into(),
             local_ip,
             https_port,
+            http_port,
             rtsp_port,
         }
     }
@@ -362,6 +366,7 @@ impl DaemonState {
             &config.mac,
             config.local_ip.to_string(),
             config.https_port,
+            config.http_port,
             config.rtsp_port,
             pair_status,
         )
@@ -678,6 +683,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             Ipv4Addr::new(192, 168, 1, 2),
             47984,
+            47989,
             48010,
         );
         let state = DaemonState::new(identity, paths, config, sink, TrustStore::empty());

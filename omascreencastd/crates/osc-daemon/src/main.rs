@@ -190,6 +190,7 @@ fn serve(
         mac,
         local_ip,
         https_port,
+        http_port,
         rtsp_port,
     );
     // M6-T1/T4: converge any record a crash left behind before a new session
