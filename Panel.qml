@@ -22,8 +22,30 @@ Panel {
   ipcTarget: "omascreencast"
   manageIpc: false
 
-  // Injected by the shell; null only if the service entry failed to load.
+  // The shared service singleton. The shell injects `service` only into
+  // panel/overlay/menu plugins; a bar widget is handed a bar facade instead,
+  // so resolve it through `bar.shell` (scoped to this plugin's own id). It is
+  // a plain property refreshed by resolveService() because serviceFor() is a
+  // function, not a bindable property.
   property var service: null
+
+  function resolveService() {
+    if (service) return
+    if (!bar || !bar.shell) return
+    var resolved = bar.shell.serviceFor("tech.alatcerdas.omascreencast")
+    if (resolved) service = resolved
+  }
+
+  onBarChanged: resolveService()
+  Component.onCompleted: resolveService()
+
+  // The service entry can still be loading when the bar builds this widget.
+  Timer {
+    interval: 500
+    repeat: true
+    running: root.service === null && root.bar !== null
+    onTriggered: root.resolveService()
+  }
 
   // Read from this widget's inline shell.json entry (see Ui/BarWidget.setting).
   readonly property string codec: setting("codec", "auto")
