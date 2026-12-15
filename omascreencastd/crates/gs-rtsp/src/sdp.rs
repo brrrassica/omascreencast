@@ -30,10 +30,12 @@ pub const OPUS_CLOCK_RATE: u32 = 48_000;
 
 /// `profile-level-id` advertised for H.264.
 ///
-/// `42e02a` is constrained-baseline (profile `0x42`, constraint flags `0xe0`)
-/// at level 4.2 (`0x2a`), which covers 1080p60. It is a hint: the encoder's own
-/// SPS in the bitstream is authoritative, and the client tolerates a mismatch.
-pub const H264_PROFILE_LEVEL_ID: &str = "42e02a";
+/// `640c2a` is High profile (`0x64`), constraint flags `0x0c`, level 4.2
+/// (`0x2a`): exactly the SPS that `h264_vaapi` emits for this pipeline. The
+/// client treats the in-band SPS as authoritative, but advertising a
+/// constrained-baseline value for a High-profile stream made some decoders
+/// reconfigure and ask for a fresh IDR.
+pub const H264_PROFILE_LEVEL_ID: &str = "640c2a";
 
 /// The `packetization-mode` advertised for H.264.
 ///
@@ -164,7 +166,7 @@ mod tests {
     fn sdp_advertises_packetization_mode_one() {
         let sdp = VideoSdp::new("host", mode()).to_sdp();
         assert!(sdp.contains("packetization-mode=1"));
-        assert!(sdp.contains("profile-level-id=42e02a"));
+        assert!(sdp.contains("profile-level-id=640c2a"));
     }
 
     #[test]

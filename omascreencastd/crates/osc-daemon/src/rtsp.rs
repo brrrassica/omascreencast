@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 
 use gs_capture::{Capture, WaylandShm};
 use gs_encode::{
-    Encoder, EncoderConfig, FfmpegChild, OggOpusDemuxer, PixelFormat, annexb::contains_idr,
-    default_vaapi_device,
+    Encoder, EncoderConfig, FfmpegChild, OggOpusDemuxer, PixelFormat,
+    annexb::{contains_idr, strip_filler_nals}, default_vaapi_device,
 };
 use gs_http::SessionController as _;
 use gs_proto::constants::{DEFAULT_AUDIO_PORT, DEFAULT_VIDEO_PORT};
@@ -933,7 +933,13 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
     }
     let mut output = EncoderOutput {
         pipeline: &pipeline,
-        pacer: Pacer::new(config.bitrate_kbps, 20, Duration::ZERO),
+        // A CBR encoder produces a whole GOP's worth of bits as one IDR burst
+        // (~1 MB at 25 Mbps with a 60-frame GOP). With a 20 ms bucket that
+        // burst trickles out over a third of a second: capture blocks and
+        // drops frames, the client's decoder starves, and the keyframe itself
+        // arrives late. Allow one second of bitrate so a keyframe leaves at
+        // link rate; the encoder's CBR still bounds the average.
+        pacer: Pacer::new(config.bitrate_kbps, 1_000, Duration::ZERO),
         packetizer: VideoPacketizer::new(VIDEO_SSRC, pipeline.mtu),
         start: Instant::now(),
         // Moonlight's video depacketizer starts at frame 1 and rejects frame 0.
@@ -1015,6 +1021,12 @@ struct EncoderOutput<'a> {
 
 impl EncoderOutput<'_> {
     fn send(&mut self, nal: &[u8]) {
+        // Drop VAAPI's CBR filler NALs. They precede the parameter sets in an
+        // IDR access unit, and Moonlight treats a leading filler NAL as picture
+        // data: the decode unit then starts without SPS/PPS and the client
+        // asks for a new IDR. Sunshine never sends filler data either.
+        let stripped = strip_filler_nals(nal);
+        let nal = stripped.as_slice();
         let captured_at = match self.pending.pop_front() {
             Some(captured_at) => {
                 self.last_captured_at = captured_at;
