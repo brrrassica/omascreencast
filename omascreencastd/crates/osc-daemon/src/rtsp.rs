@@ -76,6 +76,8 @@ struct Pipeline {
     video: Arc<UdpSocket>,
     client: Option<SocketAddr>,
     stop: Arc<AtomicBool>,
+    /// RTP packet ceiling the client asked for on SETUP.
+    mtu: usize,
     /// CLOCK_MONOTONIC at PLAY, shared with the audio thread so both RTP
     /// timelines have the same origin.
     session_start: Duration,
@@ -400,6 +402,8 @@ struct Connection {
     bind: Ipv4Addr,
     /// UDP port of the control channel, reported to `SETUP streamid=2`.
     control_port: u16,
+    /// RTP packet ceiling, lowered to what the client asked for on SETUP.
+    video_mtu: usize,
     stop_capture: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
 }
@@ -417,6 +421,7 @@ impl Connection {
             peer: None,
             bind: Ipv4Addr::UNSPECIFIED,
             control_port: gs_proto::DEFAULT_CONTROL_PORT,
+            video_mtu: RTP_MTU,
             stop_capture: Arc::new(AtomicBool::new(false)),
             capture_thread: None,
         }
@@ -432,6 +437,7 @@ impl Connection {
         self.audio_socket = None;
         self.client_video_addr = None;
         self.client_audio_addr = None;
+        self.video_mtu = RTP_MTU;
     }
 
     fn stop_capture(&mut self) {
@@ -611,6 +617,12 @@ fn setup(
         .as_ref()
         .and_then(|socket| socket.local_addr().ok())
         .map_or(0, |address| address.port());
+    if !is_audio && let Some(size) = parse_packet_size(&request.body) {
+        // The client's receive buffer is exactly this size; a larger RTP
+        // packet would be truncated and the frame discarded as corrupt.
+        connection.video_mtu = size.clamp(200, RTP_MTU);
+        tracing::debug!(packet_size = size, using = connection.video_mtu, "client packet size");
+    }
     let client_port = parse_client_port(request.headers.get("transport"));
     if let (Some(peer), Some(client_port)) = (connection.peer, client_port.as_deref())
         && let Some(rtp_port) = parse_rtp_port(client_port)
@@ -622,6 +634,12 @@ fn setup(
             connection.client_video_addr = Some(address);
         }
     }
+    tracing::debug!(
+        audio = is_audio,
+        server_port = port,
+        client = ?if is_audio { connection.client_audio_addr } else { connection.client_video_addr },
+        "media SETUP"
+    );
     let mut transport = format!("RTP/AVP/UDP;unicast;server_port={port}");
     if let Some(client_port) = &client_port {
         transport.push_str(";client_port=");
@@ -670,6 +688,7 @@ fn play_with(
             video,
             client: connection.client_video_addr,
             stop: Arc::clone(&stop),
+            mtu: connection.video_mtu,
             session_start,
         };
         match spawn(pipeline) {
@@ -830,11 +849,12 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
     let mut output = EncoderOutput {
         pipeline: &pipeline,
         pacer: Pacer::new(config.bitrate_kbps, 20, Duration::ZERO),
-        packetizer: VideoPacketizer::new(VIDEO_SSRC, RTP_MTU),
+        packetizer: VideoPacketizer::new(VIDEO_SSRC, pipeline.mtu),
         start: Instant::now(),
         frame_index: 0,
         timestamps: TimestampTracker::default(),
         pending: std::collections::VecDeque::new(),
+        last_captured_at: Duration::ZERO,
     };
     let mut failed = false;
     while let Ok(frame) = receiver.recv() {
@@ -902,14 +922,20 @@ struct EncoderOutput<'a> {
     /// Capture time of each frame written but not yet turned into an access
     /// unit, so a buffered unit is stamped with the frame that produced it.
     pending: std::collections::VecDeque<Duration>,
+    /// Capture time of the last frame that produced an access unit, used for
+    /// the tail flushed after end of input.
+    last_captured_at: Duration,
 }
 
 impl EncoderOutput<'_> {
     fn send(&mut self, nal: &[u8]) {
-        let captured_at = self
-            .pending
-            .pop_front()
-            .unwrap_or_else(|| self.pending.back().copied().unwrap_or_default());
+        let captured_at = match self.pending.pop_front() {
+            Some(captured_at) => {
+                self.last_captured_at = captured_at;
+                captured_at
+            }
+            None => self.last_captured_at,
+        };
         // Stamp at capture: the timestamp comes from the frame that produced
         // this access unit, not from when it was read.
         let timestamp = timestamp_90k(captured_at.saturating_sub(self.pipeline.session_start));
@@ -930,6 +956,15 @@ impl EncoderOutput<'_> {
             },
             timestamp,
         );
+        if self.frame_index % 60 == 0 {
+            tracing::debug!(
+                frame = self.frame_index,
+                timestamp,
+                client = ?self.pipeline.client,
+                packets = packets.len(),
+                "video RTP"
+            );
+        }
         self.frame_index = self.frame_index.wrapping_add(1);
         for packet in packets {
             let delay = self.pacer.delay_for(packet.len(), self.start.elapsed());
@@ -1129,6 +1164,19 @@ fn parse_rtp_port(client_port: &str) -> Option<u16> {
     client_port.split('-').next()?.trim().parse().ok()
 }
 
+/// The client's `x-nv-video[0].packetSize` from the SETUP body, if sent.
+fn parse_packet_size(body: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(body).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("a=").unwrap_or(line);
+        if let Some(value) = line.strip_prefix("x-nv-video[0].packetSize:") {
+            return value.trim().parse().ok();
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1301,6 +1349,7 @@ mod tests {
             video: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
             client: None,
             stop,
+            mtu: RTP_MTU,
             session_start: Duration::ZERO,
         });
         match events.try_recv().unwrap() {
@@ -1403,6 +1452,20 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(connected, "the ENet connect handshake never completed");
+    }
+
+    #[test]
+    fn packet_size_is_read_from_the_setup_body() {
+        assert_eq!(
+            parse_packet_size(b"a=x-nv-video[0].packetSize:1024\r\n"),
+            Some(1024)
+        );
+        assert_eq!(parse_packet_size(b"x-nv-video[0].packetSize:500"), Some(500));
+        assert_eq!(
+            parse_packet_size(b"a=x-nv-audio.surround.numChannels:2"),
+            None
+        );
+        assert_eq!(parse_packet_size(b"a=x-nv-video[0].packetSize:nope"), None);
     }
 
     #[test]
