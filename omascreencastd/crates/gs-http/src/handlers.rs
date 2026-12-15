@@ -309,8 +309,9 @@ fn pair_server_challenge_response(
     hex: &str,
     address: &str,
 ) -> Result<Response, HttpError> {
-    let proof = xml::hex_decode(hex)
-        .map_err(|error| HttpError::BadRequest(format!("invalid server challenge response: {error}")))?;
+    let proof = xml::hex_decode(hex).map_err(|error| {
+        HttpError::BadRequest(format!("invalid server challenge response: {error}"))
+    })?;
     let Some(id) = state.session_for_address(address) else {
         return Err(HttpError::BadRequest(String::from("no pairing request")));
     };
@@ -678,11 +679,7 @@ mod tests {
         // makes afterwards fails for the lack of a trusted certificate.
         let (_dir, state, _trust) = state_with_trust();
 
-        let response = handle(
-            &state,
-            &request("GET", "/serverinfo", ""),
-            peer("10.0.0.3"),
-        );
+        let response = handle(&state, &request("GET", "/serverinfo", ""), peer("10.0.0.3"));
         let text = String::from_utf8(response.body).unwrap();
         let doc = Element::parse(&text).unwrap();
         assert_eq!(doc.child_text("PairStatus"), Some("0"));
@@ -800,8 +797,7 @@ mod tests {
         assert_eq!(reply.status, 200);
         let doc = Element::parse(&String::from_utf8(reply.body).unwrap()).unwrap();
         assert_eq!(doc.child_text("paired"), Some("1"));
-        let response =
-            xml::hex_decode(doc.child_text("challengeresponse").unwrap()).unwrap();
+        let response = xml::hex_decode(doc.child_text("challengeresponse").unwrap()).unwrap();
         let plaintext = crypto.decrypt(&key, &response).unwrap();
         let server_secret = &plaintext[32..48];
 
@@ -819,16 +815,13 @@ mod tests {
         assert_eq!(reply.status, 200);
         let doc = Element::parse(&String::from_utf8(reply.body).unwrap()).unwrap();
         assert_eq!(doc.child_text("paired"), Some("1"));
-        let pairing_secret =
-            xml::hex_decode(doc.child_text("pairingsecret").unwrap()).unwrap();
+        let pairing_secret = xml::hex_decode(doc.child_text("pairingsecret").unwrap()).unwrap();
         assert_eq!(&pairing_secret[..16], server_secret);
         assert!(pairing_secret.len() > 16, "the signature is appended");
 
-        let mut signer = openssl::sign::Signer::new(
-            openssl::hash::MessageDigest::sha256(),
-            client.key(),
-        )
-        .unwrap();
+        let mut signer =
+            openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), client.key())
+                .unwrap();
         signer.update(client_secret2).unwrap();
         let signature = signer.sign_to_vec().unwrap();
         let mut blob = client_secret2.to_vec();

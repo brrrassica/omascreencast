@@ -53,7 +53,12 @@ pub const FRAME_TYPE_IDR: u8 = 2;
 /// `latency_100us` is host processing latency in 1/10 ms units; zero is
 /// accepted when no backend reports it. `last_payload_len` only matters for
 /// codecs other than H.264/HEVC and can be zero there.
-pub fn video_frame_header(out: &mut Vec<u8>, is_idr: bool, latency_100us: u16, last_payload_len: u16) {
+pub fn video_frame_header(
+    out: &mut Vec<u8>,
+    is_idr: bool,
+    latency_100us: u16,
+    last_payload_len: u16,
+) {
     out.push(0x01); // short header
     out.extend_from_slice(&latency_100us.to_le_bytes());
     out.push(if is_idr { FRAME_TYPE_IDR } else { FRAME_TYPE_P });
@@ -322,10 +327,7 @@ impl VideoPacketizer {
         for (index, chunk) in chunks.into_iter().enumerate() {
             let is_last = index == last;
             let mut packet = Vec::with_capacity(
-                RTP_HEADER_LEN
-                    + VIDEO_RTP_RESERVED_LEN
-                    + GAMESTREAM_VIDEO_HEADER_LEN
-                    + chunk.len(),
+                RTP_HEADER_LEN + VIDEO_RTP_RESERVED_LEN + GAMESTREAM_VIDEO_HEADER_LEN + chunk.len(),
             );
             RtpHeader {
                 marker: is_last,
@@ -459,7 +461,10 @@ mod tests {
         );
         assert_eq!(packets.len(), 3);
         for (index, packet) in packets.iter().enumerate() {
-            assert_eq!(packet[0] & VIDEO_RTP_EXTENSION_FLAG, VIDEO_RTP_EXTENSION_FLAG);
+            assert_eq!(
+                packet[0] & VIDEO_RTP_EXTENSION_FLAG,
+                VIDEO_RTP_EXTENSION_FLAG
+            );
             let (header, offset) = RtpHeader::parse(packet).unwrap();
             assert_eq!(header.sequence, index as u16);
             assert_eq!(header.timestamp, 1000);
@@ -484,10 +489,7 @@ mod tests {
         }
         assert_eq!(
             packets[2].len(),
-            RTP_HEADER_LEN
-                + VIDEO_RTP_RESERVED_LEN
-                + GAMESTREAM_VIDEO_HEADER_LEN
-                + 6
+            RTP_HEADER_LEN + VIDEO_RTP_RESERVED_LEN + GAMESTREAM_VIDEO_HEADER_LEN + 6
         );
     }
 

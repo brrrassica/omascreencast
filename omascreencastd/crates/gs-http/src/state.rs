@@ -20,11 +20,10 @@ use std::time::SystemTime;
 
 use gs_crypto::{
     ClientInfo, GameStreamCrypto, Identity, IdentityPaths, PairedClient, PairingError,
-    PairingEvent, PairingManager, PairingPhase, TrustStore, TrustedClient,
-    certificate_fingerprint, now_epoch_seconds,
+    PairingEvent, PairingManager, PairingPhase, TrustStore, TrustedClient, certificate_fingerprint,
+    now_epoch_seconds,
 };
 use gs_proto::dto::ServerInfo;
-
 
 use crate::session::{NullSessions, SessionController};
 
@@ -526,9 +525,7 @@ impl DaemonState {
     /// phase.
     pub fn record_client_proof(&self, id: &str, proof: Vec<u8>) -> Result<(), HttpError> {
         let now = self.now();
-        self.shared()
-            .pairing
-            .record_client_proof(id, proof, now)?;
+        self.shared().pairing.record_client_proof(id, proof, now)?;
         Ok(())
     }
 
@@ -755,14 +752,11 @@ impl DaemonState {
             .client_proof(&client_der, client_secret2, &server_secret)
             .unwrap();
         let encrypted_proof = crypto.encrypt(&key, &proof).unwrap();
-        self.record_client_proof(&info.id, encrypted_proof)
-            .unwrap();
+        self.record_client_proof(&info.id, encrypted_proof).unwrap();
 
-        let mut signer = openssl::sign::Signer::new(
-            openssl::hash::MessageDigest::sha256(),
-            client.key(),
-        )
-        .unwrap();
+        let mut signer =
+            openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), client.key())
+                .unwrap();
         signer.update(client_secret2).unwrap();
         let signature = signer.sign_to_vec().unwrap();
         let mut blob = client_secret2.to_vec();
