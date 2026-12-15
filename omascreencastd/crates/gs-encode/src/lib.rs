@@ -277,8 +277,10 @@ mod tests {
         assert_eq!(QualityPreset::LowLatency.gop_multiplier(), 1);
         assert_eq!(QualityPreset::Balanced.gop_multiplier(), 2);
         assert_eq!(QualityPreset::Quality.gop_multiplier(), 4);
-        assert!(QualityPreset::Quality.buffer_multiplier()
-            > QualityPreset::LowLatency.buffer_multiplier());
+        assert!(
+            QualityPreset::Quality.buffer_multiplier()
+                > QualityPreset::LowLatency.buffer_multiplier()
+        );
     }
 
     #[test]

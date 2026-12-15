@@ -464,7 +464,9 @@ fn serve_stream(
     connection.stop_capture();
     // The client is gone without a TEARDOWN: start the bounded reconnect
     // window rather than leaking the output (M6-T3).
-    connection.sessions.mark_disconnected(std::time::Instant::now());
+    connection
+        .sessions
+        .mark_disconnected(std::time::Instant::now());
 }
 
 fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Response {
