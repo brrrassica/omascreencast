@@ -64,6 +64,43 @@ pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
 /// How long the accept loop sleeps between polls while shutting down.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Where the client receives a media stream.
+///
+/// The authority is the source address of the pings the client sends on the
+/// stream's UDP socket (Sunshine learns it the same way), so it is shared with
+/// the thread that drains those pings. The `Transport` header is only the
+/// initial guess.
+type ClientAddr = Arc<Mutex<Option<SocketAddr>>>;
+
+/// Current client address, ignoring a poisoned lock.
+fn client_addr(slot: &ClientAddr) -> Option<SocketAddr> {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drain pings from a media socket and remember where they came from.
+fn spawn_ping_reader(
+    socket: Arc<UdpSocket>,
+    client: ClientAddr,
+    stop: Arc<AtomicBool>,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name(String::from("osc-ping"))
+        .spawn(move || {
+            let mut buffer = [0u8; 64];
+            while !stop.load(Ordering::SeqCst) {
+                // The socket has a read timeout, so a silent client just loops
+                // back and re-checks the stop flag.
+                if let Ok((_, address)) = socket.recv_from(&mut buffer) {
+                    let mut slot = client.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *slot != Some(address) {
+                        tracing::debug!(%address, "client media address");
+                        *slot = Some(address);
+                    }
+                }
+            }
+        })
+}
+
 /// One PLAY capture run: everything the pipeline thread needs, owned so it can
 /// outlive the RTSP connection object.
 #[derive(Debug, Clone)]
@@ -74,7 +111,7 @@ struct Pipeline {
     height: u32,
     fps: u32,
     video: Arc<UdpSocket>,
-    client: Option<SocketAddr>,
+    client: ClientAddr,
     stop: Arc<AtomicBool>,
     /// RTP packet ceiling the client asked for on SETUP.
     mtu: usize,
@@ -117,7 +154,7 @@ const AUDIO_FRAME_MS: u64 = 20;
 #[derive(Debug, Clone)]
 struct AudioPipeline {
     socket: Arc<UdpSocket>,
-    client: SocketAddr,
+    client: ClientAddr,
     stop: Arc<AtomicBool>,
     session_start: Duration,
 }
@@ -679,6 +716,17 @@ fn play_with(
         let hub = Arc::new(connection.hub.clone());
         let output = active.output.clone();
         let session_start = monotonic_now();
+        // The client's RTP port is where its pings come from, not what the
+        // `Transport` header claims, so the socket is drained for them while
+        // the stream runs.
+        let video_client: ClientAddr = Arc::new(Mutex::new(connection.client_video_addr));
+        if let Err(error) = spawn_ping_reader(
+            Arc::clone(&video),
+            Arc::clone(&video_client),
+            Arc::clone(&stop),
+        ) {
+            tracing::warn!(%error, "video ping reader could not be spawned");
+        }
         let pipeline = Pipeline {
             hub: Arc::clone(&hub),
             output: output.clone(),
@@ -686,7 +734,7 @@ fn play_with(
             height: u32::from(active.mode.height),
             fps: u32::from(active.mode.fps),
             video,
-            client: connection.client_video_addr,
+            client: video_client,
             stop: Arc::clone(&stop),
             mtu: connection.video_mtu,
             session_start,
@@ -694,13 +742,19 @@ fn play_with(
         match spawn(pipeline) {
             Ok(thread) => {
                 connection.capture_thread = Some(thread);
-                if let (Some(socket), Some(client)) = (
-                    connection.audio_socket.as_ref(),
-                    connection.client_audio_addr,
-                ) {
+                if let Some(socket) = connection.audio_socket.as_ref().map(Arc::clone) {
+                    let audio_client: ClientAddr =
+                        Arc::new(Mutex::new(connection.client_audio_addr));
+                    if let Err(error) = spawn_ping_reader(
+                        Arc::clone(&socket),
+                        Arc::clone(&audio_client),
+                        Arc::clone(&connection.stop_capture),
+                    ) {
+                        tracing::warn!(%error, "audio ping reader could not be spawned");
+                    }
                     let audio = AudioPipeline {
-                        socket: Arc::clone(socket),
-                        client,
+                        socket,
+                        client: audio_client,
                         stop: Arc::clone(&connection.stop_capture),
                         session_start,
                     };
@@ -960,7 +1014,7 @@ impl EncoderOutput<'_> {
             tracing::debug!(
                 frame = self.frame_index,
                 timestamp,
-                client = ?self.pipeline.client,
+                client = ?client_addr(&self.pipeline.client),
                 packets = packets.len(),
                 "video RTP"
             );
@@ -971,7 +1025,7 @@ impl EncoderOutput<'_> {
             if !delay.is_zero() {
                 thread::sleep(delay);
             }
-            if let Some(client) = self.pipeline.client
+            if let Some(client) = client_addr(&self.pipeline.client)
                 && let Err(error) = self.pipeline.video.send_to(&packet, client)
             {
                 tracing::warn!(%error, "video RTP send failed");
@@ -1061,7 +1115,9 @@ fn audio_loop(pipeline: AudioPipeline) {
             });
             next_timestamp = Some(timestamp + Duration::from_millis(AUDIO_FRAME_MS));
             let rtp = packetizer.packetize(&packet, timestamp_48k(timestamp));
-            if let Err(error) = pipeline.socket.send_to(&rtp, pipeline.client) {
+            if let Some(client) = client_addr(&pipeline.client)
+                && let Err(error) = pipeline.socket.send_to(&rtp, client)
+            {
                 tracing::warn!(%error, "audio RTP send failed");
             }
         }
@@ -1347,7 +1403,7 @@ mod tests {
             height: 720,
             fps: 30,
             video: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
-            client: None,
+            client: Arc::new(Mutex::new(None)),
             stop,
             mtu: RTP_MTU,
             session_start: Duration::ZERO,
@@ -1466,6 +1522,27 @@ mod tests {
             None
         );
         assert_eq!(parse_packet_size(b"a=x-nv-video[0].packetSize:nope"), None);
+    }
+
+    #[test]
+    fn ping_reader_learns_the_client_address() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let client: ClientAddr = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader =
+            spawn_ping_reader(Arc::clone(&socket), Arc::clone(&client), Arc::clone(&stop)).unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"PING", socket.local_addr().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client_addr(&client).is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::SeqCst);
+        reader.join().unwrap();
+        assert_eq!(client_addr(&client), Some(sender.local_addr().unwrap()));
     }
 
     #[test]
