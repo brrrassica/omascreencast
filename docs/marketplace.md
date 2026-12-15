@@ -59,7 +59,7 @@ fully rootless runtime. Input from the TV is discarded in 0.2.0.
 ## Suggested marketplace copy
 
 **What it does**
-- Turns a Chromecast TV into a genuine second display via a `HEADLESS-*` output.
+- Serves a genuine second display to a Moonlight/GameStream client (or a Chromecast) via a `HEADLESS-*` output.
 - Arranges every display: drag, snap, mode, scale, rotation, disable, mirror.
 - Keeps state honest: trials with auto-revert, crash reconciliation, idempotent teardown.
 
@@ -67,4 +67,4 @@ fully rootless runtime. Input from the TV is discarded in 0.2.0.
 - No input from the TV in 0.2.0 (the control channel is answered, input is discarded).
 - GameStream targets sub-frame transport latency; the legacy Chromecast path is ~2 s glass-to-glass.
 - The client chooses the mode; the host clamps it to 1080p60 · 25 Mbps.
-- The GameStream inbound port set (TCP 47984/47989/48010, UDP 47999/47998) must be reachable from the TV.
+- The GameStream inbound port set (TCP 47984/47989/48010, UDP 47999/47998/48000) must be reachable from the TV.

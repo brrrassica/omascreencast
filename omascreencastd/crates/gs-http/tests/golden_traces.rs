@@ -39,6 +39,7 @@ fn build_state(spec: Option<&ServerSpec>) -> (tempfile::TempDir, DaemonState) {
             "00:11:22:33:44:55",
             Ipv4Addr::LOCALHOST,
             47984,
+            47989,
             48010,
         ),
     };

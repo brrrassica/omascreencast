@@ -22,8 +22,29 @@ Panel {
   ipcTarget: "omascreencast"
   manageIpc: false
 
-  // Injected by the shell; null only if the service entry failed to load.
+  // The shared service singleton. The shell injects `service` only into
+  // panel/overlay/menu plugins; a bar widget is handed a bar facade instead,
+  // so resolve it through `bar.shell` (scoped to this plugin's own id). It is
+  // a plain property refreshed by resolveService() because serviceFor() is a
+  // function, not a bindable property.
   property var service: null
+
+  function resolveService() {
+    if (service) return
+    if (!bar || !bar.shell) return
+    var resolved = bar.shell.serviceFor("tech.alatcerdas.omascreencast")
+    if (resolved) service = resolved
+  }
+
+  onBarChanged: resolveService()
+
+  // The service entry can still be loading when the bar builds this widget.
+  Timer {
+    interval: 500
+    repeat: true
+    running: root.service === null && root.bar !== null
+    onTriggered: root.resolveService()
+  }
 
   // Read from this widget's inline shell.json entry (see Ui/BarWidget.setting).
   readonly property string codec: setting("codec", "auto")
@@ -88,14 +109,24 @@ Panel {
   // shell.json write comes back as the same value (same pattern as the
   // first-party clock panel).
   function persistSettings(values) {
+    // Merge into the newest known entry, not this instance's copy: settings are
+    // delivered asynchronously and a popup instance may still see {}. The
+    // service singleton watches shell.json, so it holds the authoritative one.
+    var base = root.settings || {}
+    if (root.service && root.service.latestEntry
+        && Object.keys(root.service.latestEntry).length > 0)
+      base = root.service.latestEntry
     var entry = { id: root.moduleName }
-    for (var existing in root.settings) {
-      if (existing !== "id") entry[existing] = root.settings[existing]
+    for (var existing in base) {
+      if (existing !== "id"
+          && Object.prototype.hasOwnProperty.call(base, existing))
+        entry[existing] = base[existing]
     }
     for (var key in values) {
       if (Object.prototype.hasOwnProperty.call(values, key)) entry[key] = values[key]
     }
     root.settings = entry
+    if (root.service) root.service.latestEntry = entry
     if (root.bar && root.bar.shell
         && typeof root.bar.shell.updateEntryInline === "function")
       root.bar.shell.updateEntryInline(root.moduleName, entry)
@@ -104,7 +135,10 @@ Panel {
 
   // Only the bar-widget instance receives the inline entry; the popup
   // instance sees {} and must not clobber the real settings with defaults.
-  Component.onCompleted: applySettingsToService()
+  Component.onCompleted: {
+    resolveService()
+    applySettingsToService()
+  }
 
   // The shell delivers the widget's inline settings asynchronously, so the
   // initial Component.onCompleted often sees {}. Re-apply whenever they
@@ -155,6 +189,7 @@ Panel {
   readonly property bool provisioning: service ? service.provisioning : false
   // --- GameStream host state (0.2.0 transport) ---------------------------
   readonly property bool gsDaemonConnected: service ? service.gsDaemonConnected : false
+  readonly property bool gsIdentifyActive: service ? service.identifyActive : false
   readonly property var gsPairingRequests: service ? service.gsPairingRequests : []
   readonly property var gsPairedClients: service ? service.gsPairedClients : []
   readonly property var gsDoctorChecks: service ? service.gsDoctorChecks : []
@@ -381,7 +416,6 @@ Panel {
   // --- selected display (arranger detail card) --------------------------
   property string selectedDisplayName: ""
   property var detailEdits: ({})
-  property bool identifyActive: false
 
   onTrialActiveChanged: if (!trialActive) refreshSelectedEdits()
 
@@ -444,19 +478,6 @@ Panel {
     applyDisplay(display, detailEdits)
   }
 
-  // Flash the numbering inside the arranger (no layer-shell overlays).
-  function identify() {
-    identifyActive = true
-    identifyTimer.restart()
-  }
-
-  Timer {
-    id: identifyTimer
-    interval: 1400
-    repeat: false
-    onTriggered: root.identifyActive = false
-  }
-
   // --- arranger actions (M4) --------------------------------------------
   function displayFields(display) {
     return Model.displayFieldsFor(display, root.displayRules)
@@ -506,8 +527,8 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(380))
-    contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(560))
+    contentWidth: panel.fittedContentWidth(Style.space(456))
+    contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(672))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -795,15 +816,15 @@ Panel {
                 visible: root.monitors.length > 0
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                text: root.identifyActive ? "Identify…" : "Identify"
+                text: root.gsIdentifyActive ? "Identify…" : "Identify"
                 iconText: "󰍹"
-                tooltipText: "Flash each display's number in this arrangement"
+                tooltipText: "Show each display's number on the display itself"
                 bordered: true
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 horizontalPadding: Style.space(4)
                 verticalPadding: Style.space(6)
-                onClicked: root.identify()
+                onClicked: if (root.service) root.service.identify()
               }
             }
 
@@ -1356,7 +1377,7 @@ Panel {
 
                 Button {
                   text: Model.tr(root.uiLanguage, "gamestream")
-                  bordered: root.transport !== "gamestream"
+                  bordered: root.transport === "gamestream"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   horizontalPadding: Style.space(4)
@@ -1366,7 +1387,7 @@ Panel {
 
                 Button {
                   text: Model.tr(root.uiLanguage, "chromecast")
-                  bordered: root.transport !== "chromecast"
+                  bordered: root.transport === "chromecast"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   horizontalPadding: Style.space(4)
@@ -1452,6 +1473,10 @@ Panel {
                     foreground: root.foreground
                     font.family: root.fontFamily
                     maximumLength: 4
+                    // The client only waits a few seconds for the challenge
+                    // response, so the field takes focus as soon as a request
+                    // arrives: type the four digits and press Enter.
+                    Component.onCompleted: forceActiveFocus()
                     onTextChanged: root.gsPins[modelData.id] = text
                     onAccepted: root.service.gsApprovePairing(
                       modelData.id, String(root.gsPins[modelData.id] || ""))
@@ -2207,7 +2232,7 @@ Panel {
         readonly property bool isDisabled: modelData.disabled === true
         readonly property bool isSelected:
           String(modelData.name || "") === canvas.selectedName
-        readonly property bool highlighted: isSelected || root.identifyActive
+        readonly property bool highlighted: isSelected || root.gsIdentifyActive
 
         x: Math.round(canvas.pxX(dragging ? dragX : modelData.x))
         y: Math.round(canvas.pxY(dragging ? dragY : modelData.y))
@@ -2264,6 +2289,10 @@ Panel {
 
         MouseArea {
           anchors.fill: parent
+          // The panel column lives in a ScrollView; when it overflows, the
+          // flickable would steal vertical drags and the card could only be
+          // moved sideways.
+          preventStealing: true
           cursorShape: card.isDisabled ? Qt.ArrowCursor : Qt.SizeAllCursor
           property real pressX: 0
           property real pressY: 0

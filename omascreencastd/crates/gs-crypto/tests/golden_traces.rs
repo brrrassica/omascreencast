@@ -6,18 +6,19 @@
 //! (and says so) rather than failing; it starts asserting the moment a capture
 //! lands.
 //!
-//! The crypto under test is [`ReferenceCrypto`] today. When M0-T5 pins the real
-//! bytes, the production implementation replaces it here and the same fixtures
-//! become the interop gate.
+//! The crypto under test is the production [`GameStreamCrypto`], so a capture
+//! that lands here becomes an interop gate.
 
-use gs_crypto::ReferenceCrypto;
+use gs_crypto::GameStreamCrypto;
+use gs_crypto::Identity;
 use gs_crypto::replay::{fixtures_dir, load_fixtures, replay_all};
 
 #[test]
 fn pairing_corpus_replays_against_the_active_crypto() {
     let dir = fixtures_dir();
     let fixtures = load_fixtures(&dir).expect("fixtures should load");
-    let crypto = ReferenceCrypto;
+    let identity = Identity::generate("replay-host").unwrap();
+    let crypto = GameStreamCrypto::new(identity.certificate(), identity.key());
     replay_all(&crypto, &fixtures)
         .unwrap_or_else(|error| panic!("pairing corpus replay failed: {error}"));
     if fixtures.is_empty() {

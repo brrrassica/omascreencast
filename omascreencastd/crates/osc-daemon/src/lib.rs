@@ -133,7 +133,9 @@ pub fn execute(state: &DaemonState, command: IpcCommand) -> CommandReply {
             },
         },
         IpcCommand::Doctor => {
-            let (ok, checks) = doctor::report(state.paths(), state.config().local_ip);
+            // The daemon is serving this request, so the port preflight would
+            // only find its own listeners; report them as held instead.
+            let (ok, checks) = doctor::report_serving(state.paths(), state.config().local_ip);
             CommandReply::Doctor { ok, checks }
         }
         IpcCommand::SetDropPolicy { policy } => match session::DropPolicy::parse(&policy) {
@@ -211,6 +213,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             Ipv4Addr::new(192, 168, 1, 2),
             47984,
+            47989,
             48010,
         );
         let state = DaemonState::new(

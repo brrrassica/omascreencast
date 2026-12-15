@@ -12,14 +12,16 @@ Omarchy/Arch system or provisioned lazily under your home directory.
 |---|---|---|
 | `hyprctl` | `hyprland` | Enumerate/create/remove headless outputs, apply monitor rules |
 | `ffmpeg` | `ffmpeg` | VAAPI H.264/HEVC encode and fMP4 fragmentation |
-| `wf-recorder` **or** `wl-screenrec` | `wf-recorder` / `wl-screenrec` | Capture the virtual output |
+| `wf-recorder` **or** `wl-screenrec` | `wf-recorder` / `wl-screenrec` | Capture the virtual output for the legacy Chromecast transport |
 | `python3` | `python` | Helper scripts (`scripts/*.py`) |
 | `qmllint` (development only) | `qt6-declarative` | `./scripts/lint.sh` |
 
-`wf-recorder` is the default capture backend because it can pin a short,
-keyframe-aligned GOP (one part per fragment), which the LL-HLS packager
-assumes. `wl-screenrec` is the zero-copy fallback and can be selected
-explicitly. `doctor` reports which one is present.
+For the legacy Chromecast transport, `wf-recorder` is the default capture
+backend because it can pin a short, keyframe-aligned GOP (one part per
+fragment), which the LL-HLS packager assumes. `wl-screenrec` is the zero-copy
+fallback and can be selected explicitly. The GameStream transport does not need
+either: it uses `wlr-screencopy` directly. `doctor` reports which one is
+present.
 
 ## GameStream transport (0.2.0)
 
@@ -69,7 +71,8 @@ sudo pacman -S python-pychromecast python-zeroconf wf-recorder ffmpeg
 
 **GameStream** needs its inbound port set reachable on the LAN. `omascreencastd
 doctor` reports a conflict before the daemon starts; nothing is applied
-automatically:
+automatically. The role of each port and the full protocol exchange are in
+[`protocol.md`](protocol.md):
 
 ```sh
 sudo ufw allow 47984/tcp   # HTTPS control
@@ -77,6 +80,7 @@ sudo ufw allow 47989/tcp   # plaintext discovery
 sudo ufw allow 48010/tcp   # RTSP
 sudo ufw allow 47999/udp   # control channel
 sudo ufw allow 47998/udp   # video RTP
+sudo ufw allow 48000/udp   # audio RTP
 ```
 
 **Chromecast (legacy)** fetches the HLS stream over one inbound TCP port, by

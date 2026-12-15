@@ -15,17 +15,18 @@ Sunshine or any other GPL GameStream implementation. See
 |---|---|---|
 | `gs-proto` | Wire constants, endian helpers, packed structs, XML/JSON DTOs, IPC events | M1-T2, M1-T10 |
 | `gs-crypto` | Certificate identity, pairing state machine, trust store | M1-T3, M1-T4/T8 (partial) |
-| `gs-http` | GameStream HTTPS server and routing | stub |
-| `gs-rtsp` | RTSP parser/serialiser and SDP | stub |
-| `gs-stream` | Control channel and RTP packetisation | stub |
-| `gs-mdns` | `_nvstream._tcp` advertisement | stub |
-| `gs-capture` | Capture backends behind one trait | stub |
-| `gs-encode` | Encoder backends behind one trait | stub |
-| `osc-daemon` | Session manager, state, IPC, subcommands | M1-T10 (IPC) |
+| `gs-http` | GameStream HTTPS server, routing, discovery, pairing endpoints | M1, M2 |
+| `gs-rtsp` | RTSP parser/serialiser, SDP, provisional `rtspenc` framing | M2 |
+| `gs-stream` | Control channel, RTP video/audio packetisation, pacer | M3, M5 |
+| `gs-mdns` | `_nvstream._tcp` advertisement | M1-T9 |
+| `gs-capture` | `wlr-screencopy` shared-memory and DMA-BUF/GBM backends | M3 |
+| `gs-encode` | ffmpeg VAAPI H.264, Annex-B splitter, Opus demux | M3, M5 |
+| `osc-daemon` | Session manager, state, IPC, control socket, RTSP pipeline, CLI | M1-M6 |
 | `xtask` | Release and fixture helpers | scaffold |
 
-Stub crates exist so the workspace layout and CI job are fixed early; each gains
-its implementation in the milestone named in the plan.
+The protocol subset this workspace implements is documented in
+[`../docs/protocol.md`](../docs/protocol.md), including which parts are verified
+and which are still provisional.
 
 ## Toolchain
 
@@ -79,8 +80,12 @@ omascreencastd unpair <id>      # idempotent
 
 The daemon publishes newline-delimited JSON events on
 `${XDG_RUNTIME_DIR}/omascreencast/daemon.sock`, mode `0600`, as described in
-plan §5.1. It is a **one-way notification stream**: the panel reads, and
-commands still go over HTTPS so they stay behind the same pairing checks.
+plan §5.1. It is a **one-way notification stream**.
+
+Operator commands from the panel (pair approval, daemon start/stop, drop
+policy, doctor, clients/unpair, session cancel) use a second local socket,
+`${XDG_RUNTIME_DIR}/omascreencast/control.sock`, also mode `0600`. Remote
+Moonlight clients still use HTTPS, where the same pairing checks apply.
 
 A stale socket from a crashed daemon is detected by attempting a connection and
 replaced; a socket that is actually being served is refused rather than stolen.

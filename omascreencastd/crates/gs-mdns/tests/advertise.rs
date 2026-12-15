@@ -21,7 +21,7 @@ fn advertisement() -> Advertisement {
         app_version: String::from("7.1.431.-1"),
         gfe_version: String::from("7.1.431.0"),
         address: Ipv4Addr::new(192, 168, 1, 2),
-        https_port: 47984,
+        http_port: 47989,
     }
 }
 

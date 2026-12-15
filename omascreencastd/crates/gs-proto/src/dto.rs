@@ -37,7 +37,9 @@ pub struct ServerInfo {
     /// HTTPS control port the client should use for subsequent requests.
     #[serde(rename = "HttpsPort")]
     pub https_port: u16,
-    /// External port; identical to [`Self::https_port`] on a LAN.
+    /// External port a remote client should use for the plaintext HTTP
+    /// service (Sunshine's extension for a WAN port mapping). On a LAN it is
+    /// the HTTP discovery port, not [`Self::https_port`].
     #[serde(rename = "ExternalPort")]
     pub external_port: u16,
     /// Host MAC address, lowercase colon-separated.
@@ -48,7 +50,7 @@ pub struct ServerInfo {
     /// Codec capability bitmask; see [`crate::SERVER_CODEC_MODE_SUPPORT`].
     #[serde(rename = "ServerCodecModeSupport")]
     pub server_codec_mode_support: u32,
-    /// `1` when unpaired, `0` when at least one client is paired.
+    /// `0` when no client is paired, `1` when at least one is.
     #[serde(rename = "PairStatus")]
     pub pair_status: u8,
     /// Currently running app id, `0` when idle.
@@ -65,6 +67,9 @@ pub struct ServerInfo {
 
 impl ServerInfo {
     /// Build a `/serverinfo` payload for an idle host.
+    // The arguments are the wire fields themselves; grouping them into a
+    // struct would only move the same list somewhere else.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn idle(
         hostname: impl Into<String>,
@@ -72,6 +77,7 @@ impl ServerInfo {
         mac: impl Into<String>,
         local_ip: impl Into<String>,
         https_port: u16,
+        http_port: u16,
         rtsp_port: u16,
         pair_status: u8,
     ) -> Self {
@@ -82,7 +88,7 @@ impl ServerInfo {
             gfe_version: crate::SERVER_FEATURE_VERSION.to_owned(),
             uniqueid: uniqueid.into(),
             https_port,
-            external_port: https_port,
+            external_port: http_port,
             mac: mac.into(),
             session_url0: format!("rtsp://{local_ip}:{rtsp_port}"),
             local_ip,
@@ -98,6 +104,9 @@ impl ServerInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppList {
     /// Host state string, matching `/serverinfo`'s `state`.
+    ///
+    /// Not sent in the `/applist` XML: Moonlight's parser throws on any text
+    /// node before the first `<App>`, and Sunshine omits it too.
     #[serde(rename = "AppState")]
     pub app_state: String,
     /// Advertised apps.
@@ -151,10 +160,13 @@ impl App {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchResponse {
     /// Session id as a string; `"1"` is a single-session host.
-    #[serde(rename = "Gamesession")]
+    ///
+    /// Lowercase on the wire: Moonlight looks up the exact tag
+    /// `gamesession`, and an uppercase `Gamesession` reads as missing.
+    #[serde(rename = "gamesession")]
     pub gamesession: String,
     /// RTSP URL the client should `DESCRIBE` next.
-    #[serde(rename = "SessionUrl0")]
+    #[serde(rename = "sessionUrl0")]
     pub session_url0: String,
 }
 
@@ -261,6 +273,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             "10.0.0.5",
             47984,
+            47989,
             48010,
             1,
         );
@@ -288,7 +301,7 @@ mod tests {
 
     #[test]
     fn serverinfo_round_trips() {
-        let info = ServerInfo::idle("host", "u", "m", "1.2.3.4", 1, 2, 0);
+        let info = ServerInfo::idle("host", "u", "m", "1.2.3.4", 1, 2, 3, 0);
         let text = serde_json::to_string(&info).unwrap();
         assert_eq!(serde_json::from_str::<ServerInfo>(&text).unwrap(), info);
     }
@@ -309,8 +322,8 @@ mod tests {
     fn launch_response_points_at_the_rtsp_port() {
         let response = LaunchResponse::new("192.168.1.9", 48010);
         let json = serde_json::to_value(&response).unwrap();
-        assert_eq!(json["Gamesession"], "1");
-        assert_eq!(json["SessionUrl0"], "rtsp://192.168.1.9:48010");
+        assert_eq!(json["gamesession"], "1");
+        assert_eq!(json["sessionUrl0"], "rtsp://192.168.1.9:48010");
     }
 
     #[test]

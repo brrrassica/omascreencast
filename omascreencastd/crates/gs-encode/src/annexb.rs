@@ -93,6 +93,59 @@ pub fn is_vcl(header: Option<&u8>) -> bool {
     matches!(header.map(|byte| byte & 0x1F), Some(1..=5))
 }
 
+/// Whether a NAL header byte is H.264 filler data (type 12).
+#[must_use]
+pub fn is_filler(header: Option<&u8>) -> bool {
+    matches!(header.map(|byte| byte & 0x1F), Some(12))
+}
+
+/// Remove H.264 filler-data NAL units from an Annex-B access unit.
+///
+/// `h264_vaapi` in CBR mode pads an IDR access unit with a filler NAL placed
+/// *before* the SPS. Moonlight's depacketizer classifies that NAL as picture
+/// data, so the decode unit no longer starts with SPS/PPS and the decoder is
+/// asked for a fresh IDR. Sunshine never emits filler data, and neither do we:
+/// dropping it costs tens of kilobytes per keyframe and keeps the parameter
+/// sets at the head of the frame where the client expects them.
+#[must_use]
+pub fn strip_filler_nals(access_unit: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(access_unit.len());
+    let mut cursor = 0;
+    while cursor < access_unit.len() {
+        let Some((start, code_len)) = find_start_code(access_unit, cursor) else {
+            out.extend_from_slice(&access_unit[cursor..]);
+            break;
+        };
+        if start > cursor {
+            out.extend_from_slice(&access_unit[cursor..start]);
+        }
+        let payload = start + code_len;
+        let end = find_start_code(access_unit, payload)
+            .map(|(offset, _)| offset)
+            .unwrap_or(access_unit.len());
+        if !is_filler(access_unit.get(payload)) {
+            out.extend_from_slice(&access_unit[start..end]);
+        }
+        cursor = end;
+    }
+    out
+}
+
+/// Offset and length of the first Annex-B start code at or after `from`.
+///
+/// A four-byte code wins over the three-byte code that is its suffix.
+fn find_start_code(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    (from..bytes.len().saturating_sub(2)).find_map(|index| {
+        if bytes[index..].starts_with(&[0, 0, 0, 1]) {
+            Some((index, 4))
+        } else if bytes[index..].starts_with(&[0, 0, 1]) {
+            Some((index, 3))
+        } else {
+            None
+        }
+    })
+}
+
 /// Whether an Annex-B access unit contains an IDR slice (type 5).
 #[must_use]
 pub fn contains_idr(access_unit: &[u8]) -> bool {
@@ -212,5 +265,33 @@ mod tests {
         let mut splitter = AnnexBSplitter::new();
         splitter.push(&[0xFF, 0xEE, 0, 0, 1, 0x67]);
         assert_eq!(splitter.flush(), Some(vec![0x67]));
+    }
+
+    #[test]
+    fn filler_nals_are_stripped_before_the_parameter_sets() {
+        // The shape h264_vaapi emits for an IDR: filler, SPS, PPS, SEI, IDR.
+        let au = [
+            0, 0, 0, 1, 0x0C, 0xFF, 0xFF, // filler
+            0, 0, 0, 1, 0x67, 0x64, // SPS
+            0, 0, 0, 1, 0x68, 0xEE, // PPS
+            0, 0, 0, 1, 0x06, 0x00, // SEI
+            0, 0, 0, 1, 0x65, 0x88, // IDR slice
+        ];
+        let stripped = strip_filler_nals(&au);
+        assert_eq!(
+            stripped,
+            vec![
+                0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x68, 0xEE, 0, 0, 0, 1, 0x06, 0x00, 0, 0, 0, 1,
+                0x65, 0x88
+            ]
+        );
+        assert!(contains_idr(&stripped));
+        assert!(!contains_idr(&au[..6]));
+    }
+
+    #[test]
+    fn an_access_unit_without_filler_is_copied_verbatim() {
+        let au = [0, 0, 1, 0x41, 0x9A, 0, 0, 0, 1, 0x41, 0x9B];
+        assert_eq!(strip_filler_nals(&au), au.to_vec());
     }
 }

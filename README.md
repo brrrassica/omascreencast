@@ -40,6 +40,10 @@ resize, scale, rotate, mirror, or disable — alongside your physical monitors.
 
 - **No input from the TV in 0.2.0.** The GameStream control channel is answered, but input packets
   are discarded (D8), so the TV cannot move your cursor or type.
+- **GameStream interop is still being verified.** HTTP discovery and `/serverinfo` match a captured
+  Sunshine host, but pairing cryptography, the video payload header, and control opcodes are
+  provisional until a real-client capture pins them; encrypted RTSP is offered but not honoured
+  yet. [`docs/protocol.md`](docs/protocol.md) records exactly what is proven and what is not.
 - **Latency depends on the transport.** GameStream targets sub-frame transport latency (the
   encoder dominates the budget) with a documented **≤ 100 ms** glass-to-glass goal on a wired LAN.
   Chromecast is a sink with a measured **~2 s** glass-to-glass delay on a Panasonic receiver
@@ -126,7 +130,8 @@ omarchy plugin add file://$HOME/projects/omascreencast --enable --yes
 3. Open the panel from the bar's **Omascreencast** widget. The **GAMESTREAM** section shows the
    daemon state, pending pairing requests, the active stream, paired clients, and the host checks.
 4. **Allow the GameStream ports once** if your firewall is enabled: TCP 47984, 47989, 48010 and
-   UDP 47999, 47998. `omascreencastd doctor` reports exact conflicts; the daemon never changes it.
+   UDP 47999, 47998, 48000. `omascreencastd doctor` reports exact conflicts; the daemon never
+   changes it.
 5. In Moonlight on the TV, discover this host, pair, and approve the PIN in the panel. Launching
    creates the `HEADLESS-*` output at the requested mode and streams it.
 6. In **Displays & devices**, drag the virtual output next to a physical one so the cursor can
@@ -136,6 +141,31 @@ omarchy plugin add file://$HOME/projects/omascreencast --enable --yes
 The legacy Chromecast flow is unchanged: switch the transport to **Chromecast**, press
 **Set up** if Python packages are missing, allow TCP 7236, then pick a device and press
 **Use TV as monitor**.
+
+## GameStream protocol
+
+Omascreencast is the **host** side of the GameStream protocol that Moonlight clients speak
+(Sunshine is another host implementation). The full exchange, port map, XML payloads, SDP,
+RTP layout, control channel, and the honest interop status are in
+[`docs/protocol.md`](docs/protocol.md).
+
+```text
+Moonlight                                    omascreencastd
+   | mDNS browse _nvstream._tcp ----------------> | advertise (5353/udp)
+   | GET /serverinfo ---------------------------> | plaintext 47989 / HTTPS 47984
+   | pairing phases ---------------------------> | PIN approved in the panel
+   | GET /launch -------------------------------> | create HEADLESS-*, clamp mode
+   | <---------------- Gamesession, SessionUrl0 | rtsp://<host>:48010
+   | RTSP DESCRIBE / SETUP / PLAY --------------> | capture -> VAAPI -> RTP
+   | <----------------------- RTP video/audio --- |
+   | <-------------- UDP control (47999) ------> | ping, loss stats, IDR, terminate
+   | RTSP TEARDOWN or /cancel ------------------> | remove output, stop stream
+```
+
+The host advertises itself over mDNS, answers the control API over HTTPS, negotiates a
+single H.264 + Opus session over RTSP, and sends RTP paced to the encoder bitrate. The TV's
+input is discarded in 0.2.0. Ports to allow inbound: TCP 47984, 47989, 48010 and UDP 47999
+(plus the client-chosen RTP ports Moonlight uses, typically UDP 47998 and 48000).
 
 ## Develop
 
@@ -285,6 +315,7 @@ tests/                 # unittest suite, headless smoke, captured fixtures
 docs/dependencies.md   # exact packages, provisioning, firewall, runtime state
 docs/marketplace.md    # listing copy, tags/aliases, security baseline checklist
 docs/performance.md    # measured latency/performance, wired vs Wi-Fi, subjective tests
+docs/protocol.md       # GameStream/Sunshine protocol, ports, payloads, interop status
 website/               # static content for omascreencast.alatcerdas.tech
 .github/workflows/     # CI: Python tests + headless pipeline smoke
 CHANGELOG.md           # release notes (v0.2.0)

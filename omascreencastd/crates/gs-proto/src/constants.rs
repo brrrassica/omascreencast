@@ -23,7 +23,7 @@ pub const DEFAULT_HTTP_PORT: u16 = 47989;
 /// `SessionUrl0` and used for both plaintext and encrypted RTSP.
 pub const DEFAULT_RTSP_PORT: u16 = 48010;
 
-/// The default control-channel UDP port reported in the RTSP `SETUP` response.
+/// The default host-bound UDP port for the GameStream control channel.
 pub const DEFAULT_CONTROL_PORT: u16 = 47999;
 
 /// The default video RTP port base; the client requests its own ports in

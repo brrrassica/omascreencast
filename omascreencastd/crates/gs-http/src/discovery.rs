@@ -15,11 +15,13 @@
 //! state, and every privileged route answers `404` here exactly as the
 //! reference host does.
 //!
-//! # What it refuses
+//! # What it serves and refuses
 //!
-//! Any path other than `/serverinfo` is a `404` envelope. It does not accept
-//! `/pair`, `/launch`, or the pairing phases, so a client that tries to skip
-//! TLS cannot start a pairing or a session over this socket.
+//! `/serverinfo` and the routes that do not require trust are served:
+//! `/applist`, `/getservercert`, and the pairing phases. `/applist` is
+//! intentionally included because it exposes only the synthetic Desktop entry.
+//! Session and operator routes (`/launch`, `/resume`, `/cancel`, `/unpair`) are
+//! a `404` envelope, so a client cannot start or tear down a session here.
 
 use std::io::{BufReader, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -247,6 +249,7 @@ mod tests {
             "00:11:22:33:44:55",
             Ipv4Addr::LOCALHOST,
             47_984,
+            47_989,
             48_010,
         );
         let state = DaemonState::new(
@@ -289,8 +292,14 @@ mod tests {
         let (_dir, server) = harness();
         let pairing = get(&server, "/pair?phrase=getservercert&salt=0011");
         assert!(pairing.starts_with("HTTP/1.1 200 OK"));
+        let body = pairing.split_once("\r\n\r\n").unwrap().1;
+        let doc = gs_proto::xml::Element::parse(body).unwrap();
+        assert_eq!(doc.child_text("paired"), Some("1"));
+        let cert = crate::xml::hex_decode(doc.child_text("plaincert").unwrap()).unwrap();
         assert!(
-            pairing.contains("BEGIN CERTIFICATE"),
+            String::from_utf8(cert)
+                .unwrap()
+                .contains("BEGIN CERTIFICATE"),
             "serves the host cert"
         );
 

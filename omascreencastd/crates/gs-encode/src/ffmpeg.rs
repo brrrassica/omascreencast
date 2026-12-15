@@ -9,19 +9,60 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::{self, JoinHandle};
 
 use crate::annexb::{AccessUnitAssembler, AnnexBSplitter};
 use crate::{EncodeError, Encoder, EncoderConfig};
 
 /// The `ffmpeg` child encoder.
+///
+/// Output is drained by a reader thread. Reading `stdout` in the same thread
+/// that writes `stdin` deadlocks once an access unit is larger than the pipe
+/// buffer: `ffmpeg` blocks writing its output while the writer blocks feeding
+/// the next frame, and neither side can progress.
 #[derive(Debug, Default)]
 pub struct FfmpegChild {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
-    stdout: Option<BufReader<ChildStdout>>,
-    splitter: AnnexBSplitter,
-    assembler: AccessUnitAssembler,
+    access_units: Option<Receiver<Result<Vec<u8>, std::io::Error>>>,
+    reader: Option<JoinHandle<()>>,
     config: Option<EncoderConfig>,
+}
+
+/// Read Annex-B access units from `stdout` until EOF, forwarding them.
+fn read_access_units(stdout: ChildStdout, sender: &Sender<Result<Vec<u8>, std::io::Error>>) {
+    let mut stdout = BufReader::new(stdout);
+    let mut splitter = AnnexBSplitter::new();
+    let mut assembler = AccessUnitAssembler::new();
+    loop {
+        while let Some(nal) = splitter.next_nal() {
+            if let Some(access_unit) = assembler.push(&nal)
+                && sender.send(Ok(access_unit)).is_err()
+            {
+                return;
+            }
+        }
+        let mut chunk = [0u8; 64 * 1024];
+        match stdout.read(&mut chunk) {
+            Ok(0) => {
+                if let Some(tail) = splitter.flush()
+                    && let Some(access_unit) = assembler.push(&tail)
+                {
+                    let _ = sender.send(Ok(access_unit));
+                }
+                if let Some(access_unit) = assembler.flush() {
+                    let _ = sender.send(Ok(access_unit));
+                }
+                return;
+            }
+            Ok(read) => splitter.push(&chunk[..read]),
+            Err(error) => {
+                let _ = sender.send(Err(error));
+                return;
+            }
+        }
+    }
 }
 
 impl FfmpegChild {
@@ -108,9 +149,19 @@ impl Encoder for FfmpegChild {
             .spawn()
             .map_err(EncodeError::Io)?;
         self.stdin = child.stdin.take();
-        self.stdout = child.stdout.take().map(BufReader::new);
+        let stdout = child.stdout.take();
         self.child = Some(child);
         self.config = Some(config.clone());
+        if let Some(stdout) = stdout {
+            let (sender, receiver) = channel();
+            self.reader = Some(
+                thread::Builder::new()
+                    .name(String::from("osc-encode-read"))
+                    .spawn(move || read_access_units(stdout, &sender))
+                    .map_err(EncodeError::Io)?,
+            );
+            self.access_units = Some(receiver);
+        }
         Ok(())
     }
 
@@ -128,25 +179,12 @@ impl Encoder for FfmpegChild {
     }
 
     fn next_access_unit(&mut self) -> Result<Option<Vec<u8>>, EncodeError> {
-        let stdout = self.stdout.as_mut().ok_or(EncodeError::NotStarted)?;
-        loop {
-            if let Some(nal) = self.splitter.next_nal() {
-                if let Some(access_unit) = self.assembler.push(&nal) {
-                    return Ok(Some(access_unit));
-                }
-                continue;
-            }
-            let mut chunk = [0u8; 64 * 1024];
-            let read = stdout.read(&mut chunk).map_err(EncodeError::Io)?;
-            if read == 0 {
-                if let Some(tail) = self.splitter.flush()
-                    && let Some(access_unit) = self.assembler.push(&tail)
-                {
-                    return Ok(Some(access_unit));
-                }
-                return Ok(self.assembler.flush());
-            }
-            self.splitter.push(&chunk[..read]);
+        let receiver = self.access_units.as_ref().ok_or(EncodeError::NotStarted)?;
+        match receiver.recv() {
+            Ok(Ok(access_unit)) => Ok(Some(access_unit)),
+            Ok(Err(error)) => Err(EncodeError::Io(error)),
+            // The reader thread ended: end of stream.
+            Err(_) => Ok(None),
         }
     }
 
@@ -158,15 +196,48 @@ impl Encoder for FfmpegChild {
 
     fn stop(&mut self) -> Result<(), EncodeError> {
         drop(self.stdin.take());
-        if let Some(mut child) = self.child.take() {
-            let status = child.wait().map_err(EncodeError::Io)?;
-            if !status.success() {
-                return Err(EncodeError::ChildFailed(status));
-            }
-        }
-        self.stdout = None;
+        let status = match self.child.take() {
+            Some(mut child) => Some(child.wait().map_err(EncodeError::Io)?),
+            None => None,
+        };
+        self.join_reader();
         self.config = None;
-        Ok(())
+        match status {
+            Some(status) if !status.success() => Err(EncodeError::ChildFailed(status)),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl FfmpegChild {
+    /// Take one completed access unit if the encoder has produced one.
+    ///
+    /// Returns `None` when the encoder is still working on the frames already
+    /// written. The output reader drains `ffmpeg` continuously, so the caller
+    /// can keep writing frames and check back instead of blocking on the
+    /// first access unit (the encoder holds a frame or two before emitting).
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::NotStarted`] before [`Encoder::start`], and
+    /// [`EncodeError::Io`] when reading `ffmpeg`'s output failed.
+    pub fn try_next_access_unit(&mut self) -> Result<Option<Vec<u8>>, EncodeError> {
+        let receiver = self.access_units.as_ref().ok_or(EncodeError::NotStarted)?;
+        match receiver.try_recv() {
+            Ok(Ok(access_unit)) => Ok(Some(access_unit)),
+            Ok(Err(error)) => Err(EncodeError::Io(error)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            // The reader is gone: the stream is over.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok(None),
+        }
+    }
+
+    /// Join the output reader, if the encoder started one.
+    fn join_reader(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        self.access_units = None;
     }
 }
 
@@ -177,6 +248,7 @@ impl Drop for FfmpegChild {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.join_reader();
     }
 }
 

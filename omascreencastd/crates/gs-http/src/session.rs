@@ -78,6 +78,19 @@ pub trait SessionController: std::fmt::Debug + Send + Sync {
     fn drop_policy_name(&self) -> &'static str {
         "keep"
     }
+
+    /// Whether the active session has reached RTSP `PLAY`.
+    ///
+    /// A launch that never played is not a stream yet, so a retrying client
+    /// may replace it instead of being told the host is busy forever.
+    fn has_played(&self) -> bool {
+        false
+    }
+
+    /// Whether the client connection of the active session is gone.
+    fn is_disconnected(&self) -> bool {
+        false
+    }
 }
 
 /// A [`SessionController`] that refuses to launch anything.

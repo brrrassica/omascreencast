@@ -83,7 +83,10 @@ impl RtspKey {
         Self::from_bytes(&bytes)
     }
 
-    fn as_bytes(&self) -> &[u8; KEY_LEN] {
+    /// The raw key bytes, for handing to another cipher (the control channel
+    /// uses the same `rikey`). Never log the result.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
         &self.key
     }
 }

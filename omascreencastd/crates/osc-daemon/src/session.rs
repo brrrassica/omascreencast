@@ -89,6 +89,11 @@ pub struct ActiveSession {
     pub output: String,
     /// The committed mode, already clamped (D14).
     pub mode: StreamMode,
+    /// The `rikey` the client sent on `/launch`, which keys the control
+    /// channel's AES-GCM messages. `None` when the client sent none.
+    pub rikey: Option<gs_rtsp::RtspKey>,
+    /// Whether RTSP `PLAY` started the media pipeline for this session.
+    pub played: bool,
 }
 
 /// Owns the single session slot and the output lifecycle.
@@ -178,6 +183,13 @@ impl SessionManager {
     #[must_use]
     pub fn active(&self) -> Option<ActiveSession> {
         self.lock().clone()
+    }
+
+    /// Record that RTSP `PLAY` started the media pipeline.
+    pub fn mark_played(&self) {
+        if let Some(active) = self.lock().as_mut() {
+            active.played = true;
+        }
     }
 
     /// Record that the client connection ended while a session is live.
@@ -284,6 +296,11 @@ impl SessionController for SessionManager {
         let active = ActiveSession {
             output: output.clone(),
             mode,
+            rikey: params
+                .rikey
+                .as_deref()
+                .and_then(|hex| gs_rtsp::RtspKey::from_hex(hex).ok()),
+            played: false,
         };
         *slot = Some(active.clone());
         drop(slot);
@@ -338,6 +355,17 @@ impl SessionController for SessionManager {
 
     fn is_streaming(&self) -> bool {
         self.active().is_some()
+    }
+
+    fn has_played(&self) -> bool {
+        self.active().is_some_and(|active| active.played)
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.disconnected_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     fn apply_drop_policy(&self, policy: &str) {

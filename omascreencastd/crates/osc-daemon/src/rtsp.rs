@@ -6,16 +6,14 @@
 //! This server turns the `gs-rtsp` message layer into a live control
 //! conversation: it answers `DESCRIBE` with the SDP for the mode the session
 //! manager committed to, binds a UDP media socket on `SETUP`, reports the port
-//! back, and transitions to streaming on `PLAY`. On `PLAY` it also starts the
-//! **test-pattern** capture loop (M2-T7) so pacing and frame timing are
-//! exercised without a compositor.
+//! back, and transitions to streaming on `PLAY`. On `PLAY` it starts the real
+//! capture -> VAAPI encode -> RTP pipeline, plus the Opus audio path when the
+//! client set up `streamid=1`.
 //!
-//! It deliberately does **not** packetise frames onto the UDP socket: that is
-//! the RTP packetiser, M3-T6. So the capture loop paces and drops frames until
-//! the packetiser lands, and the plan records M2's exit as "control flow reaches
-//! `PLAY`", not "the TV shows pixels". This is the honest boundary: a test
-//! pattern rendered but never packetised would look like a working stream that
-//! is silently blank, which is worse than a recorded gap.
+//! The test-pattern capture backend still exists for pipeline tests, but it is
+//! no longer what `PLAY` runs. A successful `PLAY` means the pipeline started;
+//! it does not by itself prove that a client decoded pixels, which is why the
+//! live interop status is tracked separately in `docs/protocol.md`.
 //!
 //! # Encrypted RTSP
 //!
@@ -28,7 +26,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
@@ -36,19 +34,22 @@ use std::time::{Duration, Instant};
 
 use gs_capture::{Capture, WaylandShm};
 use gs_encode::{
-    Encoder, EncoderConfig, FfmpegChild, OggOpusDemuxer, PixelFormat, annexb::contains_idr,
-    default_vaapi_device,
+    Encoder, EncoderConfig, FfmpegChild, OggOpusDemuxer, PixelFormat,
+    annexb::{contains_idr, strip_filler_nals}, default_vaapi_device,
 };
 use gs_http::SessionController as _;
+use gs_proto::constants::{DEFAULT_AUDIO_PORT, DEFAULT_VIDEO_PORT};
 use gs_proto::ipc::{IpcEvent, phase};
 use gs_rtsp::message::parse_request;
 use gs_rtsp::sdp::VideoSdp;
 use gs_rtsp::{Method, Response, RtspError as MessageError};
 use gs_stream::{
-    AudioPacketizer, ControlAction, ControlChannel, ControlCodec, ControlFrame, ControlKind,
-    EncodedFrame, Pacer, TimestampOrder, TimestampTracker, VideoPacketizer, timestamp_48k,
-    timestamp_90k,
+    AudioPacketizer, ControlKey, ControlKind, ControlMessage, EncodedFrame, Pacer, TimestampOrder,
+    TimestampTracker, VideoPacketizer, timestamp_48k, timestamp_90k,
+    rtp::video_frame_header,
 };
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use rusty_enet::{Event, Host, HostSettings};
 
 use crate::ipc::IpcHub;
 use crate::session::SessionManager;
@@ -65,6 +66,43 @@ pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
 /// How long the accept loop sleeps between polls while shutting down.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Where the client receives a media stream.
+///
+/// The authority is the source address of the pings the client sends on the
+/// stream's UDP socket (Sunshine learns it the same way), so it is shared with
+/// the thread that drains those pings. The `Transport` header is only the
+/// initial guess.
+type ClientAddr = Arc<Mutex<Option<SocketAddr>>>;
+
+/// Current client address, ignoring a poisoned lock.
+fn client_addr(slot: &ClientAddr) -> Option<SocketAddr> {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drain pings from a media socket and remember where they came from.
+fn spawn_ping_reader(
+    socket: Arc<UdpSocket>,
+    client: ClientAddr,
+    stop: Arc<AtomicBool>,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name(String::from("osc-ping"))
+        .spawn(move || {
+            let mut buffer = [0u8; 64];
+            while !stop.load(Ordering::SeqCst) {
+                // The socket has a read timeout, so a silent client just loops
+                // back and re-checks the stop flag.
+                if let Ok((_, address)) = socket.recv_from(&mut buffer) {
+                    let mut slot = client.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *slot != Some(address) {
+                        tracing::debug!(%address, "client media address");
+                        *slot = Some(address);
+                    }
+                }
+            }
+        })
+}
+
 /// One PLAY capture run: everything the pipeline thread needs, owned so it can
 /// outlive the RTSP connection object.
 #[derive(Debug, Clone)]
@@ -75,8 +113,10 @@ struct Pipeline {
     height: u32,
     fps: u32,
     video: Arc<UdpSocket>,
-    client: Option<SocketAddr>,
+    client: ClientAddr,
     stop: Arc<AtomicBool>,
+    /// RTP packet ceiling the client asked for on SETUP.
+    mtu: usize,
     /// CLOCK_MONOTONIC at PLAY, shared with the audio thread so both RTP
     /// timelines have the same origin.
     session_start: Duration,
@@ -99,9 +139,20 @@ struct CapturedFrame {
     data: Vec<u8>,
 }
 
-/// RTP packet size ceiling, leaving room for IP/UDP headers inside a 1500-byte
-/// Ethernet MTU.
-const RTP_MTU: usize = 1400;
+/// IPv4 and UDP headers that sit outside the RTP payload.
+const UDP_IP_HEADER_LEN: usize = 20 + 8;
+
+/// Path MTU we assume when sizing RTP packets.
+///
+/// 1400 is the smallest MTU found on ordinary Ethernet/VLAN paths and matches
+/// this host's uplink. Using the common 1500 here would emit 1428-byte IP
+/// packets that a 1400-byte link fragments, and a single lost fragment costs
+/// the client the whole frame.
+const PATH_MTU: usize = 1400;
+
+/// Largest RTP packet (UDP payload) that fits the assumed path MTU without IP
+/// fragmentation. This is the ceiling the packetiser treats as its MTU.
+const RTP_MTU: usize = PATH_MTU - UDP_IP_HEADER_LEN;
 
 /// RTP synchronisation source for this host's video stream.
 const VIDEO_SSRC: u32 = 0x4F4D_4153; // "OMAS"
@@ -116,7 +167,7 @@ const AUDIO_FRAME_MS: u64 = 20;
 #[derive(Debug, Clone)]
 struct AudioPipeline {
     socket: Arc<UdpSocket>,
-    client: SocketAddr,
+    client: ClientAddr,
     stop: Arc<AtomicBool>,
     session_start: Duration,
 }
@@ -134,6 +185,12 @@ pub struct RtspServer {
     address: SocketAddr,
     control_address: Option<SocketAddr>,
     shutdown: Arc<AtomicBool>,
+    /// Stream state shared by every RTSP connection.
+    ///
+    /// Moonlight opens a new TCP connection for each RTSP request, so the
+    /// sockets bound at `SETUP` and the capture thread started at `PLAY` must
+    /// outlive the connection that created them.
+    connection: Arc<Mutex<Connection>>,
     thread: Option<JoinHandle<()>>,
     control_thread: Option<JoinHandle<()>>,
     reaper_thread: Option<JoinHandle<()>>,
@@ -168,19 +225,25 @@ impl RtspServer {
         control.set_read_timeout(Some(POLL_INTERVAL))?;
         let control_address = control.local_addr().ok();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let connection = Arc::new(Mutex::new(Connection::new(sessions.clone(), hub.clone())));
+        connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .control_port = control_port;
         let thread = {
             let shutdown = Arc::clone(&shutdown);
-            let sessions = Arc::clone(&sessions);
+            let connection = Arc::clone(&connection);
             thread::Builder::new()
                 .name(String::from("osc-rtsp"))
-                .spawn(move || accept_loop(listener, sessions, hub, shutdown, bind))?
+                .spawn(move || accept_loop(listener, connection, shutdown, bind))?
         };
         let control_thread = {
             let shutdown = Arc::clone(&shutdown);
             let sessions = Arc::clone(&sessions);
+            let connection = Arc::clone(&connection);
             thread::Builder::new()
                 .name(String::from("osc-control"))
-                .spawn(move || control_loop(control, sessions, shutdown))?
+                .spawn(move || control_loop(control, sessions, shutdown, connection))?
         };
         let reaper_thread = {
             let shutdown = Arc::clone(&shutdown);
@@ -198,6 +261,7 @@ impl RtspServer {
             address,
             control_address,
             shutdown,
+            connection,
             thread: Some(thread),
             control_thread: Some(control_thread),
             reaper_thread: Some(reaper_thread),
@@ -230,6 +294,13 @@ impl RtspServer {
         if let Some(thread) = self.reaper_thread.take() {
             let _ = thread.join();
         }
+        // The capture thread is owned by the shared connection, not by the
+        // listener threads, so join it here or the process could exit with it
+        // still sending frames.
+        self.connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reset();
     }
 }
 
@@ -241,20 +312,18 @@ impl Drop for RtspServer {
 
 fn accept_loop(
     listener: TcpListener,
-    sessions: Arc<SessionManager>,
-    hub: IpcHub,
+    connection: Arc<Mutex<Connection>>,
     shutdown: Arc<AtomicBool>,
     bind: Ipv4Addr,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _address)) => {
-                let sessions = Arc::clone(&sessions);
-                let hub = hub.clone();
+                let connection = Arc::clone(&connection);
                 let shutdown = Arc::clone(&shutdown);
                 let _ = thread::Builder::new()
                     .name(String::from("osc-rtsp-conn"))
-                    .spawn(move || serve_connection(stream, sessions, hub, shutdown, bind));
+                    .spawn(move || serve_connection(stream, connection, shutdown, bind));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(POLL_INTERVAL);
@@ -266,74 +335,104 @@ fn accept_loop(
 
 /// Serve the GameStream control channel.
 ///
-/// The opcode table is provisional (see `gs_stream::control`), so an
-/// unrecognised packet is discarded rather than treated as a protocol error:
-/// a newer client must not be able to wedge the host.
-fn control_loop(socket: UdpSocket, sessions: Arc<SessionManager>, shutdown: Arc<AtomicBool>) {
-    let mut codec = ControlCodec::new();
-    let mut channel = ControlChannel::new(
-        monotonic_now(),
-        Duration::from_secs(5),
-        Duration::from_secs(15),
-    );
-    let mut last_client: Option<SocketAddr> = None;
-    let mut buffer = [0u8; 2048];
+/// The channel is ENet over UDP, and every application message on it is
+/// AES-GCM encrypted with the `rikey` from `/launch`. An unrecognised message
+/// is discarded rather than treated as a protocol error: a newer client must
+/// not be able to wedge the host.
+fn control_loop(
+    socket: UdpSocket,
+    sessions: Arc<SessionManager>,
+    shutdown: Arc<AtomicBool>,
+    connection: Arc<Mutex<Connection>>,
+) {
+    let mut host = match Host::new(socket, HostSettings::default()) {
+        Ok(host) => host,
+        Err(error) => {
+            tracing::warn!(?error, "control channel could not start");
+            return;
+        }
+    };
     while !shutdown.load(Ordering::SeqCst) {
-        match socket.recv_from(&mut buffer) {
-            Ok((read, source)) => {
-                last_client = Some(source);
-                codec.push(&buffer[..read]);
-                loop {
-                    let frame = match codec.next_frame() {
-                        Ok(Some(frame)) => frame,
-                        Ok(None) => break,
-                        Err(error) => {
-                            tracing::warn!(%error, "control frame rejected");
-                            break;
-                        }
-                    };
-                    match channel.on_frame(&frame, monotonic_now()) {
-                        ControlAction::ReplyPing(payload) => {
-                            let reply = ControlFrame::new(ControlKind::Ping, payload);
-                            let _ = socket.send_to(&reply.encode(), source);
-                        }
-                        ControlAction::Terminate(reason) => {
-                            tracing::info!(%reason, "control channel asked to end the session");
-                            let _ = sessions.cancel();
-                        }
-                        ControlAction::RequestIdr => {
-                            tracing::debug!("client requested an IDR; encoder hand-off is pending");
-                        }
-                        ControlAction::DiscardInput
-                        | ControlAction::None
-                        | ControlAction::SendPing => {}
-                    }
+        loop {
+            match host.service() {
+                Ok(Some(event)) => handle_control_event(event, &sessions, &connection),
+                Ok(None) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    tracing::warn!(%error, "control channel failed");
+                    break;
                 }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => {
-                tracing::warn!(%error, "control channel read failed");
-                break;
+        }
+        host.flush();
+        // Wait for the next datagram (or the shutdown flag) instead of
+        // spinning; the ENet socket is non-blocking.
+        let mut fds = [PollFd::new(host.socket().as_fd(), PollFlags::POLLIN)];
+        let _ = poll(&mut fds, PollTimeout::from(20u16));
+    }
+}
+
+fn handle_control_event(
+    event: Event<'_, UdpSocket>,
+    sessions: &SessionManager,
+    connection: &Mutex<Connection>,
+) {
+    match event {
+        Event::Connect { peer, data } => {
+            tracing::debug!(connect_data = data, "control channel connected");
+            // Match the client's own patience: a silent peer is gone.
+            peer.set_timeout(2, 10_000, 10_000);
+        }
+        Event::Disconnect { data, .. } => {
+            tracing::info!(data, "control channel disconnected");
+            // The client may be reconnecting: keep the output for the grace
+            // window instead of tearing the session down immediately.
+            if sessions.is_streaming() {
+                sessions.mark_disconnected(Instant::now());
+                connection
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reset();
             }
         }
-        match channel.poll(monotonic_now()) {
-            ControlAction::SendPing => {
-                if let Some(client) = last_client {
-                    let ping = ControlFrame::new(ControlKind::Ping, Vec::new());
-                    let _ = socket.send_to(&ping.encode(), client);
-                }
+        Event::Receive { packet, .. } => {
+            let key = sessions
+                .active()
+                .and_then(|active| active.rikey)
+                .and_then(|key| ControlKey::from_bytes(key.as_bytes()).ok());
+            let Some(key) = key else {
+                tracing::warn!("control message arrived without a launch key");
+                return;
+            };
+            match key.decrypt(packet.data()) {
+                Ok(Some(message)) => handle_control_message(&message, sessions, connection),
+                Ok(None) => tracing::debug!("control envelope not supported"),
+                Err(error) => tracing::warn!(%error, "control message rejected"),
             }
-            ControlAction::Terminate(reason) => {
-                tracing::info!(%reason, "control channel timed out");
-                let _ = sessions.cancel();
-                break;
-            }
-            _ => {}
         }
+    }
+}
+
+fn handle_control_message(
+    message: &ControlMessage,
+    sessions: &SessionManager,
+    connection: &Mutex<Connection>,
+) {
+    match message.kind() {
+        ControlKind::Ping => tracing::debug!("control ping"),
+        ControlKind::LossStats => {}
+        ControlKind::RequestIdr => {
+            tracing::debug!("client requested an IDR; encoder hand-off is pending");
+        }
+        ControlKind::Termination => {
+            tracing::info!("control channel asked to end the session");
+            let _ = sessions.cancel();
+            connection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reset();
+        }
+        ControlKind::Input | ControlKind::Unknown(_) => {}
     }
 }
 
@@ -351,6 +450,10 @@ struct Connection {
     peer: Option<SocketAddr>,
     /// The default-route interface every socket binds to (D16).
     bind: Ipv4Addr,
+    /// UDP port of the control channel, reported to `SETUP streamid=2`.
+    control_port: u16,
+    /// RTP packet ceiling, lowered to what the client asked for on SETUP.
+    video_mtu: usize,
     stop_capture: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
 }
@@ -367,9 +470,24 @@ impl Connection {
             audio_thread: None,
             peer: None,
             bind: Ipv4Addr::UNSPECIFIED,
+            control_port: gs_proto::DEFAULT_CONTROL_PORT,
+            video_mtu: RTP_MTU,
             stop_capture: Arc::new(AtomicBool::new(false)),
             capture_thread: None,
         }
+    }
+
+    /// Drop the whole stream: capture threads, media sockets and addresses.
+    ///
+    /// The next session starts from a clean slate instead of inheriting the
+    /// previous client's RTP ports.
+    fn reset(&mut self) {
+        self.stop_capture();
+        self.video_socket = None;
+        self.audio_socket = None;
+        self.client_video_addr = None;
+        self.client_audio_addr = None;
+        self.video_mtu = RTP_MTU;
     }
 
     fn stop_capture(&mut self) {
@@ -387,39 +505,39 @@ impl Connection {
 
 fn serve_connection(
     mut stream: TcpStream,
-    sessions: Arc<SessionManager>,
-    hub: IpcHub,
+    connection: Arc<Mutex<Connection>>,
     shutdown: Arc<AtomicBool>,
     bind: Ipv4Addr,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let peer = stream.peer_addr().ok();
-    serve_stream(&mut stream, sessions, hub, shutdown, peer, bind);
+    serve_stream(&mut stream, &connection, shutdown, peer, bind);
 }
 
-/// The connection loop over anything readable and writable, so a broken stream
-/// can stand in for a dead TCP client in tests (#106).
+/// Serve one RTSP request on one TCP connection.
+///
+/// Moonlight opens a fresh connection per request and reads the response
+/// until the server closes it, exactly like Sunshine, which shuts the socket
+/// down after every message. The stream state therefore lives in the shared
+/// [`Connection`], not here: closing this socket must not stop a capture that
+/// `PLAY` started.
 fn serve_stream(
     stream: &mut (impl Read + Write),
-    sessions: Arc<SessionManager>,
-    hub: IpcHub,
+    connection: &Arc<Mutex<Connection>>,
     shutdown: Arc<AtomicBool>,
     peer: Option<SocketAddr>,
     bind: Ipv4Addr,
 ) {
-    let mut connection = Connection::new(sessions, hub);
-    connection.peer = peer;
-    connection.bind = bind;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
-            break;
+            return;
         }
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return,
             Ok(count) => buffer.extend_from_slice(&chunk[..count]),
             Err(error)
                 if matches!(
@@ -429,44 +547,34 @@ fn serve_stream(
             {
                 continue;
             }
-            Err(_) => break,
+            Err(_) => return,
         }
 
-        loop {
-            match parse_request(&buffer) {
-                Ok((request, consumed)) => {
-                    buffer.drain(..consumed);
-                    let response = handle_request(&mut connection, &request);
-                    if stream.write_all(&response.serialize()).is_err() {
-                        // A dead socket ends the connection, but a capture
-                        // thread started by an earlier PLAY must not outlive
-                        // it: nothing else will join it (#106).
-                        connection.stop_capture();
-                        return;
-                    }
-                    let _ = stream.flush();
-                    if request.method == Method::Teardown {
-                        connection.stop_capture();
-                        return;
-                    }
-                }
-                Err(MessageError::Incomplete) => break,
-                Err(error) => {
-                    let response = Response::new(400, "Bad Request");
-                    let _ = stream.write_all(&response.serialize());
-                    tracing::debug!(%error, "rejected malformed RTSP request");
-                    connection.stop_capture();
-                    return;
-                }
+        match parse_request(&buffer) {
+            Ok((request, _consumed)) => {
+                let response = {
+                    let mut state = connection
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.peer = peer;
+                    state.bind = bind;
+                    handle_request(&mut state, &request)
+                };
+                let _ = stream.write_all(&response.serialize());
+                let _ = stream.flush();
+                // One request per connection: the client is waiting for this
+                // close to finish reading the response.
+                return;
+            }
+            Err(MessageError::Incomplete) => continue,
+            Err(error) => {
+                let response = Response::new(400, "Bad Request");
+                let _ = stream.write_all(&response.serialize());
+                tracing::debug!(%error, "rejected malformed RTSP request");
+                return;
             }
         }
     }
-    connection.stop_capture();
-    // The client is gone without a TEARDOWN: start the bounded reconnect
-    // window rather than leaking the output (M6-T3).
-    connection
-        .sessions
-        .mark_disconnected(std::time::Instant::now());
 }
 
 fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Response {
@@ -490,11 +598,24 @@ fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Re
         Method::Setup => setup(connection, request, with_cseq),
         Method::Play => play(connection, with_cseq),
         Method::Teardown => {
-            connection.stop_capture();
+            connection.reset();
             let _ = connection.sessions.cancel();
             with_cseq(Response::ok())
         }
-        Method::Announce => with_cseq(Response::ok()),
+        Method::Announce => {
+            // Moonlight puts `x-nv-video[0].packetSize` in the ANNOUNCE SDP,
+            // not in SETUP. It is the client's receive buffer size; a larger
+            // RTP packet is truncated and the frame discarded as corrupt.
+            if let Some(size) = parse_packet_size(&request.body) {
+                connection.video_mtu = size.clamp(200, RTP_MTU);
+                tracing::debug!(
+                    packet_size = size,
+                    using = connection.video_mtu,
+                    "client packet size (ANNOUNCE)"
+                );
+            }
+            with_cseq(Response::ok())
+        }
     }
 }
 
@@ -520,30 +641,71 @@ fn setup(
     request: &gs_rtsp::Request,
     wrap: impl FnOnce(Response) -> Response,
 ) -> Response {
-    // Moonlight sets up each stream separately: streamid=0 is video and
-    // streamid=1 is audio, each with its own UDP port pair.
-    let is_audio = request.uri.contains("streamid=1");
+    // Moonlight sets up each stream separately, naming it in the URI:
+    // streamid=audio, streamid=video and streamid=control (older clients use
+    // the numeric streamid=1/0/2 instead), each with its own UDP port pair.
+    // The control socket is already bound for the whole daemon lifetime, so
+    // report its port instead of binding another one.
+    if request.uri.contains("streamid=control") || request.uri.contains("streamid=2") {
+        let mut transport =
+            format!("RTP/AVP/UDP;unicast;server_port={}", connection.control_port);
+        if let Some(client_port) = parse_client_port(request.headers.get("transport")) {
+            transport.push_str(";client_port=");
+            transport.push_str(&client_port);
+        }
+        let mut response = Response::ok();
+        response.headers.insert("Transport", transport);
+        response.headers.insert("Session", "1");
+        return wrap(response);
+    }
+    let is_audio = request.uri.contains("streamid=audio") || request.uri.contains("streamid=1");
     let slot = if is_audio {
         &mut connection.audio_socket
     } else {
         &mut connection.video_socket
     };
     if slot.is_none() {
-        match UdpSocket::bind(SocketAddr::from((connection.bind, 0))) {
-            Ok(socket) => {
-                let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
-                *slot = Some(Arc::new(socket));
-            }
+        // Bind the GameStream media ports (video 47998, audio 48000) rather
+        // than an ephemeral one: clients send their RTP pings to the advertised
+        // `server_port`, and host firewalls (UFW here allows 47998:48010) only
+        // let those through. The Transport header still reports the actual
+        // port, so falling back to an ephemeral one keeps the stream working
+        // when the preferred port is taken on an unfiltered network.
+        let preferred = if is_audio {
+            DEFAULT_AUDIO_PORT
+        } else {
+            DEFAULT_VIDEO_PORT
+        };
+        let socket = match UdpSocket::bind(SocketAddr::from((connection.bind, preferred))) {
+            Ok(socket) => socket,
             Err(error) => {
-                tracing::warn!(%error, "could not bind a media UDP socket");
-                return Response::new(500, "Internal Server Error");
+                tracing::warn!(
+                    %error,
+                    port = preferred,
+                    "preferred media port unavailable; using an ephemeral port"
+                );
+                match UdpSocket::bind(SocketAddr::from((connection.bind, 0))) {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not bind a media UDP socket");
+                        return Response::new(500, "Internal Server Error");
+                    }
+                }
             }
-        }
+        };
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
+        *slot = Some(Arc::new(socket));
     }
     let port = slot
         .as_ref()
         .and_then(|socket| socket.local_addr().ok())
         .map_or(0, |address| address.port());
+    if !is_audio && let Some(size) = parse_packet_size(&request.body) {
+        // The client's receive buffer is exactly this size; a larger RTP
+        // packet would be truncated and the frame discarded as corrupt.
+        connection.video_mtu = size.clamp(200, RTP_MTU);
+        tracing::debug!(packet_size = size, using = connection.video_mtu, "client packet size");
+    }
     let client_port = parse_client_port(request.headers.get("transport"));
     if let (Some(peer), Some(client_port)) = (connection.peer, client_port.as_deref())
         && let Some(rtp_port) = parse_rtp_port(client_port)
@@ -555,6 +717,12 @@ fn setup(
             connection.client_video_addr = Some(address);
         }
     }
+    tracing::debug!(
+        audio = is_audio,
+        server_port = port,
+        client = ?if is_audio { connection.client_audio_addr } else { connection.client_video_addr },
+        "media SETUP"
+    );
     let mut transport = format!("RTP/AVP/UDP;unicast;server_port={port}");
     if let Some(client_port) = &client_port {
         transport.push_str(";client_port=");
@@ -594,6 +762,17 @@ fn play_with(
         let hub = Arc::new(connection.hub.clone());
         let output = active.output.clone();
         let session_start = monotonic_now();
+        // The client's RTP port is where its pings come from, not what the
+        // `Transport` header claims, so the socket is drained for them while
+        // the stream runs.
+        let video_client: ClientAddr = Arc::new(Mutex::new(connection.client_video_addr));
+        if let Err(error) = spawn_ping_reader(
+            Arc::clone(&video),
+            Arc::clone(&video_client),
+            Arc::clone(&stop),
+        ) {
+            tracing::warn!(%error, "video ping reader could not be spawned");
+        }
         let pipeline = Pipeline {
             hub: Arc::clone(&hub),
             output: output.clone(),
@@ -601,20 +780,27 @@ fn play_with(
             height: u32::from(active.mode.height),
             fps: u32::from(active.mode.fps),
             video,
-            client: connection.client_video_addr,
+            client: video_client,
             stop: Arc::clone(&stop),
+            mtu: connection.video_mtu,
             session_start,
         };
         match spawn(pipeline) {
             Ok(thread) => {
                 connection.capture_thread = Some(thread);
-                if let (Some(socket), Some(client)) = (
-                    connection.audio_socket.as_ref(),
-                    connection.client_audio_addr,
-                ) {
+                if let Some(socket) = connection.audio_socket.as_ref().map(Arc::clone) {
+                    let audio_client: ClientAddr =
+                        Arc::new(Mutex::new(connection.client_audio_addr));
+                    if let Err(error) = spawn_ping_reader(
+                        Arc::clone(&socket),
+                        Arc::clone(&audio_client),
+                        Arc::clone(&connection.stop_capture),
+                    ) {
+                        tracing::warn!(%error, "audio ping reader could not be spawned");
+                    }
                     let audio = AudioPipeline {
-                        socket: Arc::clone(socket),
-                        client,
+                        socket,
+                        client: audio_client,
                         stop: Arc::clone(&connection.stop_capture),
                         session_start,
                     };
@@ -642,6 +828,7 @@ fn play_with(
             }
         }
     }
+    connection.sessions.mark_played();
     let mut response = Response::ok();
     response.headers.insert("Session", "1");
     wrap(response)
@@ -759,71 +946,171 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
         ));
         return;
     }
-    let mut pacer = Pacer::new(config.bitrate_kbps, 20, Duration::ZERO);
-    let mut packetizer = VideoPacketizer::new(VIDEO_SSRC, RTP_MTU);
-    let start = Instant::now();
-    let mut frame_index: u32 = 0;
-    let mut timestamps = TimestampTracker::default();
+    // Wait briefly for the client's first media ping so the opening IDR
+    // (which carries SPS/PPS) is not sent before we know where to send it.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while client_addr(&pipeline.client).is_none()
+        && !pipeline.stop.load(Ordering::SeqCst)
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut output = EncoderOutput {
+        pipeline: &pipeline,
+        // A CBR encoder produces a whole GOP's worth of bits as one IDR burst
+        // (~1 MB at 25 Mbps with a 60-frame GOP). With a 20 ms bucket that
+        // burst trickles out over a third of a second: capture blocks and
+        // drops frames, the client's decoder starves, and the keyframe itself
+        // arrives late. Allow one second of bitrate so a keyframe leaves at
+        // link rate; the encoder's CBR still bounds the average.
+        pacer: Pacer::new(config.bitrate_kbps, 1_000, Duration::ZERO),
+        packetizer: VideoPacketizer::new(VIDEO_SSRC, pipeline.mtu),
+        start: Instant::now(),
+        // Moonlight's video depacketizer starts at frame 1 and rejects frame 0.
+        frame_index: 1,
+        timestamps: TimestampTracker::default(),
+        pending: std::collections::VecDeque::new(),
+        last_captured_at: Duration::ZERO,
+    };
+    let mut failed = false;
     while let Ok(frame) = receiver.recv() {
         if pipeline.stop.load(Ordering::SeqCst) {
             break;
         }
         if let Err(error) = encoder.write_frame(&frame.data) {
-            pipeline.hub.emit(&IpcEvent::session_phase(
-                &pipeline.output,
-                phase::ERROR,
-                Some(format!("encoder stopped: {error}")),
-            ));
+            emit_encoder_error(&pipeline, &error);
+            failed = true;
             break;
         }
-        match encoder.next_access_unit() {
-            Ok(Some(nal)) => {
-                // Stamp at capture: the timestamp comes from the frame that
-                // produced this access unit, not from when it was read.
-                let timestamp =
-                    timestamp_90k(frame.captured_at.saturating_sub(pipeline.session_start));
-                if timestamps.observe(timestamp) == TimestampOrder::Regressed {
-                    tracing::warn!(
-                        module = "encode",
-                        timestamp,
-                        regressions = timestamps.regressions(),
-                        "non-monotonic RTP timestamp"
-                    );
-                }
-                let keyframe = contains_idr(&nal);
-                let packets = packetizer.packetize(
-                    EncodedFrame {
-                        frame_index,
-                        data: &nal,
-                        is_keyframe: keyframe,
-                    },
-                    timestamp,
-                );
-                frame_index = frame_index.wrapping_add(1);
-                for packet in packets {
-                    let delay = pacer.delay_for(packet.len(), start.elapsed());
-                    if !delay.is_zero() {
-                        thread::sleep(delay);
-                    }
-                    if let Some(client) = pipeline.client
-                        && let Err(error) = pipeline.video.send_to(&packet, client)
-                    {
-                        tracing::warn!(%error, "video RTP send failed");
-                    }
+        output.pending.push_back(frame.captured_at);
+        // The encoder holds a frame or two before emitting an access unit, so
+        // blocking here after every write would deadlock: nothing is ready
+        // yet, and the encoder waits for more input. Drain whatever is ready
+        // and keep feeding it instead.
+        loop {
+            match encoder.try_next_access_unit() {
+                Ok(Some(nal)) => output.send(&nal),
+                Ok(None) => break,
+                Err(error) => {
+                    emit_encoder_error(&pipeline, &error);
+                    failed = true;
+                    break;
                 }
             }
-            Ok(None) => break,
-            Err(error) => {
-                pipeline.hub.emit(&IpcEvent::session_phase(
-                    &pipeline.output,
-                    phase::ERROR,
-                    Some(format!("encoder stopped: {error}")),
-                ));
-                break;
+        }
+        if failed {
+            break;
+        }
+    }
+    if !failed {
+        // End of input: close stdin so the encoder flushes, then take the tail.
+        encoder.close_input();
+        loop {
+            match encoder.next_access_unit() {
+                Ok(Some(nal)) => output.send(&nal),
+                Ok(None) => break,
+                Err(error) => {
+                    emit_encoder_error(&pipeline, &error);
+                    break;
+                }
             }
         }
     }
     let _ = encoder.stop();
+}
+
+fn emit_encoder_error(pipeline: &Pipeline, error: &gs_encode::EncodeError) {
+    pipeline.hub.emit(&IpcEvent::session_phase(
+        &pipeline.output,
+        phase::ERROR,
+        Some(format!("encoder stopped: {error}")),
+    ));
+}
+
+/// Packetise and pace encoded access units onto the video RTP socket.
+struct EncoderOutput<'a> {
+    pipeline: &'a Pipeline,
+    pacer: Pacer,
+    packetizer: VideoPacketizer,
+    start: Instant,
+    frame_index: u32,
+    timestamps: TimestampTracker,
+    /// Capture time of each frame written but not yet turned into an access
+    /// unit, so a buffered unit is stamped with the frame that produced it.
+    pending: std::collections::VecDeque<Duration>,
+    /// Capture time of the last frame that produced an access unit, used for
+    /// the tail flushed after end of input.
+    last_captured_at: Duration,
+}
+
+impl EncoderOutput<'_> {
+    fn send(&mut self, nal: &[u8]) {
+        // Drop VAAPI's CBR filler NALs. They precede the parameter sets in an
+        // IDR access unit, and Moonlight treats a leading filler NAL as picture
+        // data: the decode unit then starts without SPS/PPS and the client
+        // asks for a new IDR. Sunshine never sends filler data either.
+        let stripped = strip_filler_nals(nal);
+        let nal = stripped.as_slice();
+        let captured_at = match self.pending.pop_front() {
+            Some(captured_at) => {
+                self.last_captured_at = captured_at;
+                captured_at
+            }
+            None => self.last_captured_at,
+        };
+        // Stamp at capture: the timestamp comes from the frame that produced
+        // this access unit, not from when it was read.
+        let timestamp = timestamp_90k(captured_at.saturating_sub(self.pipeline.session_start));
+        if self.timestamps.observe(timestamp) == TimestampOrder::Regressed {
+            tracing::warn!(
+                module = "encode",
+                timestamp,
+                regressions = self.timestamps.regressions(),
+                "non-monotonic RTP timestamp"
+            );
+        }
+        let keyframe = contains_idr(nal);
+        let max_payload = self.packetizer.max_payload().max(1);
+        let total_payload = nal.len() + gs_stream::rtp::VIDEO_FRAME_HEADER_LEN;
+        let last_payload_len = (total_payload - 1) % max_payload + 1;
+        let mut payload = Vec::with_capacity(gs_stream::rtp::VIDEO_FRAME_HEADER_LEN + nal.len());
+        video_frame_header(
+            &mut payload,
+            keyframe,
+            0,
+            u16::try_from(last_payload_len).unwrap_or(0),
+        );
+        payload.extend_from_slice(nal);
+        let packets = self.packetizer.packetize(
+            EncodedFrame {
+                frame_index: self.frame_index,
+                data: &payload,
+                is_keyframe: keyframe,
+            },
+            timestamp,
+        );
+        if self.frame_index % 60 == 0 {
+            tracing::debug!(
+                frame = self.frame_index,
+                timestamp,
+                client = ?client_addr(&self.pipeline.client),
+                packets = packets.len(),
+                "video RTP"
+            );
+        }
+        self.frame_index = self.frame_index.wrapping_add(1);
+        for packet in packets {
+            let delay = self.pacer.delay_for(packet.len(), self.start.elapsed());
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            if let Some(client) = client_addr(&self.pipeline.client)
+                && let Err(error) = self.pipeline.video.send_to(&packet, client)
+            {
+                tracing::warn!(%error, "video RTP send failed");
+            }
+        }
+    }
 }
 
 /// CLOCK_MONOTONIC, the clock `wlr-screencopy` timestamps frames with.
@@ -907,7 +1194,9 @@ fn audio_loop(pipeline: AudioPipeline) {
             });
             next_timestamp = Some(timestamp + Duration::from_millis(AUDIO_FRAME_MS));
             let rtp = packetizer.packetize(&packet, timestamp_48k(timestamp));
-            if let Err(error) = pipeline.socket.send_to(&rtp, pipeline.client) {
+            if let Some(client) = client_addr(&pipeline.client)
+                && let Err(error) = pipeline.socket.send_to(&rtp, client)
+            {
                 tracing::warn!(%error, "audio RTP send failed");
             }
         }
@@ -1008,6 +1297,19 @@ fn parse_client_port(transport: Option<&str>) -> Option<String> {
 /// The RTP half of a `client_port=NNNN-NNNN` pair.
 fn parse_rtp_port(client_port: &str) -> Option<u16> {
     client_port.split('-').next()?.trim().parse().ok()
+}
+
+/// The client's `x-nv-video[0].packetSize` from the SETUP body, if sent.
+fn parse_packet_size(body: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(body).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("a=").unwrap_or(line);
+        if let Some(value) = line.strip_prefix("x-nv-video[0].packetSize:") {
+            return value.trim().parse().ok();
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1180,8 +1482,9 @@ mod tests {
             height: 720,
             fps: 30,
             video: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
-            client: None,
+            client: Arc::new(Mutex::new(None)),
             stop,
+            mtu: RTP_MTU,
             session_start: Duration::ZERO,
         });
         match events.try_recv().unwrap() {
@@ -1198,62 +1501,140 @@ mod tests {
         assert!(events.try_recv().is_err());
     }
 
-    #[test]
-    fn a_write_failure_after_play_stops_the_capture_thread() {
-        let (sessions, connection) = connection();
-        sessions.launch(&params()).unwrap();
+    /// A TCP stand-in: serves preloaded request bytes and records the reply.
+    struct MemoryStream {
+        input: Vec<u8>,
+        output: Vec<u8>,
+    }
 
-        // Every write fails, as if the client dropped the TCP connection
-        // right after sending PLAY.
-        struct BrokenStream;
-        impl Read for BrokenStream {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                Ok(0)
+    impl MemoryStream {
+        fn new(request: &[u8]) -> Self {
+            Self {
+                input: request.to_vec(),
+                output: Vec::new(),
             }
         }
-        impl Write for BrokenStream {
-            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-                Err(io::Error::other("broken pipe"))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
+    }
+
+    impl Read for MemoryStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.input.len().min(buf.len());
+            buf[..count].copy_from_slice(&self.input[..count]);
+            self.input.drain(..count);
+            Ok(count)
         }
-        let mut stream = BrokenStream;
+    }
 
-        serve_stream(
-            &mut stream,
-            sessions,
-            IpcHub::new(),
-            Arc::new(AtomicBool::new(false)),
-            None,
-            Ipv4Addr::UNSPECIFIED,
-        );
+    impl Write for MemoryStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
 
-        // The capture thread started by PLAY must have been joined, not left
-        // pacing frames against a dead connection.
-        assert!(connection.capture_thread.is_none());
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
-    fn a_control_ping_is_echoed_on_the_bound_udp_port() {
+    fn a_setup_survives_the_connection_that_served_it() {
+        // Moonlight sends every RTSP request on its own TCP connection, so
+        // the UDP socket bound by SETUP must live in the shared state, not in
+        // the connection that handled the request.
+        let (sessions, connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        let mut stream = MemoryStream::new(
+            b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n",
+        );
+
+        serve_stream(
+            &mut stream,
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
+            Ipv4Addr::LOCALHOST,
+        );
+
+        let response = String::from_utf8(stream.output).unwrap();
+        assert!(response.starts_with("RTSP/1.0 200 OK"), "{response}");
+        let state = shared.lock().unwrap();
+        assert!(state.video_socket.is_some());
+        assert_eq!(state.client_video_addr.unwrap().port(), 5000);
+    }
+
+    #[test]
+    fn a_control_client_completes_the_enet_handshake() {
         let sessions = Arc::new(SessionManager::with_outputs(
             Arc::new(CountingOutputs::default()),
             IpcHub::new(),
         ));
         let server = RtspServer::bind(Ipv4Addr::LOCALHOST, 0, 0, sessions, IpcHub::new()).unwrap();
         let control = server.control_address().unwrap();
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client = Host::new(socket, HostSettings::default()).unwrap();
+        client.connect(control, 2, 0).unwrap();
+        let mut connected = false;
+        for _ in 0..100 {
+            while let Some(event) = client.service().unwrap() {
+                if matches!(event, Event::Connect { .. }) {
+                    connected = true;
+                }
+            }
+            if connected {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(connected, "the ENet connect handshake never completed");
+    }
+
+    #[test]
+    fn announce_lowers_the_video_mtu_to_the_client_packet_size() {
+        let (sessions, mut connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let mut request = gs_rtsp::Request::new(Method::Announce, "rtsp://host");
+        request.body = b"v=0\r\na=x-nv-video[0].packetSize:1392\r\n".to_vec();
+        assert_eq!(handle_request(&mut connection, &request).status, 200);
+        // 1392 is within the client's buffer but the packetiser ceiling keeps
+        // the RTP packet inside the path MTU.
+        assert_eq!(connection.video_mtu, RTP_MTU);
+        assert!(RTP_MTU + UDP_IP_HEADER_LEN <= PATH_MTU);
+    }
+
+    #[test]
+    fn packet_size_is_read_from_the_setup_body() {
+        assert_eq!(
+            parse_packet_size(b"a=x-nv-video[0].packetSize:1024\r\n"),
+            Some(1024)
+        );
+        assert_eq!(parse_packet_size(b"x-nv-video[0].packetSize:500"), Some(500));
+        assert_eq!(
+            parse_packet_size(b"a=x-nv-audio.surround.numChannels:2"),
+            None
+        );
+        assert_eq!(parse_packet_size(b"a=x-nv-video[0].packetSize:nope"), None);
+    }
+
+    #[test]
+    fn ping_reader_learns_the_client_address() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
-        let frame = ControlFrame::new(ControlKind::Ping, vec![1, 2, 3]).encode();
-        client.send_to(&frame, control).unwrap();
-        let mut buffer = [0u8; 64];
-        let (read, _) = client.recv_from(&mut buffer).unwrap();
-        let (reply, _) = ControlFrame::decode(&buffer[..read]).unwrap().unwrap();
-        assert_eq!(reply.kind(), ControlKind::Ping);
-        assert_eq!(reply.payload, vec![1, 2, 3]);
+        let client: ClientAddr = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader =
+            spawn_ping_reader(Arc::clone(&socket), Arc::clone(&client), Arc::clone(&stop)).unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"PING", socket.local_addr().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client_addr(&client).is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::SeqCst);
+        reader.join().unwrap();
+        assert_eq!(client_addr(&client), Some(sender.local_addr().unwrap()));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! `omascreencastd` — the 0.2.0 GameStream host.
 //!
-//! M1 lands the identity, pairing, trust store, and IPC surface. `serve` starts
-//! the HTTPS listener, the event socket, and the control socket; `pair` drives
-//! operator approval over the control socket. RTSP and streaming arrive in M2.
+//! `serve` starts mDNS, the HTTPS control listener, the plaintext discovery
+//! listener, RTSP, the event socket, and the control socket; `pair` drives
+//! operator approval over the control socket.
 //!
 //! One binary with subcommands is D13: there is deliberately no second CLI.
 
@@ -62,12 +62,13 @@ enum Command {
         /// HTTPS port; `0` asks the OS for an ephemeral port.
         #[arg(long, default_value_t = gs_proto::DEFAULT_HTTPS_PORT)]
         https_port: u16,
-        /// Plaintext discovery port that answers only `/serverinfo`; `0` asks
-        /// the OS for an ephemeral port. Matches the captured host's split,
-        /// where 47989 is unauthenticated discovery and 47984 is trusted TLS.
+        /// Plaintext discovery port; `0` asks the OS for an ephemeral port.
+        /// It serves `/serverinfo` and the unpaired read/pairing routes, but
+        /// no session route: 47989 is unauthenticated discovery, 47984 is
+        /// trusted TLS.
         #[arg(long, default_value_t = gs_proto::DEFAULT_HTTP_PORT)]
         http_port: u16,
-        /// RTSP port advertised to clients (bound in M2).
+        /// RTSP port advertised to clients and bound by `serve`.
         #[arg(long, default_value_t = gs_proto::DEFAULT_RTSP_PORT)]
         rtsp_port: u16,
         /// MAC address to advertise. Defaults to a locally-administered value
@@ -160,7 +161,6 @@ fn serve(
         http_port,
         rtsp_port,
         gs_proto::DEFAULT_CONTROL_PORT,
-        gs_proto::DEFAULT_VIDEO_PORT,
     );
     let conflicts = osc_daemon::check_ports(bind, &specs);
     if !conflicts.is_empty() {
@@ -190,6 +190,7 @@ fn serve(
         mac,
         local_ip,
         https_port,
+        http_port,
         rtsp_port,
     );
     // M6-T1/T4: converge any record a crash left behind before a new session
@@ -224,8 +225,9 @@ fn serve(
     let mut ipc = IpcServer::bind(osc_daemon::socket_path()?, event_hub)?;
     let mut control = ControlServer::bind(control_path()?, command_handler(state.clone()))?;
     let mut https = HttpServer::bind(bind, https_port, state.clone())?;
-    // Discovery is a separate plaintext socket that answers only `/serverinfo`,
-    // mirroring the captured host. It never exposes a pairing or launch route.
+    // Discovery is a separate plaintext socket. It serves `/serverinfo` and the
+    // routes open to an unpaired client (including the pairing phases), but no
+    // session route, mirroring the captured host.
     let mut discovery = DiscoveryServer::bind(bind, http_port, state.clone())?;
     let mut rtsp = RtspServer::bind(
         bind,
@@ -245,7 +247,7 @@ fn serve(
         app_version: gs_proto::PROTOCOL_VERSION.to_owned(),
         gfe_version: gs_proto::SERVER_FEATURE_VERSION.to_owned(),
         address: local_ip,
-        https_port: https.local_addr().port(),
+        http_port: discovery.local_addr().port(),
     };
     let advertiser = match gs_mdns::Advertiser::start(&advertisement) {
         Ok(advertiser) => Some(advertiser),

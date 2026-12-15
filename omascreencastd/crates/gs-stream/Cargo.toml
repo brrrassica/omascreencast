@@ -10,6 +10,7 @@ description = "Control channel, video/audio RTP packetisation, and pacing (M3)"
 
 [dependencies]
 gs-proto = { workspace = true }
+openssl = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
 import "Model.js" as Model
 
 // omascreencast — headless service singleton (`kind: service`).
@@ -56,6 +57,10 @@ Item {
   // "undefined" (undefined assigned to `visible` makes QML fall back to true).
   property bool doctorReady: false
   property string lastError: ""
+  // This plugin's inline entry from shell.json, as last read by the service
+  // or pushed by the bar widget. The panel seeds its settings from it so a
+  // popup instance (which gets no inline entry) keeps the widget's values.
+  property var latestEntry: ({})
   // Active virtual-monitor session (single source of truth: session.py).
   property var activeSession: null
   property var sessionOrphans: []
@@ -122,6 +127,9 @@ Item {
   property string gsNotice: ""
   property var gsControlQueue: []
   property bool gsControlBusy: false
+  // The command whose reply we are waiting for, so a dropped connection can
+  // put it back in the queue instead of losing it forever.
+  property var gsControlInFlight: null
   // Last drop policy sent to this daemon connection, so a settings echo does
   // not spam the control socket and a daemon restart re-sends it.
   property string gsSentDropPolicy: ""
@@ -197,8 +205,8 @@ Item {
     dropPolicy = String(v.dropPolicy || "keep")
     transport = String(v.transport || "gamestream")
     gsSyncDropPolicy()
-    if (transport === "chromecast") gsStopDaemon()
     syncTransport()
+    syncGameStream()
   }
 
   // Find this plugin's entry anywhere in the shell.json tree.
@@ -224,7 +232,10 @@ Item {
   function loadShellSettings(raw) {
     try {
       var entry = findPluginEntry(JSON.parse(String(raw || "{}")), pluginId)
-      if (entry) applySettings(entry)
+      if (entry) {
+        latestEntry = entry
+        applySettings(entry)
+      }
     } catch (error) {
       lastError = "could not read shell settings: " + error
     }
@@ -265,13 +276,25 @@ Item {
       return
     }
     var command = gsControlQueue.shift()
+    gsControlInFlight = command
     gsControlBusy = true
     gsControlSocket.write(JSON.stringify(command) + "\n")
     gsControlSocket.flush()
   }
 
+  // A reply will never arrive on a dead socket: requeue the in-flight command
+  // and let the next connection drain the queue.
+  function gsResetControl() {
+    if (gsControlInFlight !== null) {
+      gsControlQueue.unshift(gsControlInFlight)
+      gsControlInFlight = null
+    }
+    gsControlBusy = false
+  }
+
   function gsHandleReply(line) {
     var reply = Model.parseDaemonReply(line)
+    gsControlInFlight = null
     gsControlBusy = false
     if (reply.kind === "pairing_list") {
       gsPairingRequests = reply.pending
@@ -362,7 +385,19 @@ Item {
   function gsSetTransport(value) {
     transport = String(value)
     syncTransport()
-    if (gsActive) gsConnect()
+    syncGameStream()
+  }
+
+  // The daemon follows the transport: started and connected for GameStream,
+  // stopped for Chromecast. Called on every transport change so switching
+  // back from Chromecast does not leave the host down until a shell restart.
+  function syncGameStream() {
+    if (gsActive) {
+      gsConnect()
+      gsStartDaemon()
+    } else {
+      gsStopDaemon()
+    }
   }
 
   // Start or stop the legacy Python session engine with the transport.
@@ -952,8 +987,7 @@ Item {
     refreshMonitors()
     refreshDisplayRules()
     syncTransport()
-    gsConnect()
-    if (gsActive) gsStartDaemon()
+    syncGameStream()
   }
 
   // The host daemon, started with the shell and stopped with it. If one is
@@ -990,13 +1024,44 @@ Item {
   Socket {
     id: gsControlSocket
     path: root.gsControlPath
-    onConnectionStateChanged: if (connected) root.gsPumpControl()
+    onConnectionStateChanged: {
+      if (connected) {
+        // A stale failure notice outlives the connection that caused it.
+        if (root.gsNotice === "control socket unavailable") root.gsNotice = ""
+        root.gsPumpControl()
+      } else {
+        root.gsResetControl()
+      }
+    }
     onError: {
-      root.gsControlBusy = false
-      root.gsNotice = "control socket unavailable"
+      root.gsResetControl()
+      // Never touch the socket here: Quickshell's own error handler is still
+      // running and dereferences it afterwards, so disconnecting synchronously
+      // crashes the whole shell. The retry timer does the cleanup instead.
+      gsControlRetry.restart()
+      // While the daemon is still starting its control socket does not exist
+      // yet; the queue retries, so only warn once the daemon is up.
+      if (root.gsDaemonConnected) root.gsNotice = "control socket unavailable"
     }
     parser: SplitParser {
       onRead: (line) => root.gsHandleReply(line)
+    }
+  }
+
+  Timer {
+    id: gsControlRetry
+    interval: 500
+    repeat: false
+    onTriggered: {
+      // Quickshell keeps a socket that errored after it connected, so setting
+      // `connected` to true again would be a no-op on a dead socket. Force it
+      // closed first, then let the disconnect settle before reconnecting.
+      if (gsControlSocket.connected) {
+        gsControlSocket.connected = false
+        gsControlRetry.restart()
+        return
+      }
+      root.gsPumpControl()
     }
   }
 
@@ -1611,9 +1676,100 @@ Item {
     onTriggered: root.refreshMonitors()
   }
 
+  // --- identify: a number on each physical output ------------------------
+  //
+  // The arranger can flash its cards, but that does not tell an operator
+  // standing in front of the screens which output is which. These overlays
+  // sit on every real output for a couple of seconds with its number and
+  // name. They live in the service so they outlive the popup that asked for
+  // them and can be triggered from a keybind.
+  property bool identifyActive: false
+
+  function identify() {
+    identifyActive = true
+    identifyTimer.restart()
+  }
+
+  Timer {
+    id: identifyTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.identifyActive = false
+  }
+
+  component IdentifyOverlay: PanelWindow {
+    id: overlay
+
+    property int number: 0
+    property var targetScreen: null
+
+    screen: targetScreen
+    visible: root.identifyActive && targetScreen !== null
+    color: "transparent"
+    anchors { top: true; left: true; bottom: true; right: true }
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    WlrLayershell.namespace: "omascreencast-identify"
+    mask: Region {}
+
+    Rectangle {
+      id: badge
+      anchors.centerIn: parent
+      width: Math.min(overlay.width, overlay.height) * 0.3
+      height: width
+      radius: width / 2
+      color: "#e6000000"
+      border.width: 4
+      border.color: "#4a9eff"
+
+      Column {
+        anchors.centerIn: parent
+        spacing: 4
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          text: overlay.number
+          color: "white"
+          font.pixelSize: Math.round(badge.width * 0.42)
+          font.bold: true
+        }
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          text: overlay.targetScreen ? String(overlay.targetScreen.name || "") : ""
+          color: "white"
+          font.pixelSize: Math.round(badge.width * 0.09)
+        }
+      }
+    }
+  }
+
+  IdentifyOverlay {
+    number: 1
+    targetScreen: Quickshell.screens.length > 0 ? Quickshell.screens[0] : null
+  }
+  IdentifyOverlay {
+    number: 2
+    targetScreen: Quickshell.screens.length > 1 ? Quickshell.screens[1] : null
+  }
+  IdentifyOverlay {
+    number: 3
+    targetScreen: Quickshell.screens.length > 2 ? Quickshell.screens[2] : null
+  }
+  IdentifyOverlay {
+    number: 4
+    targetScreen: Quickshell.screens.length > 3 ? Quickshell.screens[3] : null
+  }
+
   // --- IPC surface for keybinds and scripts (M5) ------------------------
   IpcHandler {
     target: "omascreencast"
+
+    function identify(): string {
+      root.identify()
+      return "ok"
+    }
 
     function start(payloadJson: string): string {
       try {
