@@ -6,6 +6,17 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **First-time Google TV pairing.** `tv_remote.py pair` now generates the
+  client certificate via `async_generate_cert_if_missing()` before connecting
+  and reports unreachable TVs / cert errors as JSONL `error` events instead of
+  crashing with a raw traceback on a fresh install.
+- **Pairing-code stdin timeout.** The documented 120 s deadline
+  (`PAIRING_CODE_TIMEOUT_SECONDS`) is now enforced with `asyncio.wait_for`, so
+  `pair` emits its `timeout` error event instead of blocking forever when no
+  code is entered.
+
 ## [0.2.0] — 2026-12-07
 
 ### Added

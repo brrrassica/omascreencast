@@ -40,7 +40,7 @@ use std::time::{Duration, SystemTime};
 use gs_proto::PAIRING_SESSION_TTL_SECONDS;
 use serde::{Deserialize, Serialize};
 
-use super::crypto::{KEY_LEN, SECRET_LEN, PairingCrypto};
+use super::crypto::{KEY_LEN, PairingCrypto, SECRET_LEN};
 use super::{PairingError, PairingEvent, Pin};
 
 /// How many pairing sessions may be pending at once unless configured
@@ -690,7 +690,10 @@ impl PairingManager {
             .client_certificate_der
             .as_deref()
             .ok_or(PairingError::ChallengeRejected)?;
-        let key = session.pin_key.as_ref().ok_or(PairingError::ChallengeRejected)?;
+        let key = session
+            .pin_key
+            .as_ref()
+            .ok_or(PairingError::ChallengeRejected)?;
         let server_secret = session
             .server_secret
             .as_deref()
@@ -1330,7 +1333,9 @@ mod tests {
         manager
             .verify_client_secret(&client.id, &blob, later(3))
             .unwrap();
-        let paired = manager.complete_client_secret(&client.id, later(3)).unwrap();
+        let paired = manager
+            .complete_client_secret(&client.id, later(3))
+            .unwrap();
         assert_eq!(paired.id, client.id);
         assert_eq!(
             manager.get(&client.id, later(3)).unwrap().phase(),
@@ -1412,7 +1417,8 @@ mod tests {
             client_secret: &[u8],
             server_secret: &[u8],
         ) -> Result<Vec<u8>, PairingError> {
-            self.0.client_proof(certificate, client_secret, server_secret)
+            self.0
+                .client_proof(certificate, client_secret, server_secret)
         }
 
         fn sign_server_secret(&self, server_secret: &[u8]) -> Result<Vec<u8>, PairingError> {
@@ -1501,7 +1507,8 @@ mod tests {
             client_secret: &[u8],
             server_secret: &[u8],
         ) -> Result<Vec<u8>, PairingError> {
-            self.inner.client_proof(certificate, client_secret, server_secret)
+            self.inner
+                .client_proof(certificate, client_secret, server_secret)
         }
 
         fn sign_server_secret(&self, server_secret: &[u8]) -> Result<Vec<u8>, PairingError> {

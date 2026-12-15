@@ -367,10 +367,22 @@ mod tests {
         let mut signer = Signer::new(MessageDigest::sha256(), client.key()).unwrap();
         signer.update(secret).unwrap();
         let signature = signer.sign_to_vec().unwrap();
-        assert!(crypto.verify_client_secret(&client.certificate_der().unwrap(), secret, &signature));
-        assert!(!crypto.verify_client_secret(&client.certificate_der().unwrap(), b"another-secret!", &signature));
+        assert!(crypto.verify_client_secret(
+            &client.certificate_der().unwrap(),
+            secret,
+            &signature
+        ));
+        assert!(!crypto.verify_client_secret(
+            &client.certificate_der().unwrap(),
+            b"another-secret!",
+            &signature
+        ));
         let other = crate::Identity::generate("other").unwrap();
-        assert!(!crypto.verify_client_secret(&other.certificate_der().unwrap(), secret, &signature));
+        assert!(!crypto.verify_client_secret(
+            &other.certificate_der().unwrap(),
+            secret,
+            &signature
+        ));
     }
 
     #[test]

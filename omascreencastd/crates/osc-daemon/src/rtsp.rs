@@ -26,16 +26,17 @@
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gs_capture::{Capture, WaylandShm};
 use gs_encode::{
     Encoder, EncoderConfig, FfmpegChild, OggOpusDemuxer, PixelFormat,
-    annexb::{contains_idr, strip_filler_nals}, default_vaapi_device,
+    annexb::{contains_idr, strip_filler_nals},
+    default_vaapi_device,
 };
 use gs_http::SessionController as _;
 use gs_proto::constants::{DEFAULT_AUDIO_PORT, DEFAULT_VIDEO_PORT};
@@ -45,8 +46,7 @@ use gs_rtsp::sdp::VideoSdp;
 use gs_rtsp::{Method, Response, RtspError as MessageError};
 use gs_stream::{
     AudioPacketizer, ControlKey, ControlKind, ControlMessage, EncodedFrame, Pacer, TimestampOrder,
-    TimestampTracker, VideoPacketizer, timestamp_48k, timestamp_90k,
-    rtp::video_frame_header,
+    TimestampTracker, VideoPacketizer, rtp::video_frame_header, timestamp_48k, timestamp_90k,
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use rusty_enet::{Event, Host, HostSettings};
@@ -553,9 +553,7 @@ fn serve_stream(
         match parse_request(&buffer) {
             Ok((request, _consumed)) => {
                 let response = {
-                    let mut state = connection
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut state = connection.lock().unwrap_or_else(PoisonError::into_inner);
                     state.peer = peer;
                     state.bind = bind;
                     handle_request(&mut state, &request)
@@ -647,8 +645,10 @@ fn setup(
     // The control socket is already bound for the whole daemon lifetime, so
     // report its port instead of binding another one.
     if request.uri.contains("streamid=control") || request.uri.contains("streamid=2") {
-        let mut transport =
-            format!("RTP/AVP/UDP;unicast;server_port={}", connection.control_port);
+        let mut transport = format!(
+            "RTP/AVP/UDP;unicast;server_port={}",
+            connection.control_port
+        );
         if let Some(client_port) = parse_client_port(request.headers.get("transport")) {
             transport.push_str(";client_port=");
             transport.push_str(&client_port);
@@ -704,7 +704,11 @@ fn setup(
         // The client's receive buffer is exactly this size; a larger RTP
         // packet would be truncated and the frame discarded as corrupt.
         connection.video_mtu = size.clamp(200, RTP_MTU);
-        tracing::debug!(packet_size = size, using = connection.video_mtu, "client packet size");
+        tracing::debug!(
+            packet_size = size,
+            using = connection.video_mtu,
+            "client packet size"
+        );
     }
     let client_port = parse_client_port(request.headers.get("transport"));
     if let (Some(peer), Some(client_port)) = (connection.peer, client_port.as_deref())
@@ -1599,7 +1603,7 @@ mod tests {
         // 1392 is within the client's buffer but the packetiser ceiling keeps
         // the RTP packet inside the path MTU.
         assert_eq!(connection.video_mtu, RTP_MTU);
-        assert!(RTP_MTU + UDP_IP_HEADER_LEN <= PATH_MTU);
+        const { assert!(RTP_MTU + UDP_IP_HEADER_LEN <= PATH_MTU) };
     }
 
     #[test]
@@ -1608,7 +1612,10 @@ mod tests {
             parse_packet_size(b"a=x-nv-video[0].packetSize:1024\r\n"),
             Some(1024)
         );
-        assert_eq!(parse_packet_size(b"x-nv-video[0].packetSize:500"), Some(500));
+        assert_eq!(
+            parse_packet_size(b"x-nv-video[0].packetSize:500"),
+            Some(500)
+        );
         assert_eq!(
             parse_packet_size(b"a=x-nv-audio.surround.numChannels:2"),
             None
@@ -1627,7 +1634,9 @@ mod tests {
         let reader =
             spawn_ping_reader(Arc::clone(&socket), Arc::clone(&client), Arc::clone(&stop)).unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sender.send_to(b"PING", socket.local_addr().unwrap()).unwrap();
+        sender
+            .send_to(b"PING", socket.local_addr().unwrap())
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while client_addr(&client).is_none() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));

@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -57,12 +58,18 @@ class FakeRemote:
         self.sent: list[str] = []
         self.connect_errors: list[Exception] = []
         self.disconnects = 0
+        self.calls: list[str] = []
         FakeRemote.instances.append(self)
 
     async def async_get_name_and_mac(self):
+        self.calls.append("name_and_mac")
         return ("Living Room TV", "aa:bb:cc:dd:ee:ff")
 
+    async def async_generate_cert_if_missing(self):
+        self.calls.append("generate_cert")
+
     async def async_start_pairing(self):
+        self.calls.append("start_pairing")
         self.pairing_started = True
 
     async def async_finish_pairing(self, code: str):
@@ -170,6 +177,53 @@ class PairCommandTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(emitted[-1]["type"], "error")
         self.assertEqual(emitted[-1]["reason"], "timeout")
+
+    def test_pairing_generates_certificate_before_starting(self):
+        args = argparse.Namespace(host="192.0.2.10", code="1234")
+        code, _, remotes = self._run(args)
+        self.assertEqual(code, 0)
+        # The client certificate must exist before the first TLS connection.
+        self.assertEqual(
+            remotes[0].calls, ["generate_cert", "name_and_mac", "start_pairing"])
+        certfile, _ = self.tv.cert_paths("192.0.2.10")
+        self.assertTrue(certfile.parent.exists())
+
+    def test_cert_generation_failure_is_reported_not_crashed(self):
+        args = argparse.Namespace(host="192.0.2.10", code="1234")
+        async def broken(self):
+            raise FileNotFoundError("cannot write certificate")
+        with mock.patch.object(FakeRemote, "async_generate_cert_if_missing", broken):
+            code, emitted, _ = self._run(args)
+        self.assertEqual(code, 1)
+        self.assertEqual(emitted[0]["type"], "error")
+        self.assertEqual(emitted[0]["reason"], "unreachable")
+        self.assertIn("certificate", emitted[0]["detail"])
+
+    def test_unreachable_tv_is_reported_not_crashed(self):
+        args = argparse.Namespace(host="192.0.2.10", code="1234")
+        async def broken(self):
+            raise OSError("connection refused")
+        with mock.patch.object(FakeRemote, "async_start_pairing", broken):
+            code, emitted, _ = self._run(args)
+        self.assertEqual(code, 1)
+        self.assertEqual(emitted[-1]["type"], "error")
+        self.assertEqual(emitted[-1]["reason"], "unreachable")
+
+    def test_code_wait_enforces_documented_deadline(self):
+        args = argparse.Namespace(host="192.0.2.10", code="")
+        class SlowStdin:
+            def readline(self):
+                time.sleep(0.5)
+                return ""
+        with mock.patch.object(self.tv, "PAIRING_CODE_TIMEOUT_SECONDS", 0.05):
+            started = time.monotonic()
+            code, emitted, _ = self._run(args, stdin=SlowStdin())
+            elapsed = time.monotonic() - started
+        self.assertEqual(code, 1)
+        self.assertEqual(emitted[-1]["type"], "error")
+        self.assertEqual(emitted[-1]["reason"], "timeout")
+        # Did not wait for the (abandoned) blocking readline to finish.
+        self.assertLess(elapsed, 5)
 
     def test_missing_dependency_is_reported(self):
         args = argparse.Namespace(host="192.0.2.10", code="1234")
