@@ -3,10 +3,10 @@
 //! # What is standard and what is provisional
 //!
 //! The RTP header is RFC 3550 and the H.264/Opus payloads are RFC 6184 and
-//! RFC 7587: those parts are not in doubt. What sits between them on a
-//! GameStream video stream is `NV_VIDEO_PACKET`, the 16-byte host header
-//! Moonlight's depacketizer reads: a 24-bit stream packet index in the high
-//! bytes of a big-endian word, the frame index, a flags byte
+//! RFC 7587: those parts are not in doubt. A GameStream video packet is
+//! Moonlight's `RTP_PACKET` with the extension bit set, four reserved bytes,
+//! then `NV_VIDEO_PACKET`: a little-endian 24-bit stream packet index shifted
+//! into the high bytes of a word, the frame index, a flags byte
 //! (`SOF`/`EOF`/`CONTAINS_PIC_DATA`), extra flags, multi-FEC fields and FEC
 //! info. [`video_header`] writes exactly that layout, matching Sunshine's
 //! `video_packet_raw_t`.
@@ -33,6 +33,16 @@ pub const AUDIO_CLOCK_RATE: u32 = 48_000;
 
 /// Length of the GameStream video payload header (`NV_VIDEO_PACKET`).
 pub const GAMESTREAM_VIDEO_HEADER_LEN: usize = 16;
+
+/// Four reserved bytes between the RTP header and `NV_VIDEO_PACKET`.
+///
+/// Moonlight requires the RTP extension bit in the first header byte and then
+/// skips four bytes after the fixed header without parsing them; Sunshine
+/// emits the same four zero bytes.
+pub const VIDEO_RTP_RESERVED_LEN: usize = 4;
+
+/// The RTP extension bit Moonlight requires on every video header.
+pub const VIDEO_RTP_EXTENSION_FLAG: u8 = 0x10;
 
 /// This packet carries picture data.
 pub const NV_FLAG_CONTAINS_PIC_DATA: u8 = 0x1;
@@ -203,14 +213,20 @@ impl std::error::Error for RtpError {}
 
 /// Write the GameStream video payload header.
 ///
-/// Layout (provisional, see the module docs): a big-endian stream packet index,
-/// then the frame index with the start/end-of-frame flags in the top two bits.
+/// The wire fields are little-endian (`NV_VIDEO_PACKET` is a host struct in
+/// Sunshine): a packet index shifted left by eight, the frame index, the
+/// flags, and the FEC info word. For a single FEC block the info word carries
+/// the packet's index within the frame (bits 12–21), the number of data
+/// packets in the frame (bits 22–31) and a zero FEC percentage (bits 4–11).
+#[allow(clippy::too_many_arguments)]
 pub fn video_header(
     out: &mut Vec<u8>,
     stream_packet_index: u32,
     frame_index: u32,
     start_of_frame: bool,
     end_of_frame: bool,
+    packet_in_frame: u32,
+    data_packets: u32,
 ) {
     let mut flags = NV_FLAG_CONTAINS_PIC_DATA;
     if start_of_frame {
@@ -221,13 +237,14 @@ pub fn video_header(
     }
     // The client recovers the index with `>> 8`; the low byte is the sequence
     // extension Sunshine leaves zero.
-    out.extend_from_slice(&(stream_packet_index << 8).to_be_bytes());
-    out.extend_from_slice(&frame_index.to_be_bytes());
+    out.extend_from_slice(&stream_packet_index.wrapping_shl(8).to_le_bytes());
+    out.extend_from_slice(&frame_index.to_le_bytes());
     out.push(flags);
     out.push(0); // extraFlags
     out.push(NV_MULTI_FEC_FLAGS);
-    out.push(0); // multiFecBlocks: one block, index 0
-    out.extend_from_slice(&0u32.to_be_bytes()); // fecInfo
+    out.push(0); // multiFecBlocks: one block, block 0 of block 0
+    let fec_info = (packet_in_frame & 0x3FF) << 12 | (data_packets & 0x3FF) << 22;
+    out.extend_from_slice(&fec_info.to_le_bytes());
 }
 
 /// Fragments encoded video frames into RTP packets.
@@ -247,7 +264,7 @@ impl VideoPacketizer {
     /// do not need IP fragmentation.
     #[must_use]
     pub fn new(ssrc: u32, mtu: usize) -> Self {
-        let overhead = RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN;
+        let overhead = RTP_HEADER_LEN + VIDEO_RTP_RESERVED_LEN + GAMESTREAM_VIDEO_HEADER_LEN;
         Self {
             ssrc,
             sequence: 0,
@@ -273,11 +290,16 @@ impl VideoPacketizer {
             frame.data.chunks(self.max_payload).collect()
         };
         let last = chunks.len() - 1;
+        let data_packets = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
         let mut packets = Vec::with_capacity(chunks.len());
         for (index, chunk) in chunks.into_iter().enumerate() {
             let is_last = index == last;
-            let mut packet =
-                Vec::with_capacity(RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN + chunk.len());
+            let mut packet = Vec::with_capacity(
+                RTP_HEADER_LEN
+                    + VIDEO_RTP_RESERVED_LEN
+                    + GAMESTREAM_VIDEO_HEADER_LEN
+                    + chunk.len(),
+            );
             RtpHeader {
                 marker: is_last,
                 payload_type: VIDEO_PAYLOAD_TYPE,
@@ -286,12 +308,18 @@ impl VideoPacketizer {
                 ssrc: self.ssrc,
             }
             .write(&mut packet);
+            // Moonlight requires the extension bit and skips the four reserved
+            // bytes that follow the fixed RTP header on video packets.
+            packet[0] |= VIDEO_RTP_EXTENSION_FLAG;
+            packet.extend_from_slice(&[0u8; VIDEO_RTP_RESERVED_LEN]);
             video_header(
                 &mut packet,
                 self.stream_packet_index,
                 frame.frame_index,
                 index == 0,
                 is_last,
+                u32::try_from(index).unwrap_or(u32::MAX),
+                data_packets,
             );
             packet.extend_from_slice(chunk);
             self.sequence = self.sequence.wrapping_add(1);
@@ -374,8 +402,8 @@ mod tests {
 
     #[test]
     fn a_frame_is_fragmented_with_sof_and_eof_flags() {
-        // MTU 40 -> payload 12 bytes, so 30 bytes become 3 packets.
-        let mut packetizer = VideoPacketizer::new(7, 40);
+        // MTU 44 -> payload 12 bytes, so 30 bytes become 3 packets.
+        let mut packetizer = VideoPacketizer::new(7, 44);
         assert_eq!(packetizer.max_payload(), 12);
         let data = [0xABu8; 30];
         let packets = packetizer.packetize(
@@ -388,23 +416,35 @@ mod tests {
         );
         assert_eq!(packets.len(), 3);
         for (index, packet) in packets.iter().enumerate() {
+            assert_eq!(packet[0] & VIDEO_RTP_EXTENSION_FLAG, VIDEO_RTP_EXTENSION_FLAG);
             let (header, offset) = RtpHeader::parse(packet).unwrap();
             assert_eq!(header.sequence, index as u16);
             assert_eq!(header.timestamp, 1000);
             assert_eq!(header.marker, index == 2);
-            let packet_index =
-                u32::from_be_bytes(packet[offset..offset + 4].try_into().unwrap()) >> 8;
+            // Four reserved bytes follow the fixed RTP header.
+            assert_eq!(&packet[offset..offset + 4], &[0; 4]);
+            let nv = offset + VIDEO_RTP_RESERVED_LEN;
+            let packet_index = u32::from_le_bytes(packet[nv..nv + 4].try_into().unwrap()) >> 8;
             assert_eq!(packet_index, index as u32);
-            let frame_word = u32::from_be_bytes(packet[offset + 4..offset + 8].try_into().unwrap());
+            let frame_word = u32::from_le_bytes(packet[nv + 4..nv + 8].try_into().unwrap());
             assert_eq!(frame_word, 5);
-            let flags = packet[offset + 8];
+            let flags = packet[nv + 8];
             assert_eq!(flags & NV_FLAG_CONTAINS_PIC_DATA, NV_FLAG_CONTAINS_PIC_DATA);
             assert_eq!(flags & NV_FLAG_SOF != 0, index == 0);
             assert_eq!(flags & NV_FLAG_EOF != 0, index == 2);
+            assert_eq!(packet[nv + 10], NV_MULTI_FEC_FLAGS);
+            assert_eq!(packet[nv + 11], 0);
+            let fec_info = u32::from_le_bytes(packet[nv + 12..nv + 16].try_into().unwrap());
+            assert_eq!((fec_info & 0x3FF000) >> 12, index as u32);
+            assert_eq!((fec_info & 0xFFC00000) >> 22, 3);
+            assert_eq!((fec_info & 0xFF0) >> 4, 0);
         }
         assert_eq!(
             packets[2].len(),
-            RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN + 6
+            RTP_HEADER_LEN
+                + VIDEO_RTP_RESERVED_LEN
+                + GAMESTREAM_VIDEO_HEADER_LEN
+                + 6
         );
     }
 
@@ -422,13 +462,13 @@ mod tests {
         assert_eq!(packets.len(), 1);
         assert_eq!(
             packets[0].len(),
-            RTP_HEADER_LEN + GAMESTREAM_VIDEO_HEADER_LEN
+            RTP_HEADER_LEN + VIDEO_RTP_RESERVED_LEN + GAMESTREAM_VIDEO_HEADER_LEN
         );
     }
 
     #[test]
     fn sequence_and_stream_index_wrap() {
-        let mut packetizer = VideoPacketizer::new(1, 40);
+        let mut packetizer = VideoPacketizer::new(1, 48);
         packetizer.sequence = u16::MAX;
         packetizer.stream_packet_index = u32::MAX;
         let packets = packetizer.packetize(
