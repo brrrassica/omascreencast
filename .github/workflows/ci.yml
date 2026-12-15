@@ -44,7 +44,7 @@ jobs:
         run: |
           mkdir -p "$CARGO_TARGET_DIR"
           flock /ci/cache/locks/pacman.lock \
-            pacman -Syu --noconfirm --needed --overwrite '*' git curl openssl
+            pacman -Syu --noconfirm --needed --overwrite "*" git curl openssl mesa
 
       - uses: actions/checkout@v4
 
