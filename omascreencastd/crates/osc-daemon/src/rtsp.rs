@@ -1603,7 +1603,7 @@ mod tests {
         // 1392 is within the client's buffer but the packetiser ceiling keeps
         // the RTP packet inside the path MTU.
         assert_eq!(connection.video_mtu, RTP_MTU);
-        assert!(RTP_MTU + UDP_IP_HEADER_LEN <= PATH_MTU);
+        const { assert!(RTP_MTU + UDP_IP_HEADER_LEN <= PATH_MTU) };
     }
 
     #[test]
