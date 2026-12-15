@@ -38,6 +38,7 @@ use gs_encode::{
     default_vaapi_device,
 };
 use gs_http::SessionController as _;
+use gs_proto::constants::{DEFAULT_AUDIO_PORT, DEFAULT_VIDEO_PORT};
 use gs_proto::ipc::{IpcEvent, phase};
 use gs_rtsp::message::parse_request;
 use gs_rtsp::sdp::VideoSdp;
@@ -639,16 +640,36 @@ fn setup(
         &mut connection.video_socket
     };
     if slot.is_none() {
-        match UdpSocket::bind(SocketAddr::from((connection.bind, 0))) {
-            Ok(socket) => {
-                let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
-                *slot = Some(Arc::new(socket));
-            }
+        // Bind the GameStream media ports (video 47998, audio 48000) rather
+        // than an ephemeral one: clients send their RTP pings to the advertised
+        // `server_port`, and host firewalls (UFW here allows 47998:48010) only
+        // let those through. The Transport header still reports the actual
+        // port, so falling back to an ephemeral one keeps the stream working
+        // when the preferred port is taken on an unfiltered network.
+        let preferred = if is_audio {
+            DEFAULT_AUDIO_PORT
+        } else {
+            DEFAULT_VIDEO_PORT
+        };
+        let socket = match UdpSocket::bind(SocketAddr::from((connection.bind, preferred))) {
+            Ok(socket) => socket,
             Err(error) => {
-                tracing::warn!(%error, "could not bind a media UDP socket");
-                return Response::new(500, "Internal Server Error");
+                tracing::warn!(
+                    %error,
+                    port = preferred,
+                    "preferred media port unavailable; using an ephemeral port"
+                );
+                match UdpSocket::bind(SocketAddr::from((connection.bind, 0))) {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not bind a media UDP socket");
+                        return Response::new(500, "Internal Server Error");
+                    }
+                }
             }
-        }
+        };
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
+        *slot = Some(Arc::new(socket));
     }
     let port = slot
         .as_ref()
