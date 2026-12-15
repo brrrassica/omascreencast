@@ -34,6 +34,33 @@ pub const AUDIO_CLOCK_RATE: u32 = 48_000;
 /// Length of the GameStream video payload header (`NV_VIDEO_PACKET`).
 pub const GAMESTREAM_VIDEO_HEADER_LEN: usize = 16;
 
+/// Length of the per-frame header Moonlight strips before parsing Annex B.
+///
+/// The first byte selects the short header (`0x01`, 8 bytes); the frame type
+/// sits at byte 3 (1 = P-frame, 2 = IDR, 4 = intra-refresh, 5 = P-frame after
+/// reference-frame invalidation). Moonlight discards the frame header before
+/// reading the H.264 NAL units, so a packet payload that starts directly with
+/// a start code is misparsed and no frame ever completes.
+pub const VIDEO_FRAME_HEADER_LEN: usize = 8;
+
+/// Frame type values Moonlight's depacketizer understands in the short header.
+pub const FRAME_TYPE_P: u8 = 1;
+/// IDR frame type in the short header.
+pub const FRAME_TYPE_IDR: u8 = 2;
+
+/// Write the 8-byte short video frame header.
+///
+/// `latency_100us` is host processing latency in 1/10 ms units; zero is
+/// accepted when no backend reports it. `last_payload_len` only matters for
+/// codecs other than H.264/HEVC and can be zero there.
+pub fn video_frame_header(out: &mut Vec<u8>, is_idr: bool, latency_100us: u16, last_payload_len: u16) {
+    out.push(0x01); // short header
+    out.extend_from_slice(&latency_100us.to_le_bytes());
+    out.push(if is_idr { FRAME_TYPE_IDR } else { FRAME_TYPE_P });
+    out.extend_from_slice(&last_payload_len.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+}
+
 /// Four reserved bytes between the RTP header and `NV_VIDEO_PACKET`.
 ///
 /// Moonlight requires the RTP extension bit in the first header byte and then
@@ -364,6 +391,22 @@ impl AudioPacketizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_header_identifies_idr_and_p_frames() {
+        let mut header = Vec::new();
+        video_frame_header(&mut header, true, 0, 1234);
+        assert_eq!(
+            header,
+            [0x01, 0x00, 0x00, FRAME_TYPE_IDR, 0xD2, 0x04, 0x00, 0x00]
+        );
+        header.clear();
+        video_frame_header(&mut header, false, 7, 0);
+        assert_eq!(
+            header,
+            [0x01, 0x07, 0x00, FRAME_TYPE_P, 0x00, 0x00, 0x00, 0x00]
+        );
+    }
 
     #[test]
     fn timestamp_uses_the_90khz_clock() {

@@ -46,6 +46,7 @@ use gs_rtsp::{Method, Response, RtspError as MessageError};
 use gs_stream::{
     AudioPacketizer, ControlKey, ControlKind, ControlMessage, EncodedFrame, Pacer, TimestampOrder,
     TimestampTracker, VideoPacketizer, timestamp_48k, timestamp_90k,
+    rtp::video_frame_header,
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use rusty_enet::{Event, Host, HostSettings};
@@ -921,12 +922,22 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
         ));
         return;
     }
+    // Wait briefly for the client's first media ping so the opening IDR
+    // (which carries SPS/PPS) is not sent before we know where to send it.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while client_addr(&pipeline.client).is_none()
+        && !pipeline.stop.load(Ordering::SeqCst)
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
     let mut output = EncoderOutput {
         pipeline: &pipeline,
         pacer: Pacer::new(config.bitrate_kbps, 20, Duration::ZERO),
         packetizer: VideoPacketizer::new(VIDEO_SSRC, pipeline.mtu),
         start: Instant::now(),
-        frame_index: 0,
+        // Moonlight's video depacketizer starts at frame 1 and rejects frame 0.
+        frame_index: 1,
         timestamps: TimestampTracker::default(),
         pending: std::collections::VecDeque::new(),
         last_captured_at: Duration::ZERO,
@@ -1023,10 +1034,21 @@ impl EncoderOutput<'_> {
             );
         }
         let keyframe = contains_idr(nal);
+        let max_payload = self.packetizer.max_payload().max(1);
+        let total_payload = nal.len() + gs_stream::rtp::VIDEO_FRAME_HEADER_LEN;
+        let last_payload_len = (total_payload - 1) % max_payload + 1;
+        let mut payload = Vec::with_capacity(gs_stream::rtp::VIDEO_FRAME_HEADER_LEN + nal.len());
+        video_frame_header(
+            &mut payload,
+            keyframe,
+            0,
+            u16::try_from(last_payload_len).unwrap_or(0),
+        );
+        payload.extend_from_slice(nal);
         let packets = self.packetizer.packetize(
             EncodedFrame {
                 frame_index: self.frame_index,
-                data: nal,
+                data: &payload,
                 is_keyframe: keyframe,
             },
             timestamp,
