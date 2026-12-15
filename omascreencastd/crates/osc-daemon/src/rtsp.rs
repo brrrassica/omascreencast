@@ -139,9 +139,20 @@ struct CapturedFrame {
     data: Vec<u8>,
 }
 
-/// RTP packet size ceiling, leaving room for IP/UDP headers inside a 1500-byte
-/// Ethernet MTU.
-const RTP_MTU: usize = 1400;
+/// IPv4 and UDP headers that sit outside the RTP payload.
+const UDP_IP_HEADER_LEN: usize = 20 + 8;
+
+/// Path MTU we assume when sizing RTP packets.
+///
+/// 1400 is the smallest MTU found on ordinary Ethernet/VLAN paths and matches
+/// this host's uplink. Using the common 1500 here would emit 1428-byte IP
+/// packets that a 1400-byte link fragments, and a single lost fragment costs
+/// the client the whole frame.
+const PATH_MTU: usize = 1400;
+
+/// Largest RTP packet (UDP payload) that fits the assumed path MTU without IP
+/// fragmentation. This is the ceiling the packetiser treats as its MTU.
+const RTP_MTU: usize = PATH_MTU - UDP_IP_HEADER_LEN;
 
 /// RTP synchronisation source for this host's video stream.
 const VIDEO_SSRC: u32 = 0x4F4D_4153; // "OMAS"
@@ -591,7 +602,20 @@ fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Re
             let _ = connection.sessions.cancel();
             with_cseq(Response::ok())
         }
-        Method::Announce => with_cseq(Response::ok()),
+        Method::Announce => {
+            // Moonlight puts `x-nv-video[0].packetSize` in the ANNOUNCE SDP,
+            // not in SETUP. It is the client's receive buffer size; a larger
+            // RTP packet is truncated and the frame discarded as corrupt.
+            if let Some(size) = parse_packet_size(&request.body) {
+                connection.video_mtu = size.clamp(200, RTP_MTU);
+                tracing::debug!(
+                    packet_size = size,
+                    using = connection.video_mtu,
+                    "client packet size (ANNOUNCE)"
+                );
+            }
+            with_cseq(Response::ok())
+        }
     }
 }
 
@@ -1563,6 +1587,19 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(connected, "the ENet connect handshake never completed");
+    }
+
+    #[test]
+    fn announce_lowers_the_video_mtu_to_the_client_packet_size() {
+        let (sessions, mut connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let mut request = gs_rtsp::Request::new(Method::Announce, "rtsp://host");
+        request.body = b"v=0\r\na=x-nv-video[0].packetSize:1392\r\n".to_vec();
+        assert_eq!(handle_request(&mut connection, &request).status, 200);
+        // 1392 is within the client's buffer but the packetiser ceiling keeps
+        // the RTP packet inside the path MTU.
+        assert_eq!(connection.video_mtu, RTP_MTU);
+        assert!(RTP_MTU + UDP_IP_HEADER_LEN <= PATH_MTU);
     }
 
     #[test]
