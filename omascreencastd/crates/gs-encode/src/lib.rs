@@ -8,10 +8,12 @@
 #![deny(missing_docs)]
 
 pub mod annexb;
+pub mod color;
 pub mod ffmpeg;
 pub mod ogg;
 
 pub use annexb::AnnexBSplitter;
+pub use color::{ColorError, bgra_to_nv12};
 pub use ffmpeg::{FfmpegChild, default_vaapi_device};
 pub use ogg::OggOpusDemuxer;
 
@@ -140,6 +142,8 @@ pub enum PixelFormat {
     Bgra,
     /// 32-bit BGRX, for an opaque buffer whose alpha byte is padding.
     Bgr0,
+    /// 8-bit NV12 (BT.709 limited range), as produced by [`bgra_to_nv12`].
+    Nv12,
 }
 
 impl PixelFormat {
@@ -149,13 +153,18 @@ impl PixelFormat {
         match self {
             Self::Bgra => "bgra",
             Self::Bgr0 => "bgr0",
+            Self::Nv12 => "nv12",
         }
     }
 
-    /// Bytes per pixel.
+    /// Bytes in one frame of this layout.
     #[must_use]
-    pub fn bytes_per_pixel(self) -> usize {
-        4
+    pub fn frame_bytes(self, width: u32, height: u32) -> usize {
+        let pixels = width as usize * height as usize;
+        match self {
+            Self::Bgra | Self::Bgr0 => pixels * 4,
+            Self::Nv12 => pixels * 3 / 2,
+        }
     }
 }
 
@@ -184,7 +193,7 @@ impl EncoderConfig {
     /// Bytes in one raw input frame.
     #[must_use]
     pub fn frame_bytes(&self) -> usize {
-        self.width as usize * self.height as usize * self.pixel_format.bytes_per_pixel()
+        self.pixel_format.frame_bytes(self.width, self.height)
     }
 }
 
@@ -208,6 +217,8 @@ pub enum EncodeError {
     },
     /// The encoder process exited unsuccessfully.
     ChildFailed(ExitStatus),
+    /// A frame could not be converted to the encoder's pixel layout.
+    Color(crate::ColorError),
 }
 
 impl std::fmt::Display for EncodeError {
@@ -221,6 +232,7 @@ impl std::fmt::Display for EncodeError {
                 write!(f, "frame is {actual} bytes, expected {expected}")
             }
             Self::ChildFailed(status) => write!(f, "encoder exited with {status}"),
+            Self::Color(error) => write!(f, "frame conversion failed: {error}"),
         }
     }
 }
@@ -229,6 +241,7 @@ impl std::error::Error for EncodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::Color(error) => Some(error),
             _ => None,
         }
     }
@@ -306,6 +319,8 @@ mod tests {
     fn pixel_formats_have_ffmpeg_names() {
         assert_eq!(PixelFormat::Bgra.ffmpeg_name(), "bgra");
         assert_eq!(PixelFormat::Bgr0.ffmpeg_name(), "bgr0");
-        assert_eq!(PixelFormat::Bgra.bytes_per_pixel(), 4);
+        assert_eq!(PixelFormat::Nv12.ffmpeg_name(), "nv12");
+        assert_eq!(PixelFormat::Bgra.frame_bytes(1920, 1080), 1920 * 1080 * 4);
+        assert_eq!(PixelFormat::Nv12.frame_bytes(1920, 1080), 1920 * 1080 * 3 / 2);
     }
 }

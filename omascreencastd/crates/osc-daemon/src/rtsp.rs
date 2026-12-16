@@ -36,7 +36,7 @@ use gs_capture::{Capture, WaylandShm};
 use gs_encode::{
     Encoder, EncoderConfig, FfmpegChild, OggOpusDemuxer, PixelFormat,
     annexb::{contains_idr, strip_filler_nals},
-    default_vaapi_device,
+    bgra_to_nv12, default_vaapi_device,
 };
 use gs_http::SessionController as _;
 use gs_proto::constants::{DEFAULT_AUDIO_PORT, DEFAULT_VIDEO_PORT};
@@ -931,6 +931,13 @@ fn capture_loop(pipeline: Pipeline) {
 
 /// Encode frames from `receiver`, packetise them, and pace them onto the wire.
 fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedFrame>) {
+    // NV12 halves what crosses the pipe and lets the GPU skip a colour
+    // conversion it would otherwise do per frame. 4:2:0 needs even dimensions.
+    let pixel_format = if pipeline.width % 2 == 0 && pipeline.height % 2 == 0 {
+        PixelFormat::Nv12
+    } else {
+        PixelFormat::Bgra
+    };
     let config = EncoderConfig {
         width: pipeline.width,
         height: pipeline.height,
@@ -938,7 +945,7 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
         bitrate_kbps: gs_encode::EncodeProfile::default_gamestream().bitrate_kbps,
         gop_frames: u16::try_from(pipeline.fps).unwrap_or(60),
         vaapi_device: default_vaapi_device(),
-        pixel_format: PixelFormat::Bgra,
+        pixel_format,
         preset: gs_encode::QualityPreset::LowLatency,
     };
     let mut encoder = FfmpegChild::new();
@@ -977,11 +984,30 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
         last_captured_at: Duration::ZERO,
     };
     let mut failed = false;
+    let mut converted = Vec::new();
     while let Ok(frame) = receiver.recv() {
         if pipeline.stop.load(Ordering::SeqCst) {
             break;
         }
-        if let Err(error) = encoder.write_frame(&frame.data) {
+        let payload = if pixel_format == PixelFormat::Nv12 {
+            converted.resize(config.frame_bytes(), 0);
+            match bgra_to_nv12(
+                &frame.data,
+                pipeline.width as usize,
+                pipeline.height as usize,
+                &mut converted,
+            ) {
+                Ok(()) => converted.as_slice(),
+                Err(error) => {
+                    emit_encoder_error(&pipeline, &gs_encode::EncodeError::Color(error));
+                    failed = true;
+                    break;
+                }
+            }
+        } else {
+            frame.data.as_slice()
+        };
+        if let Err(error) = encoder.write_frame(payload) {
             emit_encoder_error(&pipeline, &error);
             failed = true;
             break;
