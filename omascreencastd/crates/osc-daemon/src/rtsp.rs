@@ -1114,12 +1114,12 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
     let mut output = EncoderOutput {
         pipeline: &pipeline,
         // A CBR encoder produces a whole GOP's worth of bits as one IDR burst
-        // (~1 MB at 25 Mbps with a 60-frame GOP). With a 20 ms bucket that
-        // burst trickles out over a third of a second: capture blocks and
-        // drops frames, the client's decoder starves, and the keyframe itself
-        // arrives late. Allow one second of bitrate so a keyframe leaves at
-        // link rate; the encoder's CBR still bounds the average.
-        pacer: Pacer::new(config.bitrate_kbps, 1_000, Duration::ZERO),
+        // (~1 MB at 25 Mbps with a 60-frame GOP). A bucket smaller than the
+        // frame trickles the keyframe out, starving the client's decoder. One
+        // second of bitrate lets the keyframe leave at link rate; 300 ms keeps
+        // audio from waiting behind a large keyframe while still fitting the
+        // usual IDR, and the encoder's CBR still bounds the average.
+        pacer: Pacer::new(config.bitrate_kbps, 300, Duration::ZERO),
         packetizer: VideoPacketizer::new(VIDEO_SSRC, pipeline.mtu),
         start: Instant::now(),
         // Moonlight's video depacketizer starts at frame 1 and rejects frame 0.

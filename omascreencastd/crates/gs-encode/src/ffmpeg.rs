@@ -85,6 +85,13 @@ impl FfmpegChild {
         drop(self.stdin.take());
     }
 
+    /// The running child's process id, used by the session to lower the video
+    /// encoder's scheduling priority relative to audio.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(std::process::Child::id)
+    }
+
     /// The argument vector used to spawn `ffmpeg`, exposed for tests and for
     /// the doctor that reports what will run.
     #[must_use]
@@ -136,6 +143,11 @@ impl FfmpegChild {
             gop.to_string(),
             "-bf".into(),
             "0".into(),
+            // VAAPI queues `async_depth` frames inside the encoder before it
+            // emits them. The default of 2 adds a whole frame of latency at
+            // 30 fps; one is the flattest pipeline that still works.
+            "-async_depth".into(),
+            "1".into(),
             // Keep CBR from spending a full VBV on a static keyframe; see
             // QualityPreset::min_qp.
             "-qmin".into(),
@@ -317,6 +329,7 @@ mod tests {
             "-b:v 25000k",
             "-g 60",
             "-bf 0",
+            "-async_depth 1",
             "-qmin 24",
             "-flags +low_delay",
             "-pixel_format bgra",
