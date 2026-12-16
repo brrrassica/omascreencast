@@ -798,6 +798,15 @@ fn setup(
             }
         };
         let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
+        // Audio goes first on the wire: EF/DSCP marking lets a Wi-Fi access
+        // point put it in the voice class, and SO_PRIORITY selects the
+        // high band in pfifo_fast. Video is marked as bulk AF41.
+        let class = if is_audio {
+            crate::priority::TrafficClass::Audio
+        } else {
+            crate::priority::TrafficClass::Video
+        };
+        crate::priority::mark_media_socket(&socket, class);
         *slot = Some(Arc::new(socket));
     }
     let port = slot
@@ -971,6 +980,9 @@ fn play_with(
 /// thread owns the pacer and the UDP socket so capture never blocks on the
 /// network.
 fn capture_loop(pipeline: Pipeline) {
+    // Audio must win when the machine is loaded: a late frame is invisible,
+    // a late audio packet is a click.
+    crate::priority::demote_current_thread("capture");
     if pipeline.width == 0 || pipeline.height == 0 || pipeline.fps == 0 {
         pipeline.hub.emit(&IpcEvent::session_phase(
             &pipeline.output,
@@ -1057,6 +1069,9 @@ fn capture_loop(pipeline: Pipeline) {
 
 /// Encode frames from `receiver`, packetise them, and pace them onto the wire.
 fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedFrame>) {
+    // The video encoder shares the CPU with the audio path; let audio preempt
+    // it. The `ffmpeg` child is demoted too, after it starts.
+    crate::priority::demote_current_thread("encode");
     // NV12 halves what crosses the pipe and lets the GPU skip a colour
     // conversion it would otherwise do per frame. 4:2:0 needs even dimensions.
     let pixel_format = if pipeline.width % 2 == 0 && pipeline.height % 2 == 0 {
@@ -1083,6 +1098,9 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
             Some(format!("encoder could not start: {error}")),
         ));
         return;
+    }
+    if let Some(pid) = encoder.pid() {
+        crate::priority::demote_process(pid, "video encoder");
     }
     // Wait briefly for the client's first media ping so the opening IDR
     // (which carries SPS/PPS) is not sent before we know where to send it.
@@ -1292,6 +1310,10 @@ fn spawn_audio(pipeline: AudioPipeline) -> io::Result<JoinHandle<()>> {
 /// when the session ends.
 fn audio_loop(pipeline: AudioPipeline) {
     use nix::poll::{PollFd, PollFlags, poll};
+
+    // Ask for the highest scheduling class this user is allowed. Even when
+    // refused, the video threads are demoted, so audio still runs first.
+    crate::priority::request_audio_priority("audio");
 
     let sink = AudioSink::create();
     let monitor = sink.monitor();

@@ -29,8 +29,10 @@ gs-stream = { path = "../gs-stream" }
 nix = { version = "0.31", features = ["time", "poll"] }
 openssl = { workspace = true }
 rusty_enet = { workspace = true }
+rustix = { version = "1", features = ["process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+socket2 = { version = "0.6", features = ["all"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

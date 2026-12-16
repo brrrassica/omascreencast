@@ -13,6 +13,7 @@ pub mod doctor;
 pub mod ipc;
 pub mod output;
 pub mod ports;
+pub mod priority;
 pub mod reconcile;
 pub mod rtsp;
 pub mod session;
