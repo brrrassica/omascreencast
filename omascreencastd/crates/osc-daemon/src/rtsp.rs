@@ -163,6 +163,12 @@ const AUDIO_SSRC: u32 = 0x4F4D_4154; // "OMAT"
 /// Opus frame duration produced by the audio child, in milliseconds.
 const AUDIO_FRAME_MS: u64 = 20;
 
+/// PipeWire node name of the sink the stream captures.
+const AUDIO_SINK_NAME: &str = "omascreencast_sink";
+
+/// Human-readable name of that sink, as shown by audio applets.
+const AUDIO_SINK_DESCRIPTION: &str = "Omascreencast Audio Sink";
+
 /// One audio run: the socket, the client, and the shared session clock.
 #[derive(Debug, Clone)]
 struct AudioPipeline {
@@ -1156,35 +1162,29 @@ fn spawn_audio(pipeline: AudioPipeline) -> io::Result<JoinHandle<()>> {
         .spawn(move || audio_loop(pipeline))
 }
 
-/// Capture the default sink's monitor, encode Opus, and send RTP audio.
+/// Capture the stream's own sink, encode Opus, and send RTP audio.
 ///
-/// D15: the local sink is muted while streaming so the host and the TV do not
-/// both play, and the previous mute state is restored on exit.
+/// The stream plays into a dedicated PipeWire sink (`Omascreencast Audio
+/// Sink`) that becomes the default for the session, so the host's speakers
+/// stay quiet without muting the user's real sink, and everything the desktop
+/// plays is captured from its monitor. The previous default sink is restored
+/// when the session ends.
 fn audio_loop(pipeline: AudioPipeline) {
     use nix::poll::{PollFd, PollFlags, poll};
 
-    let monitor = default_monitor();
-    let was_muted = read_sink_muted().unwrap_or(false);
-    if !was_muted {
-        set_sink_muted(true);
-    }
+    let sink = AudioSink::create();
+    let monitor = sink.monitor();
 
     let mut child = match spawn_audio_child(&monitor) {
         Ok(child) => child,
         Err(error) => {
             tracing::warn!(%error, "audio capture could not start");
-            if !was_muted {
-                set_sink_muted(false);
-            }
             return;
         }
     };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        if !was_muted {
-            set_sink_muted(false);
-        }
         return;
     };
     let mut reader = stdout;
@@ -1234,12 +1234,10 @@ fn audio_loop(pipeline: AudioPipeline) {
 
     let _ = child.kill();
     let _ = child.wait();
-    if !was_muted {
-        set_sink_muted(false);
-    }
 }
 
-/// The monitor source of the default sink.
+/// The monitor source of the default sink, used when the dedicated sink cannot
+/// be created.
 fn default_monitor() -> String {
     let sink = std::process::Command::new("pactl")
         .args(["get-default-sink"])
@@ -1288,27 +1286,122 @@ fn spawn_audio_child(monitor: &str) -> io::Result<std::process::Child> {
         .spawn()
 }
 
-/// Whether `wpctl get-volume` output says the default sink is muted.
-fn parse_sink_muted(text: &str) -> bool {
-    text.contains("[MUTED]")
+/// A PipeWire null sink owned by one stream session.
+///
+/// Created through `pw-cli` rather than `pactl load-module` because the pulse
+/// module argument parser stops the description at the first space, which
+/// would leave the sink called just "Omascreencast". Removed on drop, before
+/// which the previous default sink is restored so the user's audio goes back
+/// where it was.
+struct AudioSink {
+    /// PipeWire global id of the sink node, absent if creation failed.
+    node_id: Option<u64>,
+    /// The default sink to restore on drop.
+    previous: Option<String>,
 }
 
-fn read_sink_muted() -> Option<bool> {
-    let output = std::process::Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-        .ok()?;
-    Some(parse_sink_muted(&String::from_utf8_lossy(&output.stdout)))
+impl AudioSink {
+    fn create() -> Self {
+        // A sink left behind by a killed daemon is still the default and would
+        // be re-captured by mistake; remove it first.
+        if let Some(id) = find_sink_node(AUDIO_SINK_NAME) {
+            let _ = run_quiet("pw-cli", &["destroy", &id.to_string()]);
+        }
+        let previous = command_stdout("pactl", &["get-default-sink"])
+            .filter(|name| name != AUDIO_SINK_NAME);
+        let properties = format!(
+            "factory.name=support.null-audio-sink node.name={AUDIO_SINK_NAME} \
+             node.description=\"{AUDIO_SINK_DESCRIPTION}\" media.class=Audio/Sink \
+             object.linger=true audio.position=[ FL FR ]"
+        );
+        let created = run_quiet("pw-cli", &["create-node", "adapter", &properties]);
+        let node_id = if created {
+            find_sink_node(AUDIO_SINK_NAME)
+        } else {
+            None
+        };
+        if node_id.is_some() {
+            let _ = run_quiet("pactl", &["set-default-sink", AUDIO_SINK_NAME]);
+            move_streams_to(AUDIO_SINK_NAME);
+        }
+        Self { node_id, previous }
+    }
+
+    /// The monitor source to capture.
+    fn monitor(&self) -> String {
+        if self.node_id.is_some() {
+            format!("{AUDIO_SINK_NAME}.monitor")
+        } else {
+            default_monitor()
+        }
+    }
 }
 
-fn set_sink_muted(muted: bool) {
-    let _ = std::process::Command::new("wpctl")
-        .args([
-            "set-mute",
-            "@DEFAULT_AUDIO_SINK@",
-            if muted { "1" } else { "0" },
-        ])
-        .status();
+impl Drop for AudioSink {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            let _ = run_quiet("pactl", &["set-default-sink", &previous]);
+        }
+        if let Some(id) = self.node_id.take() {
+            // Removing the sink moves its streams to the restored default.
+            let _ = run_quiet("pw-cli", &["destroy", &id.to_string()]);
+        }
+    }
+}
+
+/// Move every existing playback stream onto `sink`.
+///
+/// A new default only affects streams started afterwards; anything already
+/// playing would stay on the hardware sink and be missing from the stream.
+fn move_streams_to(sink: &str) {
+    let Some(list) = command_stdout("pactl", &["list", "short", "sink-inputs"]) else {
+        return;
+    };
+    for line in list.lines() {
+        if let Some(id) = line.split_whitespace().next() {
+            let _ = run_quiet("pactl", &["move-sink-input", id, sink]);
+        }
+    }
+}
+
+/// Run a command and return its trimmed stdout when it succeeds.
+fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Run a command for its exit status, discarding its output.
+fn run_quiet(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The PipeWire global id of the node with this `node.name`.
+fn find_sink_node(name: &str) -> Option<u64> {
+    let output = std::process::Command::new("pw-dump").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let objects: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    for object in objects.as_array()? {
+        let Some(properties) = object.get("info").and_then(|info| info.get("props")) else {
+            continue;
+        };
+        if properties.get("node.name").and_then(|value| value.as_str()) == Some(name) {
+            return object.get("id").and_then(serde_json::Value::as_u64);
+        }
+    }
+    None
 }
 
 /// Extract the client RTP port from a `Transport` header.
@@ -1670,12 +1763,6 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         reader.join().unwrap();
         assert_eq!(client_addr(&client), Some(sender.local_addr().unwrap()));
-    }
-
-    #[test]
-    fn sink_mute_state_is_read_from_wpctl() {
-        assert!(parse_sink_muted("Volume: 0.50 [MUTED]"));
-        assert!(!parse_sink_muted("Volume: 0.50"));
     }
 
     #[test]
