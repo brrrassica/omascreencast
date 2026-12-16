@@ -103,6 +103,25 @@ impl QualityPreset {
         }
     }
 
+    /// Lowest quantiser the rate controller may use (the quality ceiling).
+    ///
+    /// CBR targets an average bitrate, so on an almost-static screen it drives
+    /// the quantiser to its minimum and spends the whole VBV budget on one
+    /// keyframe. At QP 4 a 1080p IDR reaches ~1 MB, which overflows the input
+    /// buffer of many hardware decoders (Moonlight's Android renderer throws
+    /// when a decode unit is larger than its MediaCodec input buffer) and adds
+    /// a burst of decode latency. A floor keeps keyframes in the hundreds of
+    /// kilobytes without touching quality in scenes that need the bits: there
+    /// the rate controller is already above the floor.
+    #[must_use]
+    pub fn min_qp(self) -> u32 {
+        match self {
+            Self::LowLatency => 24,
+            Self::Balanced => 20,
+            Self::Quality => 16,
+        }
+    }
+
     /// A stable name for logs and the panel.
     #[must_use]
     pub fn as_str(self) -> &'static str {

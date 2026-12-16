@@ -127,6 +127,10 @@ impl FfmpegChild {
             gop.to_string(),
             "-bf".into(),
             "0".into(),
+            // Keep CBR from spending a full VBV on a static keyframe; see
+            // QualityPreset::min_qp.
+            "-qmin".into(),
+            config.preset.min_qp().to_string(),
             "-flags".into(),
             "+low_delay".into(),
             "-f".into(),
@@ -302,6 +306,7 @@ mod tests {
             "-b:v 25000k",
             "-g 60",
             "-bf 0",
+            "-qmin 24",
             "-flags +low_delay",
             "-pixel_format bgra",
             "-video_size 1920x1080",
