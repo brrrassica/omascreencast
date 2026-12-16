@@ -1,4 +1,4 @@
 {"type":"phase","phase":"discovering","detail":"browsing mDNS"}
-{"type":"discovery","devices":[{"uuid":"0123456789abcdef","name":"Living Room TV","host":"192.0.2.80","port":8009,"model":"Living Room TV","online":true,"codecs":["h264"]}]}
-{"type":"discovery","devices":[{"uuid":"0123456789abcdef","name":"Living Room TV","host":"192.0.2.80","port":8009,"model":"Living Room TV","online":true,"codecs":["h264"]},{"uuid":"fedcba9876543210","name":"Bedroom TV","host":"192.0.2.60","port":8009,"model":"Bedroom TV","online":true,"codecs":["h264"]}]}
+{"type":"discovery","devices":[{"uuid":"0123456789abcdef","name":"Living Room TV","host":"192.168.0.80","port":8009,"model":"Living Room TV","online":true,"codecs":["h264"]}]}
+{"type":"discovery","devices":[{"uuid":"0123456789abcdef","name":"Living Room TV","host":"192.168.0.80","port":8009,"model":"Living Room TV","online":true,"codecs":["h264"]},{"uuid":"fedcba9876543210","name":"Bedroom TV","host":"192.168.0.60","port":8009,"model":"Bedroom TV","online":true,"codecs":["h264"]}]}
 {"type":"phase","phase":"idle","detail":"discovery stopped"}

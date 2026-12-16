@@ -507,14 +507,14 @@ class StreamSetupUnwindTest(unittest.TestCase):
                 mock.patch.object(self.cast.signal, "signal"), \
                 mock.patch.object(self.cast.session_state, "update_active"), \
                 mock.patch.object(self.cast.session_state, "device_info",
-                                  return_value={"host": "192.0.2.10"}), \
+                                  return_value={"host": "192.168.0.10"}), \
                 mock.patch.object(self.cast.session_state,
                                   "mark_stopped") as mark_stopped, \
                 mock.patch.object(self.cast, "resolve_codec", return_value="h264"), \
                 mock.patch.object(self.cast, "detect_render_node", return_value=""), \
                 mock.patch.object(self.cast, "detect_capture_backend",
                                   return_value="wf-recorder"), \
-                mock.patch.object(self.cast, "lan_ip", return_value="192.0.2.10"), \
+                mock.patch.object(self.cast, "lan_ip", return_value="192.168.0.10"), \
                 mock.patch.object(self.cast.http.server, "ThreadingHTTPServer",
                                   return_value=server), \
                 mock.patch.object(self.cast.threading, "Thread"), \
@@ -562,7 +562,7 @@ class StreamTerminalPhaseTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(self.cast.signal, "signal"))
             stack.enter_context(mock.patch.object(self.cast.session_state, "update_active"))
             stack.enter_context(mock.patch.object(self.cast.session_state, "device_info",
-                                                  return_value={"host": "192.0.2.10"}))
+                                                  return_value={"host": "192.168.0.10"}))
             mark_stopped = stack.enter_context(
                 mock.patch.object(self.cast.session_state, "mark_stopped"))
             stack.enter_context(mock.patch.object(self.cast, "resolve_codec",
@@ -572,7 +572,7 @@ class StreamTerminalPhaseTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(self.cast, "detect_capture_backend",
                                                   return_value="wf-recorder"))
             stack.enter_context(mock.patch.object(self.cast, "lan_ip",
-                                                  return_value="192.0.2.10"))
+                                                  return_value="192.168.0.10"))
             stack.enter_context(mock.patch.object(self.cast.http.server,
                                                   "ThreadingHTTPServer", return_value=server))
             stack.enter_context(mock.patch.object(self.cast.threading, "Thread"))
@@ -647,7 +647,7 @@ class CastRemoteCommandTest(unittest.TestCase):
         emitted = []
         with mock.patch.object(self.cast, "emit", side_effect=emitted.append):
             code = self.cast.cmd_remote(
-                argparse.Namespace(host="192.0.2.10", action="warp"))
+                argparse.Namespace(host="192.168.0.10", action="warp"))
         self.assertEqual(code, 1)
         self.assertEqual(emitted[0]["reason"], "unknown_command")
 
@@ -657,7 +657,7 @@ class CastRemoteCommandTest(unittest.TestCase):
         with mock.patch.object(self.cast, "emit", side_effect=emitted.append), \
                 mock.patch.object(self.cast, "_cast_from_host", return_value=fake):
             code = self.cast.cmd_remote(
-                argparse.Namespace(host="192.0.2.10", action="volume-up"))
+                argparse.Namespace(host="192.168.0.10", action="volume-up"))
         self.assertEqual(code, 0)
         fake.volume_up.assert_called_once()
         self.assertEqual(emitted[0]["type"], "cast_remote")
@@ -668,9 +668,9 @@ class CastRemoteCommandTest(unittest.TestCase):
         with mock.patch.object(self.cast, "emit"), \
                 mock.patch.object(self.cast, "_cast_from_host", return_value=fake):
             self.assertEqual(self.cast.cmd_remote(
-                argparse.Namespace(host="192.0.2.10", action="play")), 0)
+                argparse.Namespace(host="192.168.0.10", action="play")), 0)
             self.assertEqual(self.cast.cmd_remote(
-                argparse.Namespace(host="192.0.2.10", action="pause")), 0)
+                argparse.Namespace(host="192.168.0.10", action="pause")), 0)
         fake.media_controller.play.assert_called_once()
         fake.media_controller.pause.assert_called_once()
 
@@ -680,7 +680,7 @@ class CastRemoteCommandTest(unittest.TestCase):
                 mock.patch.object(self.cast, "_cast_from_host",
                                   side_effect=RuntimeError("no route")):
             code = self.cast.cmd_remote(
-                argparse.Namespace(host="192.0.2.10", action="mute"))
+                argparse.Namespace(host="192.168.0.10", action="mute"))
         self.assertEqual(code, 1)
         self.assertEqual(emitted[0]["reason"], "receiver_unreachable")
 

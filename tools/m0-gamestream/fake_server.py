@@ -100,7 +100,7 @@ class ServerConfig:
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            sock.connect(("192.0.2.1", 9))
+            sock.connect(("192.168.0.1", 9))
             return sock.getsockname()[0]
         except OSError:
             return "127.0.0.1"

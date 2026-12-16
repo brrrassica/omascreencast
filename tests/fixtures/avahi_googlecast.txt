@@ -1,4 +1,4 @@
 +;wlan0;IPv4;Living Room TV;_googlecast._tcp;local
 +;wlan0;IPv4;Bedroom TV;_googlecast._tcp;local
-=;wlan0;IPv4;Living Room TV;_googlecast._tcp;local;living-room.local;192.0.2.80;8009;"id=0123456789abcdef" "md=Living Room TV" "fn=Living Room TV"
-=;wlan0;IPv4;Bedroom TV;_googlecast._tcp;local;bedroom.local;192.0.2.60;8009;"id=fedcba9876543210" "md=Bedroom TV" "fn=Bedroom TV"
+=;wlan0;IPv4;Living Room TV;_googlecast._tcp;local;living-room.local;192.168.0.80;8009;"id=0123456789abcdef" "md=Living Room TV" "fn=Living Room TV"
+=;wlan0;IPv4;Bedroom TV;_googlecast._tcp;local;bedroom.local;192.168.0.60;8009;"id=fedcba9876543210" "md=Bedroom TV" "fn=Bedroom TV"

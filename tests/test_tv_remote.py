@@ -147,7 +147,7 @@ class PairCommandTest(unittest.TestCase):
         return code, emitted, FakeRemote.instances
 
     def test_pairing_with_code_succeeds(self):
-        args = argparse.Namespace(host="192.0.2.10", code="1234")
+        args = argparse.Namespace(host="192.168.0.10", code="1234")
         code, emitted, remotes = self._run(args)
         self.assertEqual(code, 0)
         self.assertEqual(emitted[0]["type"], "pairing_started")
@@ -156,7 +156,7 @@ class PairCommandTest(unittest.TestCase):
         self.assertEqual(remotes[0].finished_codes, ["1234"])
 
     def test_wrong_code_retries_then_succeeds(self):
-        args = argparse.Namespace(host="192.0.2.10", code="")
+        args = argparse.Namespace(host="192.168.0.10", code="")
         stdin = io.StringIO("0000\n4321\n")
         # The first finish_pairing call fails with InvalidAuth.
         async def patched(self, code):
@@ -172,24 +172,24 @@ class PairCommandTest(unittest.TestCase):
         self.assertEqual(remotes[0].finished_codes, ["0000", "4321"])
 
     def test_missing_code_input_times_out(self):
-        args = argparse.Namespace(host="192.0.2.10", code="")
+        args = argparse.Namespace(host="192.168.0.10", code="")
         code, emitted, _ = self._run(args, stdin=io.StringIO(""))
         self.assertEqual(code, 1)
         self.assertEqual(emitted[-1]["type"], "error")
         self.assertEqual(emitted[-1]["reason"], "timeout")
 
     def test_pairing_generates_certificate_before_starting(self):
-        args = argparse.Namespace(host="192.0.2.10", code="1234")
+        args = argparse.Namespace(host="192.168.0.10", code="1234")
         code, _, remotes = self._run(args)
         self.assertEqual(code, 0)
         # The client certificate must exist before the first TLS connection.
         self.assertEqual(
             remotes[0].calls, ["generate_cert", "name_and_mac", "start_pairing"])
-        certfile, _ = self.tv.cert_paths("192.0.2.10")
+        certfile, _ = self.tv.cert_paths("192.168.0.10")
         self.assertTrue(certfile.parent.exists())
 
     def test_cert_generation_failure_is_reported_not_crashed(self):
-        args = argparse.Namespace(host="192.0.2.10", code="1234")
+        args = argparse.Namespace(host="192.168.0.10", code="1234")
         async def broken(self):
             raise FileNotFoundError("cannot write certificate")
         with mock.patch.object(FakeRemote, "async_generate_cert_if_missing", broken):
@@ -200,7 +200,7 @@ class PairCommandTest(unittest.TestCase):
         self.assertIn("certificate", emitted[0]["detail"])
 
     def test_unreachable_tv_is_reported_not_crashed(self):
-        args = argparse.Namespace(host="192.0.2.10", code="1234")
+        args = argparse.Namespace(host="192.168.0.10", code="1234")
         async def broken(self):
             raise OSError("connection refused")
         with mock.patch.object(FakeRemote, "async_start_pairing", broken):
@@ -210,7 +210,7 @@ class PairCommandTest(unittest.TestCase):
         self.assertEqual(emitted[-1]["reason"], "unreachable")
 
     def test_code_wait_enforces_documented_deadline(self):
-        args = argparse.Namespace(host="192.0.2.10", code="")
+        args = argparse.Namespace(host="192.168.0.10", code="")
         class SlowStdin:
             def readline(self):
                 time.sleep(0.5)
@@ -226,7 +226,7 @@ class PairCommandTest(unittest.TestCase):
         self.assertLess(elapsed, 5)
 
     def test_missing_dependency_is_reported(self):
-        args = argparse.Namespace(host="192.0.2.10", code="1234")
+        args = argparse.Namespace(host="192.168.0.10", code="1234")
         emitted = []
         # sys.modules entry set to None makes `import` raise ImportError.
         with mock.patch.dict(sys.modules, {"androidtvremote2": None}), \
@@ -254,7 +254,7 @@ class KeyCommandTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         FakeRemote.instances = []
 
-    def _paired(self, host="192.0.2.10"):
+    def _paired(self, host="192.168.0.10"):
         certfile, _ = self.tv.cert_paths(host)
         certfile.parent.mkdir(parents=True, exist_ok=True)
         certfile.write_text("fake certificate")
@@ -267,14 +267,14 @@ class KeyCommandTest(unittest.TestCase):
         return code, emitted, FakeRemote.instances
 
     def test_unpaired_host_is_refused_with_distinct_code(self):
-        args = argparse.Namespace(host="192.0.2.10", key="up")
+        args = argparse.Namespace(host="192.168.0.10", key="up")
         code, emitted, _ = self._run(args)
         self.assertEqual(code, 2)
         self.assertEqual(emitted[0]["reason"], "not_paired")
 
     def test_key_is_sent_over_the_protocol(self):
         self._paired()
-        args = argparse.Namespace(host="192.0.2.10", key="up")
+        args = argparse.Namespace(host="192.168.0.10", key="up")
         code, emitted, remotes = self._run(args)
         self.assertEqual(code, 0)
         self.assertEqual(remotes[0].sent, ["DPAD_UP"])
@@ -282,14 +282,14 @@ class KeyCommandTest(unittest.TestCase):
 
     def test_unknown_key_is_refused(self):
         self._paired()
-        args = argparse.Namespace(host="192.0.2.10", key="warp")
+        args = argparse.Namespace(host="192.168.0.10", key="warp")
         code, emitted, _ = self._run(args)
         self.assertEqual(code, 1)
         self.assertEqual(emitted[0]["reason"], "unknown_key")
 
     def test_unreachable_tv_is_reported(self):
         self._paired()
-        args = argparse.Namespace(host="192.0.2.10", key="ok")
+        args = argparse.Namespace(host="192.168.0.10", key="ok")
         original = FakeRemote.async_connect
         async def failing(self):
             raise OSError("connection refused")
@@ -300,7 +300,7 @@ class KeyCommandTest(unittest.TestCase):
 
     def test_lost_pairing_asks_for_repair(self):
         self._paired()
-        args = argparse.Namespace(host="192.0.2.10", key="back")
+        args = argparse.Namespace(host="192.168.0.10", key="back")
         async def failing(self):
             raise FakeInvalidAuth("cert rejected")
         with mock.patch.object(FakeRemote, "async_connect", failing):
@@ -320,15 +320,15 @@ class StatusCommandTest(unittest.TestCase):
     def test_status_reports_paired_state(self):
         emitted = []
         with mock.patch.object(self.tv, "emit", side_effect=emitted.append):
-            code = self.tv.cmd_status(argparse.Namespace(host="192.0.2.10"))
+            code = self.tv.cmd_status(argparse.Namespace(host="192.168.0.10"))
         self.assertEqual(code, 0)
         self.assertFalse(emitted[0]["paired"])
-        certfile, _ = self.tv.cert_paths("192.0.2.10")
+        certfile, _ = self.tv.cert_paths("192.168.0.10")
         certfile.parent.mkdir(parents=True, exist_ok=True)
         certfile.write_text("fake certificate")
         emitted = []
         with mock.patch.object(self.tv, "emit", side_effect=emitted.append):
-            self.tv.cmd_status(argparse.Namespace(host="192.0.2.10"))
+            self.tv.cmd_status(argparse.Namespace(host="192.168.0.10"))
         self.assertTrue(emitted[0]["paired"])
 
     def test_host_characters_are_safe_for_the_filesystem(self):

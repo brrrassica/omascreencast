@@ -63,7 +63,7 @@ class AvahiParsingTest(unittest.TestCase):
         by_name = {d.name: d for d in devices}
         bravia = by_name["Living Room TV"]
         self.assertEqual(bravia.uuid, "0123456789abcdef")
-        self.assertEqual(bravia.host, "192.0.2.80")
+        self.assertEqual(bravia.host, "192.168.0.80")
         self.assertEqual(bravia.port, 8009)
         self.assertEqual(bravia.model, "Living Room TV")
         self.assertTrue(bravia.online)
