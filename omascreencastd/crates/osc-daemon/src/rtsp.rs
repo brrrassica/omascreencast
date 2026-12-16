@@ -1312,7 +1312,7 @@ fn audio_loop(pipeline: AudioPipeline) {
     let mut demuxer = OggOpusDemuxer::new();
     let mut packetizer = AudioPacketizer::new(AUDIO_SSRC);
     let mut next_timestamp: Option<Duration> = None;
-    let mut chunk = [0u8; 8192];
+    let mut chunk = [0u8; 256];
 
     while !pipeline.stop.load(Ordering::SeqCst) {
         let mut descriptors = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
@@ -1391,38 +1391,64 @@ fn default_monitor() -> String {
 /// `x-nv-aqos.packetDuration`): libopus refuses to decode a packet longer than
 /// the output buffer the client configured, so the encoder must not exceed it.
 fn spawn_audio_child(monitor: &str, packet_ms: u64) -> io::Result<std::process::Child> {
-    let frame_duration = packet_ms.to_string();
-    let page_duration = (packet_ms * 1000).to_string();
     std::process::Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-f",
-            "pulse",
-            "-i",
-            monitor,
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
-            "-c:a",
-            "libopus",
-            "-b:a",
-            "128k",
-            "-frame_duration",
-            &frame_duration,
-            "-page_duration",
-            &page_duration,
-            "-f",
-            "ogg",
-            "-",
-        ])
+        .args(audio_child_args(monitor, packet_ms))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .spawn()
+}
+
+/// Build the `ffmpeg` argument list that captures and encodes one sink.
+///
+/// The defaults are tuned for a live stream rather than a file:
+///
+/// - `-vbr off` makes every Opus frame the same size. Moonlight reassembles
+///   audio into fixed-size FEC shards and drops a packet whose size differs
+///   from the rest of its block ("Audio block size mismatch"), which is an
+///   audible click. CBR also keeps AES-CBC padding constant.
+/// - `-flush_packets 1` writes each Ogg page to the pipe immediately. Without
+///   it libavformat buffers 32 KB (seconds of audio) and the client receives
+///   it in bursts that overflow its 150 ms queue.
+/// - `-fragment_size` keeps the PulseAudio capture buffer small, so a fresh
+///   sample reaches the encoder in milliseconds.
+/// - `-application lowdelay` selects the low-delay CELT mode.
+fn audio_child_args(monitor: &str, packet_ms: u64) -> Vec<String> {
+    vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-fragment_size".into(),
+        "1024".into(),
+        "-f".into(),
+        "pulse".into(),
+        "-i".into(),
+        monitor.into(),
+        "-ac".into(),
+        "2".into(),
+        "-ar".into(),
+        "48000".into(),
+        "-c:a".into(),
+        "libopus".into(),
+        "-b:a".into(),
+        "128k".into(),
+        "-application".into(),
+        "lowdelay".into(),
+        "-compression_level".into(),
+        "5".into(),
+        "-vbr".into(),
+        "off".into(),
+        "-frame_duration".into(),
+        packet_ms.to_string(),
+        "-page_duration".into(),
+        (packet_ms * 1000).to_string(),
+        "-flush_packets".into(),
+        "1".into(),
+        "-f".into(),
+        "ogg".into(),
+        "-".into(),
+    ]
 }
 
 /// A PipeWire null sink owned by one stream session.
@@ -2043,6 +2069,29 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         reader.join().unwrap();
         assert_eq!(client_addr(&client), Some(sender.local_addr().unwrap()));
+    }
+
+    #[test]
+    fn audio_child_uses_constant_size_frames_and_flushes_each_page() {
+        let args = audio_child_args("omascreencast_sink.monitor", 5);
+        let joined = args.join(" ");
+        for expected in [
+            "-vbr off",
+            "-application lowdelay",
+            "-flush_packets 1",
+            "-fragment_size 1024",
+            "-frame_duration 5",
+            "-page_duration 5000",
+            "-c:a libopus",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "missing {expected:?} in {joined}"
+            );
+        }
+        // The monitor name must be the input argument, not a stray positional.
+        let input = args.iter().position(|arg| arg == "-i").unwrap();
+        assert_eq!(args[input + 1], "omascreencast_sink.monitor");
     }
 
     #[test]
