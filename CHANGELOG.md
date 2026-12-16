@@ -8,6 +8,13 @@ All notable changes to omascreencast are documented here. The format follows
 
 ### Fixed
 
+- **Start/stop survives a shell restart.** A daemon that outlived Quickshell is
+  reparented and invisible to the panel's child handle, so toggling GameStream
+  off left it running and toggling back on could not take it over. The control
+  socket now exposes `shutdown`, the panel asks whoever owns the socket to
+  exit, and a supervisor timer starts the daemon whenever GameStream is
+  selected and no socket answers.
+
 - **No audio on Moonlight.** Three host-side bugs silenced the audio stream.
   Audio RTP packets set the marker bit, and Moonlight reads the second header
   byte as a whole payload type, so `0xE1` did not match `97` and every packet

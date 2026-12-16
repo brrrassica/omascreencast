@@ -124,6 +124,13 @@ pub enum IpcCommand {
         /// `"keep"` or `"remove"`.
         policy: String,
     },
+    /// Stop the daemon cleanly.
+    ///
+    /// A process the panel started can be stopped through its child handle,
+    /// but a daemon that outlived a shell restart has no handle left. This
+    /// command lets the panel end whichever instance owns the control socket,
+    /// so start/stop keeps working after the shell is restarted.
+    Shutdown,
 }
 
 /// A pending pairing request, as shown to the operator.

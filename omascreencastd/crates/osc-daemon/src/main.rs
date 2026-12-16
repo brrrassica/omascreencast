@@ -433,13 +433,17 @@ fn hostname() -> String {
 
 /// Block until the process is asked to stop.
 ///
-/// SIGINT/SIGTERM are not handled specially yet: the default disposition
-/// terminates the process, and the listener sockets are removed by their
-/// `Drop` implementations only on a clean exit. M6-T4 owns crash-only
-/// recovery, including the stale-socket cleanup that makes a kill safe.
+/// SIGINT/SIGTERM keep their default disposition, so a killed process leaves
+/// its listener sockets for the next bind to clear. The control socket's
+/// `shutdown` command instead lands here, which lets the daemon run its normal
+/// teardown: withdraw mDNS, cancel the session (removing its output), and drop
+/// the listeners.
 fn wait_for_shutdown() {
     loop {
-        std::thread::sleep(Duration::from_secs(1));
+        if osc_daemon::take_shutdown_request() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

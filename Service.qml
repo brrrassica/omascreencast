@@ -257,11 +257,17 @@ Item {
   }
 
   function gsStartDaemon() {
-    if (!daemonProc.running) daemonProc.running = true
+    // A daemon that outlived a shell restart is not this shell's child, so it
+    // must be detected through the socket rather than the process handle.
+    if (!daemonProc.running && !gsDaemonConnected) daemonProc.running = true
   }
 
   function gsStopDaemon() {
-    if (daemonProc.running) daemonProc.running = false
+    // The child handle is only valid for a daemon this shell started. After a
+    // shell restart the process is reparented and `running` is false, so ask
+    // the daemon that owns the control socket to exit cleanly.
+    if (gsDaemonConnected) gsSendCommand({ command: "shutdown" })
+    else if (daemonProc.running) daemonProc.running = false
   }
 
   function gsSendCommand(command) {
@@ -1070,6 +1076,17 @@ Item {
     repeat: true
     running: root.gsActive && !root.gsDaemonConnected
     onTriggered: root.gsConnect()
+  }
+
+  // Supervise the serving process rather than trusting this shell's child
+  // handle. A daemon started before a shell restart is reparented, and one
+  // stopped through the control socket may still be exiting: keep starting
+  // until the socket answers, so start/stop can no longer strand the host.
+  Timer {
+    interval: 1000
+    repeat: true
+    running: root.gsActive && !root.gsDaemonConnected && !daemonProc.running
+    onTriggered: root.gsStartDaemon()
   }
 
   // --- dependency doctor: resolve deps, then start discovery -------------

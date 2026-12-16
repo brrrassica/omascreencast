@@ -388,6 +388,11 @@ Input is never parsed, so the TV cannot move the cursor or type in 0.2.0.
 5. On shell start the daemon reconciles the recorded session against
    `hyprctl monitors`, so a crash cannot leave an orphaned output.
 
+The daemon may legitimately outlive a shell restart. The panel therefore
+stops whichever instance owns the control socket with `{"command":"shutdown"}`
+instead of relying on its child handle, and keeps starting the daemon while
+GameStream is selected and no socket answers.
+
 Only one client streams at a time.
 
 ## Security model
