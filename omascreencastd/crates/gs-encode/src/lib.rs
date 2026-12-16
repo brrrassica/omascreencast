@@ -377,6 +377,9 @@ mod tests {
         assert_eq!(PixelFormat::Bgr0.ffmpeg_name(), "bgr0");
         assert_eq!(PixelFormat::Nv12.ffmpeg_name(), "nv12");
         assert_eq!(PixelFormat::Bgra.frame_bytes(1920, 1080), 1920 * 1080 * 4);
-        assert_eq!(PixelFormat::Nv12.frame_bytes(1920, 1080), 1920 * 1080 * 3 / 2);
+        assert_eq!(
+            PixelFormat::Nv12.frame_bytes(1920, 1080),
+            1920 * 1080 * 3 / 2
+        );
     }
 }

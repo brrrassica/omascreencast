@@ -208,17 +208,20 @@ impl std::fmt::Debug for AudioEncryption {
 
 impl AudioEncryption {
     fn new(key: &[u8; 16], key_id: u32) -> Self {
-        Self {
-            key: *key,
-            key_id,
-        }
+        Self { key: *key, key_id }
     }
 
     /// Encrypt one Opus frame for the given RTP sequence number.
     fn encrypt(&self, opus: &[u8], sequence: u16) -> Option<Vec<u8>> {
         let mut iv = [0u8; 16];
         iv[..4].copy_from_slice(&self.key_id.wrapping_add(u32::from(sequence)).to_be_bytes());
-        openssl::symm::encrypt(openssl::symm::Cipher::aes_128_cbc(), &self.key, Some(&iv), opus).ok()
+        openssl::symm::encrypt(
+            openssl::symm::Cipher::aes_128_cbc(),
+            &self.key,
+            Some(&iv),
+            opus,
+        )
+        .ok()
     }
 }
 
@@ -1505,8 +1508,8 @@ impl AudioSink {
         if let Some(id) = find_sink_node(AUDIO_SINK_NAME) {
             let _ = run_quiet("pw-cli", &["destroy", &id.to_string()]);
         }
-        let previous = command_stdout("pactl", &["get-default-sink"])
-            .filter(|name| name != AUDIO_SINK_NAME);
+        let previous =
+            command_stdout("pactl", &["get-default-sink"]).filter(|name| name != AUDIO_SINK_NAME);
         let properties = format!(
             "factory.name=support.null-audio-sink node.name={AUDIO_SINK_NAME} \
              node.description=\"{AUDIO_SINK_DESCRIPTION}\" media.class=Audio/Sink \
@@ -1564,7 +1567,10 @@ fn move_streams_to(sink: &str) {
 
 /// Run a command and return its trimmed stdout when it succeeds.
 fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program).args(args).output().ok()?;
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1994,8 +2000,14 @@ mod tests {
             Some(10)
         );
         // Durations libopus cannot encode are ignored, not passed through.
-        assert_eq!(parse_audio_packet_duration(b"a=x-nv-aqos.packetDuration:7"), None);
-        assert_eq!(parse_audio_packet_duration(b"a=x-nv-aqos.packetDuration:nope"), None);
+        assert_eq!(
+            parse_audio_packet_duration(b"a=x-nv-aqos.packetDuration:7"),
+            None
+        );
+        assert_eq!(
+            parse_audio_packet_duration(b"a=x-nv-aqos.packetDuration:nope"),
+            None
+        );
         assert_eq!(
             parse_audio_packet_duration(b"a=x-nv-video[0].packetSize:1392"),
             None
@@ -2008,12 +2020,18 @@ mod tests {
             parse_feature_flags(b"a=x-nv-general.featureFlags:162\r\n"),
             Some(162)
         );
-        assert_eq!(parse_feature_flags(b"x-nv-general.featureFlags:32"), Some(32));
+        assert_eq!(
+            parse_feature_flags(b"x-nv-general.featureFlags:32"),
+            Some(32)
+        );
         assert_eq!(
             parse_feature_flags(b"a=x-nv-vqos[0].bitStreamFormat:1"),
             None
         );
-        assert_eq!(parse_feature_flags(b"a=x-nv-general.featureFlags:nope"), None);
+        assert_eq!(
+            parse_feature_flags(b"a=x-nv-general.featureFlags:nope"),
+            None
+        );
     }
 
     #[test]

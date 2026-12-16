@@ -36,7 +36,10 @@ impl std::fmt::Display for ColorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::OddDimensions { width, height } => {
-                write!(f, "4:2:0 needs non-zero even dimensions, got {width}x{height}")
+                write!(
+                    f,
+                    "4:2:0 needs non-zero even dimensions, got {width}x{height}"
+                )
             }
             Self::SourceSize { expected, actual } => {
                 write!(f, "BGRA source is {actual} bytes, expected {expected}")
@@ -221,7 +224,16 @@ mod tests {
         assert_eq!((red[0], red[4], red[5]), (63, 102, 240));
         let green = convert(&[[0, 255, 0, 255]; 4], 2, 2);
         assert_eq!((green[0], green[4], green[5]), (172, 42, 26));
-        let blue = convert(&[[255, 0, 0, 255], [255, 0, 0, 255], [255, 0, 0, 255], [255, 0, 0, 255]], 2, 2);
+        let blue = convert(
+            &[
+                [255, 0, 0, 255],
+                [255, 0, 0, 255],
+                [255, 0, 0, 255],
+                [255, 0, 0, 255],
+            ],
+            2,
+            2,
+        );
         assert_eq!((blue[0], blue[4], blue[5]), (32, 240, 118));
     }
 

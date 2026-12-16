@@ -293,13 +293,16 @@ impl HyprlandOutput {
 /// keeps the pointer able to cross (Hyprland only moves between adjacent
 /// outputs). Falls back to the focused display, then any physical display.
 fn placement_right_of_internal(monitors: &[MonitorGeometry], mode: StreamMode) -> String {
-    let usable = |monitor: &MonitorGeometry| {
-        !monitor.disabled && !monitor.name.starts_with("HEADLESS-")
-    };
+    let usable =
+        |monitor: &MonitorGeometry| !monitor.disabled && !monitor.name.starts_with("HEADLESS-");
     let primary = monitors
         .iter()
         .find(|monitor| monitor.is_internal() && usable(monitor))
-        .or_else(|| monitors.iter().find(|monitor| monitor.focused && usable(monitor)))
+        .or_else(|| {
+            monitors
+                .iter()
+                .find(|monitor| monitor.focused && usable(monitor))
+        })
         .or_else(|| monitors.iter().find(|monitor| usable(monitor)));
     let Some(primary) = primary else {
         return String::from("auto");

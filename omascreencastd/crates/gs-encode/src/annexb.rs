@@ -292,16 +292,39 @@ mod tests {
     fn an_hevc_irap_slice_is_a_keyframe() {
         // VPS (32), SPS (33), PPS (34) and an IDR_W_RADL (19) slice.
         let au = [
-            0, 0, 0, 1, 32 << 1, 0x01, // VPS
-            0, 0, 0, 1, 33 << 1, 0x01, // SPS
-            0, 0, 0, 1, 34 << 1, 0x01, // PPS
-            0, 0, 0, 1, 19 << 1, 0xAF, // IDR_W_RADL
+            0,
+            0,
+            0,
+            1,
+            32 << 1,
+            0x01, // VPS
+            0,
+            0,
+            0,
+            1,
+            33 << 1,
+            0x01, // SPS
+            0,
+            0,
+            0,
+            1,
+            34 << 1,
+            0x01, // PPS
+            0,
+            0,
+            0,
+            1,
+            19 << 1,
+            0xAF, // IDR_W_RADL
         ];
         assert!(contains_idr(&au, crate::Codec::Hevc));
         // The same bytes contain no H.264 IDR slice.
         assert!(!contains_idr(&au, crate::Codec::H264));
         // A trailing picture (type 1) is not a keyframe.
-        assert!(!contains_idr(&[0, 0, 0, 1, 1 << 1, 0xAF], crate::Codec::Hevc));
+        assert!(!contains_idr(
+            &[0, 0, 0, 1, 1 << 1, 0xAF],
+            crate::Codec::Hevc
+        ));
     }
 
     #[test]
@@ -337,9 +360,24 @@ mod tests {
     fn hevc_filler_is_stripped_but_hevc_sei_is_kept() {
         // hevc_vaapi pads with filler (type 38); an SEI (type 6) is real data.
         let au = [
-            0, 0, 0, 1, 38 << 1, 0xFF, // filler
-            0, 0, 0, 1, 6 << 1, 0x01, // SEI
-            0, 0, 0, 1, 19 << 1, 0xAF, // IDR_W_RADL
+            0,
+            0,
+            0,
+            1,
+            38 << 1,
+            0xFF, // filler
+            0,
+            0,
+            0,
+            1,
+            6 << 1,
+            0x01, // SEI
+            0,
+            0,
+            0,
+            1,
+            19 << 1,
+            0xAF, // IDR_W_RADL
         ];
         assert_eq!(
             strip_filler_nals(&au, crate::Codec::Hevc),
@@ -362,7 +400,10 @@ mod tests {
         let au = assembler.push(&[19 << 1, 0xAF]).unwrap(); // IDR_W_RADL
         assert!(contains_idr(&au, crate::Codec::Hevc));
         // The following picture starts a new unit instead of joining the IRAP.
-        assert_eq!(assembler.push(&[1 << 1, 0xAF]), Some(vec![0, 0, 0, 1, 1 << 1, 0xAF]));
+        assert_eq!(
+            assembler.push(&[1 << 1, 0xAF]),
+            Some(vec![0, 0, 0, 1, 1 << 1, 0xAF])
+        );
     }
 
     #[test]
