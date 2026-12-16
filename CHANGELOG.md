@@ -32,6 +32,29 @@ All notable changes to omascreencast are documented here. The format follows
   `HEADLESS-*` displays behind. The record is now read in both shapes so the
   stale output is removed on the next start.
 
+- **Audio no longer crackles.** Opus was encoding variable-bitrate frames, but
+  Moonlight reassembles audio into fixed-size FEC shards and discards a packet
+  whose length differs from its block, logging `Audio block size mismatch`
+  and `Audio FEC has been disabled` — an audible click per block. libavformat
+  also buffered 32 KiB of Ogg (seconds of audio) before writing to the pipe,
+  so the client received audio in bursts that overflowed its queue. Encoding
+  is now CBR (`-vbr off`) and each page is flushed as it is produced, with a
+  1 KiB capture fragment; the client receives one constant-size frame every
+  5 ms with no FEC errors or dropped packets.
+
+### Changed
+
+- **Audio is prioritised over video.** To keep audio out of the way of the
+  video pipeline under load, the capture/encode threads and video `ffmpeg`
+  child are lowered to nice 10, and the audio thread asks for nice −5
+  (best-effort). The audio socket is marked DSCP EF with a small send buffer;
+  video is marked AF41 with a larger one.
+
+- **Lower end-to-end latency.** VAAPI now runs with `-async_depth 1` instead
+  of queuing two frames, and the video pacer's keyframe bucket dropped from
+  one second to 300 ms so a large IDR cannot hold up audio or starve the
+  decoder for a full second.
+
 ## [0.2.1] - 2026-12-16
 
 Patch release on top of 0.2.0: higher modes, HEVC, stream-scoped audio, and

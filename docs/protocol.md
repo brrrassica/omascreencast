@@ -291,6 +291,14 @@ on `rtspenc` will not complete a session yet (M6-T10).
   `x-nv-general.featureFlags`, each Opus frame is AES-128-CBC encrypted with
   the `rikey` from `/launch`, PKCS#7-padded, and given the Sunshine IV
   `big_endian(rikeyid + RTP sequence number)` in its first four bytes.
+  Opus runs in **constant-bitrate** mode (`-vbr off`), so every frame in a
+  five-millisecond stream is the same size after encryption. Moonlight
+  reassembles audio into four-packet FEC shards and drops any shard whose
+  packets differ in length (`Audio block size mismatch`), which is an audible
+  click; CBR also keeps the AES padding constant. The encoder runs with
+  `-application lowdelay`, a 1 KiB PulseAudio fragment, and
+  `-flush_packets 1` so each Ogg page leaves the pipe as soon as it is
+  produced instead of waiting in libavformat's 32 KiB buffer.
   A/V sync has not been verified with a client.
 
 ### RTP packetisation
@@ -317,13 +325,28 @@ the documented protocol shape, not a pinned capture. An access unit is split
 across packets at the path MTU, the RTP marker bit is set on the last packet,
 and an empty frame still emits one header-only packet.
 
-Audio packets are plain RTP carrying one Opus frame, marker set.
+Audio packets are plain RTP carrying one Opus frame. The marker bit is
+**clear**: Moonlight compares the whole second header byte against the payload
+type `97`, so a set marker (`0xE1`) makes it discard the packet. The first
+packet's RTP timestamp is anchored to capture time, then each subsequent
+packet advances by exactly the announced frame duration rather than by
+read-time jitter.
 
 Timestamps are stamped at capture from `CLOCK_MONOTONIC`, converted to the
 90 kHz video clock or 48 kHz audio clock, and tracked for monotonicity with
 32-bit wrap tolerance. A regression is counted as a pipeline bug, not silently
 rewritten. A token bucket paces output at the encoder bitrate with a small
-burst allowance.
+burst allowance; the video bucket is 300 ms and a new keyframe may leave at
+link rate rather than trickling out and starving the decoder.
+
+To keep audio ahead of video under CPU or network contention, the daemon
+**demotes** the capture and encode threads and the video `ffmpeg` child to
+nice 10 and asks for nice −5 on the audio thread (usually refused for an
+unprivileged user, which is harmless because the video side is already
+lowered). The audio UDP socket is marked DSCP EF (`IP_TOS 0xB8`,
+`SO_PRIORITY 6`) with a 64 KiB send buffer; video is marked AF41
+(`IP_TOS 0x88`, `SO_PRIORITY 0`) with 256 KiB. On Wi-Fi these bits select the
+voice and video WMM access categories; on a wired link they are ignored.
 
 There is **no FEC, no retransmission, and no SRTP** in this build.
 
