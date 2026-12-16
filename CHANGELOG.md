@@ -6,6 +6,32 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **No audio on Moonlight.** Three host-side bugs silenced the audio stream.
+  Audio RTP packets set the marker bit, and Moonlight reads the second header
+  byte as a whole payload type, so `0xE1` did not match `97` and every packet
+  was discarded; the marker is now clear. The host also encoded 20 ms Opus
+  frames while Moonlight sizes its decoder from `x-nv-aqos.packetDuration`
+  (5 ms by default) and libopus rejects a longer packet with
+  `OPUS_BUFFER_TOO_SMALL`; the encoder now follows the announced duration.
+  Finally, Moonlight sets `NVFF_AUDIO_ENCRYPTION` in its ANNOUNCE and drops
+  every packet it cannot decrypt. The host now AES-128-CBC encrypts each Opus
+  frame with the `rikey`/`rikeyid` from `/launch`, padding per packet and using
+  the same per-sequence IV as Sunshine.
+
+- **New stream displays land on the right.** The `HEADLESS-*` output is placed
+  immediately right of the internal panel with its bottom edge aligned to the
+  panel's, instead of at Hyprland's diagonal `auto` position. Scale and
+  rotation of the panel are respected, and headless outputs are never used as
+  the anchor.
+
+- **Legacy session records are cleaned up.** A `session.json` written by an
+  older install used `output` and omitted `mode`; the daemon treated it as
+  corrupt and skipped startup reconciliation, leaving disconnected
+  `HEADLESS-*` displays behind. The record is now read in both shapes so the
+  stale output is removed on the next start.
+
 ## [0.2.1] - 2026-12-16
 
 Patch release on top of 0.2.0: higher modes, HEVC, stream-scoped audio, and

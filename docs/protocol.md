@@ -284,8 +284,14 @@ on `rtspenc` will not complete a session yet (M6-T10).
   *Omascreencast Audio Sink*, which becomes the session default while
   streaming: existing playback is moved onto it and its monitor is encoded to
   Opus. The previous default sink is restored when the stream ends, so the
-  host's speakers stay quiet without being muted. A/V sync has not been
-  verified with a client.
+  host's speakers stay quiet without being muted. The Opus frame duration is
+  the one the client announces in ANNOUNCE (`x-nv-aqos.packetDuration`, 5 ms
+  by default in Moonlight), because its decoder buffer is sized from it.
+  When the client sets `NVFF_AUDIO_ENCRYPTION` in
+  `x-nv-general.featureFlags`, each Opus frame is AES-128-CBC encrypted with
+  the `rikey` from `/launch`, PKCS#7-padded, and given the Sunshine IV
+  `big_endian(rikeyid + RTP sequence number)` in its first four bytes.
+  A/V sync has not been verified with a client.
 
 ### RTP packetisation
 
