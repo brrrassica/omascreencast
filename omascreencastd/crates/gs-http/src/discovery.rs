@@ -161,7 +161,7 @@ fn respond(state: &DaemonState, request: &crate::request::Request, address: &str
     // exchange here, on plaintext 47989:
     //
     // ```text
-    // GET /pair?uniqueid=…&devicename=roth&updateState=1
+    // GET /pair?uniqueid=…&devicename=Living-Room-TV&updateState=1
     //          &phrase=getservercert&salt=<hex>&clientcert=<hex>
     // ```
     //

@@ -22,8 +22,8 @@ use std::process::ExitStatus;
 
 /// Video codec the encoder produces.
 ///
-/// Both are H.264 4:2:0 8-bit SDR-class codecs; HEVC is preferred by the
-/// client when it can decode it, H.264 is the fallback every client accepts.
+/// Both are 4:2:0 8-bit SDR-class codecs; HEVC is preferred by the client
+/// when it can decode it, H.264 is the fallback every client accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Codec {
     /// H.264/AVC, High profile.

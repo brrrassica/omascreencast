@@ -1432,7 +1432,7 @@ Panel {
               textFormat: Text.PlainText
               width: parent.width
               text: "The client chooses the mode; this host clamps it to "
-                + Model.gamestreamCapsLabel() + " · H.264 4:2:0 8-bit SDR."
+                + Model.gamestreamCapsLabel() + " · HEVC/H.264 4:2:0 8-bit SDR."
               color: Qt.darker(root.foreground, 1.4)
               font.family: root.fontFamily
               font.pixelSize: root.captionSize

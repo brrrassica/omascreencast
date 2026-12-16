@@ -129,7 +129,7 @@ mod tests {
 
     fn info() -> ServerInfo {
         ServerInfo::idle(
-            "E14G4-Omarchy Monitor 1",
+            "captured-host Monitor 1",
             "953B453D-A1A2-F705-B004-86F2E320CCDA",
             "00:00:00:00:00:00",
             "127.0.0.1",
@@ -148,7 +148,7 @@ mod tests {
             "the document carries the captured declaration"
         );
         assert!(xml.contains(r#"<root status_code="200">"#));
-        assert!(xml.contains("<hostname>E14G4-Omarchy Monitor 1</hostname>"));
+        assert!(xml.contains("<hostname>captured-host Monitor 1</hostname>"));
         assert!(xml.contains("<HttpsPort>47984</HttpsPort>"));
         assert!(xml.contains("<PairStatus>0</PairStatus>"));
     }

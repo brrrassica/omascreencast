@@ -61,11 +61,11 @@ class AvahiParsingTest(unittest.TestCase):
         devices = self.cast.parse_avahi(_fixture("avahi_googlecast.txt"))
         self.assertEqual(len(devices), 2)
         by_name = {d.name: d for d in devices}
-        bravia = by_name["BRAVIA VU2"]
-        self.assertEqual(bravia.uuid, "d76350b215881b463b6cf307697864a6")
-        self.assertEqual(bravia.host, "192.168.100.80")
+        bravia = by_name["Living Room TV"]
+        self.assertEqual(bravia.uuid, "0123456789abcdef")
+        self.assertEqual(bravia.host, "192.0.2.80")
         self.assertEqual(bravia.port, 8009)
-        self.assertEqual(bravia.model, "BRAVIA VU2")
+        self.assertEqual(bravia.model, "Living Room TV")
         self.assertTrue(bravia.online)
         self.assertEqual(bravia.codecs, ["h264"])
 

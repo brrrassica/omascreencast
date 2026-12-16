@@ -277,11 +277,14 @@ on `rtspenc` will not complete a session yet (M6-T10).
   DMA-BUF/GBM backend exists behind the same trait, but the ffmpeg child
   encoder consumes shared memory; zero-copy needs the in-process encoder.
 - Video is H.264 High or HEVC Main 4:2:0 8-bit SDR through VAAPI
-  (`/dev/dri/renderD128` on the development machine), CBR low-latency at
+  (the machine's VAAPI render node, discovered from `/dev/dri/renderD*`), CBR low-latency at
   25 Mbps with a one-second GOP. The client picks the codec; H.264 is the
   fallback. AV1, HDR, and 10-bit are not advertised in 0.2.0.
-- Audio is the default sink's monitor, encoded to Opus by ffmpeg. The local
-  sink is muted while streaming and restored afterwards. A/V sync has not been
+- Audio is captured from the stream's own PipeWire null sink,
+  *Omascreencast Audio Sink*, which becomes the session default while
+  streaming: existing playback is moved onto it and its monitor is encoded to
+  Opus. The previous default sink is restored when the stream ends, so the
+  host's speakers stay quiet without being muted. A/V sync has not been
   verified with a client.
 
 ### RTP packetisation

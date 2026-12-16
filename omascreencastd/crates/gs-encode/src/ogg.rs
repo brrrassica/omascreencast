@@ -1,7 +1,7 @@
 //! Ogg demuxing for the Opus audio child (M5-T1/T2).
 //!
 //! The audio path reuses the same philosophy as the video path: an `ffmpeg`
-//! child captures the default sink's monitor, encodes Opus, and muxes it into
+//! child captures a sink monitor (the stream's own sink), encodes Opus, and muxes it into
 //! Ogg. This module turns the Ogg byte stream back into Opus packets so the RTP
 //! packetiser owns sequence numbers and timestamps instead of the muxer.
 //!

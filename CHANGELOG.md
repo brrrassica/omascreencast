@@ -6,6 +6,23 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **4K streaming.** The GameStream host accepts modes up to 3840x2160 and
+  clamps them to 1080p60 or 4K30 at 25 Mbps (60 fps is only sustained up to
+  1080p). Colour conversion runs on the GPU video processor and BGRA is
+  converted to NV12 in-process before the encoder pipe.
+
+### Changed
+
+- **HEVC by default, H.264 as fallback.** The host advertises HEVC Main
+  alongside H.264; the client picks what it can decode and announces its
+  choice, and keyframe detection understands both codecs.
+- **Audio routing.** A stream now creates its own PipeWire sink,
+  *Omascreencast Audio Sink*, makes it the session default and captures its
+  monitor, instead of muting the host's sink. The previous default is
+  restored when the stream ends.
+
 ### Fixed
 
 - **First-time Google TV pairing.** `tv_remote.py pair` now generates the
@@ -177,9 +194,9 @@ connected display. Userspace only.
 
 Tracked openly for v0.1.x and later:
 
-- **Hardware verification on the author's receivers** (Sony Bravia X75J,
-  Panasonic) is still being completed for codec negotiation (HEVC vs H.264) and
-  end-to-end playback. The safe H.264 default covers unknown receivers.
+- **Hardware verification on real receivers** is still being completed for
+  codec negotiation (HEVC vs H.264) and end-to-end playback. The safe H.264
+  default covers unknown receivers.
 - **Capture-backend benchmark** (`wf-recorder` vs zero-copy `wl-screenrec`) is
   not finalised; `wf-recorder` is the default because it pins the GOP the
   packager assumes, and `wl-screenrec` remains the fallback.

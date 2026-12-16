@@ -20,7 +20,7 @@ Sunshine or any other GPL GameStream implementation. See
 | `gs-stream` | Control channel, RTP video/audio packetisation, pacer | M3, M5 |
 | `gs-mdns` | `_nvstream._tcp` advertisement | M1-T9 |
 | `gs-capture` | `wlr-screencopy` shared-memory and DMA-BUF/GBM backends | M3 |
-| `gs-encode` | ffmpeg VAAPI H.264, Annex-B splitter, Opus demux | M3, M5 |
+| `gs-encode` | ffmpeg VAAPI H.264/HEVC, Annex-B splitter, Opus demux | M3, M5 |
 | `osc-daemon` | Session manager, state, IPC, control socket, RTSP pipeline, CLI | M1-M6 |
 | `xtask` | Release and fixture helpers | scaffold |
 

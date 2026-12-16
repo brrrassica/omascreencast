@@ -1,6 +1,6 @@
 //! BGRA to NV12 colour conversion.
 //!
-//! The capture backend hands over `wl_shm` ARGB8888 buffers, but H.264 4:2:0
+//! The capture backend hands over `wl_shm` ARGB8888 buffers, but 4:2:0 video
 //! needs NV12. Converting in `swscale` costs several times more CPU than the
 //! rest of the pipeline at 4K, so this module does it here: the same BT.709
 //! limited-range integers `swscale` uses for HD, spread across cores by

@@ -321,11 +321,14 @@ function parseDaemonReply(raw) {
 // The GameStream caps are the server's, not user choices (D14): the client
 // requests a mode and the host clamps it. These are the values the host
 // enforces, shown so the panel and the daemon cannot drift.
-var GAMESTREAM_CAPS = { width: 1920, height: 1080, fps: 60, bitrateMbps: 25 }
+var GAMESTREAM_CAPS = {
+  width: 3840, height: 2160, fps: 60, fpsAbove1080p: 30, bitrateMbps: 25
+}
 
 function gamestreamCapsLabel() {
-  return GAMESTREAM_CAPS.width + "x" + GAMESTREAM_CAPS.height + " · "
-    + GAMESTREAM_CAPS.fps + " fps · " + GAMESTREAM_CAPS.bitrateMbps + " Mbps"
+  return GAMESTREAM_CAPS.width + "x" + GAMESTREAM_CAPS.height + " max · "
+    + GAMESTREAM_CAPS.fps + " fps up to 1080p, " + GAMESTREAM_CAPS.fpsAbove1080p
+    + " fps above · " + GAMESTREAM_CAPS.bitrateMbps + " Mbps"
 }
 
 // Normalise stored settings for the 0.2.0 transport split.

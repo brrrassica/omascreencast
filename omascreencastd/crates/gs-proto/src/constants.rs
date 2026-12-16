@@ -225,7 +225,6 @@ mod tests {
         for bit in [CODEC_MODE_H264, CODEC_MODE_HEVC, CODEC_MODE_AV1] {
             assert_eq!(bit.count_ones(), 1, "{bit:#x} must be a single bit");
         }
-        // 0.2.0 advertises H.264 only.
         assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_H264, CODEC_MODE_H264);
         assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_HEVC, CODEC_MODE_HEVC);
         assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_AV1, 0);
