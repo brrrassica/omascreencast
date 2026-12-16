@@ -79,6 +79,14 @@ pub fn server_info(info: &ServerInfo) -> Element {
         .child(text("PairStatus", info.pair_status.to_string()))
         .child(text("currentgame", info.currentgame.to_string()))
         .child(text("state", &info.state))
+        // Project-specific capability hints. Moonlight ignores unknown
+        // elements, and clients that know them can clamp their settings UI to
+        // what this host actually commits instead of offering modes the host
+        // will silently clamp.
+        .child(text("MaxWidth", crate::MAX_WIDTH.to_string()))
+        .child(text("MaxHeight", crate::MAX_HEIGHT.to_string()))
+        .child(text("MaxFPS", crate::MAX_FPS.to_string()))
+        .child(text("MaxBitrateKbps", crate::MAX_BITRATE_KBPS.to_string()))
         .child(text("SessionUrl0", &info.session_url0))
 }
 
@@ -159,6 +167,10 @@ mod tests {
             xml.contains("<MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>"),
             "Moonlight only offers HEVC when this capability is non-zero"
         );
+        assert!(xml.contains("<MaxWidth>3840</MaxWidth>"));
+        assert!(xml.contains("<MaxHeight>2160</MaxHeight>"));
+        assert!(xml.contains("<MaxFPS>60</MaxFPS>"));
+        assert!(xml.contains("<MaxBitrateKbps>40000</MaxBitrateKbps>"));
     }
 
     #[test]
