@@ -6,6 +6,11 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-16
+
+Patch release on top of 0.2.0: higher modes, HEVC, stream-scoped audio, and
+the fixes gathered since.
+
 ### Added
 
 - **4K streaming.** The GameStream host accepts modes up to 3840x2160 and
@@ -25,6 +30,11 @@ All notable changes to omascreencast are documented here. The format follows
 
 ### Fixed
 
+- **HEVC streams were rejected by the client.** Access units were grouped with
+  H.264 NAL rules, so the picture after an HEVC keyframe was glued to it and
+  HEVC SEI NALs were mistaken for filler. Moonlight discards such a keyframe
+  and keeps requesting a new IDR until the session drops; the codec's own
+  6-bit NAL type is now used for grouping and filler detection.
 - **First-time Google TV pairing.** `tv_remote.py pair` now generates the
   client certificate via `async_generate_cert_if_missing()` before connecting
   and reports unreachable TVs / cert errors as JSONL `error` events instead of

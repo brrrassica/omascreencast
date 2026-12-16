@@ -7,7 +7,7 @@ manifest and this file in sync when the listing changes.
 |---|---|
 | **Name** | Omascreencast |
 | **Plugin id** | `tech.alatcerdas.omascreencast` |
-| **Version** | 0.2.0 |
+| **Version** | 0.2.1 |
 | **Tagline** | Use your TV as an arrangeable virtual second monitor over GameStream/Moonlight or Chromecast. |
 | **Category** | System |
 | **Aliases** | `omascreencast`, `cast-monitor`, `virtual-monitor`, `network-monitor`, `display-arranger`, `moonlight`, `gamestream`, `sunshine` |
