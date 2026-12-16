@@ -298,7 +298,14 @@ on `rtspenc` will not complete a session yet (M6-T10).
   click; CBR also keeps the AES padding constant. The encoder runs with
   `-application lowdelay`, a 1 KiB PulseAudio fragment, and
   `-flush_packets 1` so each Ogg page leaves the pipe as soon as it is
-  produced instead of waiting in libavformat's 32 KiB buffer.
+  produced instead of waiting in libavformat's 32 KiB buffer. The capture is
+  stamped with the wall clock (`-use_wallclock_as_timestamps 1`) and
+  `aresample=async=1` keeps the encoded sample rate equal to real time: a
+  null sink's graph clock lags a loaded machine by a percent or two, and
+  without resampling the host delivers slightly less than 48 kHz while the RTP
+  timestamps still advance at 48 kHz, so the client's 30 ms audio queue drains
+  and underruns. Async resampling corrects the rate with inaudible stretch
+  instead of dropped frames.
   A/V sync has not been verified with a client.
 
 ### RTP packetisation

@@ -1434,6 +1434,13 @@ fn spawn_audio_child(monitor: &str, packet_ms: u64) -> io::Result<std::process::
 ///   it in bursts that overflow its 150 ms queue.
 /// - `-fragment_size` keeps the PulseAudio capture buffer small, so a fresh
 ///   sample reaches the encoder in milliseconds.
+/// - `-use_wallclock_as_timestamps 1` stamps each captured fragment with the
+///   wall clock, and `aresample=async=1` stretches the sample clock onto that
+///   timebase. A null sink's graph clock lags a loaded machine by a fraction
+///   of a percent, and Opus would then produce slightly less than one frame
+///   per five milliseconds while the RTP timestamps still advance at a full
+///   48 kHz. The client drains its small queue and underruns; async resampling
+///   keeps the delivered sample rate equal to real time.
 /// - `-application lowdelay` selects the low-delay CELT mode.
 fn audio_child_args(monitor: &str, packet_ms: u64) -> Vec<String> {
     vec![
@@ -1443,10 +1450,14 @@ fn audio_child_args(monitor: &str, packet_ms: u64) -> Vec<String> {
         "-nostdin".into(),
         "-fragment_size".into(),
         "1024".into(),
+        "-use_wallclock_as_timestamps".into(),
+        "1".into(),
         "-f".into(),
         "pulse".into(),
         "-i".into(),
         monitor.into(),
+        "-af".into(),
+        "aresample=async=1:first_pts=0".into(),
         "-ac".into(),
         "2".into(),
         "-ar".into(),
@@ -2102,6 +2113,8 @@ mod tests {
             "-application lowdelay",
             "-flush_packets 1",
             "-fragment_size 1024",
+            "-use_wallclock_as_timestamps 1",
+            "-af aresample=async=1:first_pts=0",
             "-frame_duration 5",
             "-page_duration 5000",
             "-c:a libopus",

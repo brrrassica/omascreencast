@@ -39,6 +39,14 @@ All notable changes to omascreencast are documented here. The format follows
   `HEADLESS-*` displays behind. The record is now read in both shapes so the
   stale output is removed on the next start.
 
+- **Audio no longer stutters on long streams.** The sink monitor follows the
+  PipeWire graph clock, which runs a percent or two slower than the wall clock
+  on a busy machine. Opus therefore produced slightly fewer than 200 frames a
+  second while the RTP timestamps still advanced at 48 kHz, so the client's
+  small queue drained and underran every few hundred milliseconds. The capture
+  now uses wall-clock timestamps plus `aresample=async=1`, which keeps the
+  delivered sample rate equal to real time and removes the drift.
+
 - **Audio no longer crackles.** Opus was encoding variable-bitrate frames, but
   Moonlight reassembles audio into fixed-size FEC shards and discards a packet
   whose length differs from its block, logging `Audio block size mismatch`
