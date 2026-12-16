@@ -144,6 +144,12 @@ impl Capture for TestPattern {
         &self.buffer
     }
 
+    fn take_frame_data(&mut self) -> Vec<u8> {
+        // The next frame renders into a fresh buffer, so handing this one over
+        // costs nothing and saves the pipeline a copy.
+        std::mem::take(&mut self.buffer)
+    }
+
     fn stop(&mut self) -> Result<(), Self::Error> {
         self.started = None;
         self.buffer.clear();
@@ -169,6 +175,19 @@ mod tests {
             TestPattern::new(1920, 1080, 0),
             Err(TestPatternError::InvalidFps)
         ));
+    }
+
+    #[test]
+    fn a_frame_can_be_handed_off_without_losing_the_next_one() {
+        let mut pattern = TestPattern::new(64, 48, 1000).unwrap();
+        pattern.start().unwrap();
+        pattern.next_frame().unwrap().unwrap();
+        let owned = pattern.take_frame_data();
+        assert_eq!(owned.len(), 64 * 48 * 4);
+        // The backend renders into a fresh buffer, so the next frame is whole
+        // even though the previous pixels left with the consumer.
+        pattern.next_frame().unwrap().unwrap();
+        assert_eq!(pattern.frame_data().len(), 64 * 48 * 4);
     }
 
     #[test]

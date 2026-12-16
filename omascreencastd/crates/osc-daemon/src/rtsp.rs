@@ -27,7 +27,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{TrySendError, sync_channel};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1018,22 +1018,33 @@ fn capture_loop(pipeline: Pipeline) {
     }
 
     let (sender, receiver) = sync_channel::<CapturedFrame>(FRAME_QUEUE);
+    // Frame buffers travel to the encoder with the pixels and come back empty,
+    // so a steady stream reuses a couple of buffers instead of allocating and
+    // copying a full frame every 16 ms.
+    let (recycle_sender, recycle_receiver) = sync_channel::<Vec<u8>>(FRAME_QUEUE + 1);
     let encoder_pipeline = pipeline.clone();
     let encoder_thread = thread::Builder::new()
         .name(String::from("osc-encode"))
-        .spawn(move || encode_loop(encoder_pipeline, receiver));
+        .spawn(move || encode_loop(encoder_pipeline, receiver, recycle_sender));
 
     let mut dropped: u64 = 0;
     while !pipeline.stop.load(Ordering::SeqCst) {
+        // Reclaim what the encoder has finished with before capturing again.
+        for buffer in recycle_receiver.try_iter() {
+            capture.recycle_frame_data(buffer);
+        }
         match capture.next_frame() {
             Ok(Some(meta)) => {
                 let frame = CapturedFrame {
                     captured_at: meta.captured_at,
-                    data: capture.frame_data().to_vec(),
+                    data: capture.take_frame_data(),
                 };
                 match sender.try_send(frame) {
                     Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
+                    Err(TrySendError::Full(frame)) => {
+                        // The encoder is behind: drop the frame but keep its
+                        // buffer for the next read, and count the drop.
+                        capture.recycle_frame_data(frame.data);
                         dropped = dropped.wrapping_add(1);
                         if dropped % u64::from(pipeline.fps.max(1)) == 0 {
                             tracing::debug!(
@@ -1071,7 +1082,11 @@ fn capture_loop(pipeline: Pipeline) {
 }
 
 /// Encode frames from `receiver`, packetise them, and pace them onto the wire.
-fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedFrame>) {
+fn encode_loop(
+    pipeline: Pipeline,
+    receiver: std::sync::mpsc::Receiver<CapturedFrame>,
+    recycle: SyncSender<Vec<u8>>,
+) {
     // The video encoder shares the CPU with the audio path; let audio preempt
     // it. The `ffmpeg` child is demoted too, after it starts.
     crate::priority::demote_current_thread("encode");
@@ -1137,6 +1152,7 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
         if pipeline.stop.load(Ordering::SeqCst) {
             break;
         }
+        let captured_at = frame.captured_at;
         let payload = if pixel_format == PixelFormat::Nv12 {
             converted.resize(config.frame_bytes(), 0);
             match bgra_to_nv12(
@@ -1147,6 +1163,7 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
             ) {
                 Ok(()) => converted.as_slice(),
                 Err(error) => {
+                    let _ = recycle.try_send(frame.data);
                     emit_encoder_error(&pipeline, &gs_encode::EncodeError::Color(error));
                     failed = true;
                     break;
@@ -1156,11 +1173,15 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
             frame.data.as_slice()
         };
         if let Err(error) = encoder.write_frame(payload) {
+            let _ = recycle.try_send(frame.data);
             emit_encoder_error(&pipeline, &error);
             failed = true;
             break;
         }
-        output.pending.push_back(frame.captured_at);
+        // The encoder copied the pixels into its pipe, so the capture thread
+        // can refill this buffer while the access unit is packetised.
+        let _ = recycle.try_send(frame.data);
+        output.pending.push_back(captured_at);
         // The encoder holds a frame or two before emitting an access unit, so
         // blocking here after every write would deadlock: nothing is ready
         // yet, and the encoder waits for more input. Drain whatever is ready

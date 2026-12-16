@@ -3,7 +3,9 @@
 //! This is the shippable 0.2.0 backend (D18): it binds `zwlr_screencopy_manager_v1`,
 //! captures one named `wl_output`, and copies each frame into a `wl_shm` buffer.
 //! The buffer is a `memfd`, read back into an owned `Vec<u8>` on the `ready`
-//! event, so the pixel data never outlives the frame metadata.
+//! event, so the pixel data never outlives the frame metadata. The consumer
+//! hands the buffer back after encoding, so a steady stream reuses one
+//! allocation instead of allocating a fresh frame every 16 ms.
 //!
 //! The backend is deliberately synchronous: [`Capture::next_frame`] round-trips
 //! the Wayland queue until the compositor has copied the frame or failed it.
@@ -118,6 +120,9 @@ struct State {
     target_output: String,
     selected: Option<usize>,
     buffer: Option<CaptureBuffer>,
+    /// A frame buffer returned by the consumer, reused for the next read so a
+    /// steady stream does not allocate 8 MiB per frame.
+    spare: Vec<u8>,
 }
 
 /// Shared-memory `wlr-screencopy` capture of one output.
@@ -158,6 +163,7 @@ impl WaylandShm {
             target_output: output.into(),
             selected: None,
             buffer: None,
+            spare: Vec::new(),
         };
         state.shm = Some(globals.bind::<wl_shm::WlShm, _, _>(&queue_handle, 1..=1, ())?);
         state.manager =
@@ -336,6 +342,21 @@ impl Capture for WaylandShm {
             .map_or(&[], |buffer| buffer.data.as_slice())
     }
 
+    fn take_frame_data(&mut self) -> Vec<u8> {
+        self.state
+            .buffer
+            .as_mut()
+            .map_or_else(Vec::new, |buffer| std::mem::take(&mut buffer.data))
+    }
+
+    fn recycle_frame_data(&mut self, buffer: Vec<u8>) {
+        // Keep the largest returned buffer: it is sized for this output, and a
+        // smaller stray (e.g. from a resized output) must not shrink it.
+        if buffer.capacity() > self.state.spare.capacity() {
+            self.state.spare = buffer;
+        }
+    }
+
     fn stop(&mut self) -> Result<(), Self::Error> {
         self.destroy_current();
         self.started = false;
@@ -436,6 +457,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
         let State {
             shm,
             buffer: current,
+            spare,
             ..
         } = state;
         let Some(current) = current.as_mut() else {
@@ -505,11 +527,16 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                 current.captured_at = Duration::new(seconds, tv_nsec);
                 if let Some(mut file) = current.file.take() {
                     let len = current.stride as usize * current.height as usize;
-                    let mut data = vec![0u8; len];
+                    // Reuse the buffer the consumer handed back. `resize` only
+                    // does work when the size changed, and `read_exact`
+                    // overwrites every byte anyway.
+                    let mut data = std::mem::take(spare);
+                    data.resize(len, 0);
                     let read = file
                         .seek(SeekFrom::Start(0))
                         .and_then(|_| file.read_exact(&mut data));
                     if let Err(error) = read {
+                        *spare = data;
                         current.failed = Some(format!("reading the shared buffer: {error}"));
                         return;
                     }

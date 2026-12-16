@@ -7,6 +7,7 @@
 //! silent stall.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -177,6 +178,18 @@ impl Encoder for FfmpegChild {
         let stdout = child.stdout.take();
         self.child = Some(child);
         self.config = Some(config.clone());
+        // A frame is 3.1 MiB of NV12 at 1080p, so the default 64 KiB pipe turns
+        // one `write_all` into 48 write() syscalls and just as many reader
+        // wakeups. Growing it to the unprivileged maximum (1 MiB) cuts that to
+        // three writes per frame and shortens the blocking stall on the encode
+        // thread. Failure is harmless: the kernel default still works.
+        if let Some(stdin) = self.stdin.as_ref() {
+            const PIPE_BYTES: i32 = 1024 * 1024;
+            let _ = nix::fcntl::fcntl(
+                stdin.as_fd(),
+                nix::fcntl::FcntlArg::F_SETPIPE_SZ(PIPE_BYTES),
+            );
+        }
         if let Some(stdout) = stdout {
             let (sender, receiver) = channel();
             let codec = config.codec;

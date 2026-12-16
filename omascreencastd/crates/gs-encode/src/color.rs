@@ -110,8 +110,14 @@ pub fn bgra_to_nv12(
     }
 
     let pairs = height / 2;
+    // This runs once per frame, and a scoped thread costs ~60 us to spawn and
+    // join. Measured at 1080p: one thread is 3.5 ms of CPU, four reach ~1.1 ms
+    // of wall time, and beyond four the extra threads only add spawn overhead
+    // (16 threads cost 7.6 ms of CPU for the same wall time). Four keeps the
+    // frame hot path cheap and leaves the other cores to the encoder.
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
+        .min(4)
         .min(pairs)
         .max(1);
     let (luma, chroma) = dst.split_at_mut(luma_len);

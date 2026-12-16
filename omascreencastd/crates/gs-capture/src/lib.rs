@@ -90,6 +90,28 @@ pub trait Capture: Send {
     /// Valid until the next [`Capture::next_frame`] call.
     fn frame_data(&self) -> &[u8];
 
+    /// Take ownership of the most recent frame's pixels.
+    ///
+    /// This is the allocation-free form of `frame_data().to_vec()`: a backend
+    /// that owns a read buffer hands it over instead of copying it, so the
+    /// pipeline can move a frame between threads without a full-frame memcpy.
+    /// The buffer is empty until the next [`Capture::next_frame`] call, and the
+    /// caller is expected to give it back with
+    /// [`Capture::recycle_frame_data`] once it has been consumed.
+    ///
+    /// The default implementation copies, which is correct for backends that
+    /// render into a reusable internal buffer.
+    fn take_frame_data(&mut self) -> Vec<u8> {
+        self.frame_data().to_vec()
+    }
+
+    /// Return a buffer obtained from [`Capture::take_frame_data`] for reuse.
+    ///
+    /// The next captured frame reads into `buffer` when it is large enough, so
+    /// a steady stream allocates once instead of once per frame. Backends that
+    /// do not read into a caller-owned buffer may ignore it; the default does.
+    fn recycle_frame_data(&mut self, _buffer: Vec<u8>) {}
+
     /// Stop capturing and release compositor resources.
     ///
     /// # Errors

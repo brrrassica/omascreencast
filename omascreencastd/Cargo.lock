@@ -348,6 +348,7 @@ name = "gs-encode"
 version = "0.2.2"
 dependencies = [
  "gs-proto",
+ "nix",
  "thiserror",
 ]
 

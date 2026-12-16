@@ -10,6 +10,7 @@ description = "Encoder backends behind one trait (M3)"
 
 [dependencies]
 gs-proto = { workspace = true }
+nix = { version = "0.31", features = ["fs"] }
 thiserror = { workspace = true }
 
 [lints]

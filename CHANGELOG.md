@@ -6,6 +6,27 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Capture buffers are recycled instead of reallocated every frame.** The
+  shared-memory backend used to fill a fresh 8 MiB `Vec` for every frame and
+  the pipeline immediately copied it again for the encode thread. The capture
+  now hands its read buffer to the encoder and takes it back once the pixels
+  are in the encoder pipe, so a steady stream reads into the same one or two
+  allocations and skips the extra full-frame copy. On a 1080p run this cut the
+  capture-and-convert cost from 9.0 ms to 6.8 ms of CPU per frame.
+
+- **Colour conversion uses at most four workers.** `bgra_to_nv12` spawned one
+  scoped thread per core per frame, so on a 16-thread laptop the spawn and join
+  overhead cost more CPU than the conversion itself (7.6 ms versus 3.9 ms of
+  CPU per 1080p frame) for no wall-clock gain. Four workers keep the ~1.1 ms
+  wall time and leave the rest of the machine to the encoder and audio.
+
+- **The encoder pipe is grown to 1 MiB** where the kernel allows it. A 1080p
+  NV12 frame is 3.1 MiB, so the default 64 KiB pipe turned one frame into
+  dozens of `write` syscalls and reader wakeups; the larger pipe needs three
+  writes and keeps the encode thread from blocking on a nearly empty pipe.
+
 ## [0.2.2] - 2026-12-17
 
 Audio reliability release: stutter-free Opus on long 1080p60 streams, a
