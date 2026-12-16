@@ -112,6 +112,8 @@ struct Pipeline {
     width: u32,
     height: u32,
     fps: u32,
+    /// CBR bitrate tier for the committed mode, in kbit/s.
+    bitrate_kbps: u32,
     video: Arc<UdpSocket>,
     client: ClientAddr,
     stop: Arc<AtomicBool>,
@@ -899,6 +901,7 @@ fn play_with(
             width: u32::from(active.mode.width),
             height: u32::from(active.mode.height),
             fps: u32::from(active.mode.fps),
+            bitrate_kbps: active.mode.bitrate_kbps(),
             video,
             client: video_client,
             stop: Arc::clone(&stop),
@@ -1090,9 +1093,14 @@ fn encode_loop(
     // The video encoder shares the CPU with the audio path; let audio preempt
     // it. The `ffmpeg` child is demoted too, after it starts.
     crate::priority::demote_current_thread("encode");
-    // NV12 halves what crosses the pipe and lets the GPU skip a colour
-    // conversion it would otherwise do per frame. 4:2:0 needs even dimensions.
-    let pixel_format = if pipeline.width % 2 == 0 && pipeline.height % 2 == 0 {
+    // NV12 halves what crosses the pipe, but converting it costs CPU on every
+    // frame. At 1080p that trade is still a win; above 1080p the conversion was
+    // measured at 3.9 ms per frame and does not leave room for 1440p60, so feed
+    // BGRA and let VAAPI's video processor do the colour conversion instead.
+    let pixel_format = if pipeline.width * pipeline.height <= 1920 * 1080
+        && pipeline.width % 2 == 0
+        && pipeline.height % 2 == 0
+    {
         PixelFormat::Nv12
     } else {
         PixelFormat::Bgra
@@ -1101,7 +1109,7 @@ fn encode_loop(
         width: pipeline.width,
         height: pipeline.height,
         fps: pipeline.fps,
-        bitrate_kbps: gs_encode::EncodeProfile::default_gamestream().bitrate_kbps,
+        bitrate_kbps: pipeline.bitrate_kbps,
         gop_frames: u16::try_from(pipeline.fps).unwrap_or(60),
         vaapi_device: default_vaapi_device(),
         pixel_format,
@@ -1132,7 +1140,7 @@ fn encode_loop(
     let mut output = EncoderOutput {
         pipeline: &pipeline,
         // A CBR encoder produces a whole GOP's worth of bits as one IDR burst
-        // (~1 MB at 25 Mbps with a 60-frame GOP). A bucket smaller than the
+        // (0.5 MB at 20 Mbps with a 60-frame GOP). A bucket smaller than the
         // frame trickles the keyframe out, starving the client's decoder. One
         // second of bitrate lets the keyframe leave at link rate; 300 ms keeps
         // audio from waiting behind a large keyframe while still fitting the
@@ -1879,6 +1887,7 @@ mod tests {
             width: 0,
             height: 720,
             fps: 30,
+            bitrate_kbps: gs_proto::BITRATE_1080P_KBPS,
             video: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
             client: Arc::new(Mutex::new(None)),
             stop,
