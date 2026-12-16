@@ -66,6 +66,10 @@ pub fn server_info(info: &ServerInfo) -> Element {
         .child(text("uniqueid", &info.uniqueid))
         .child(text("HttpsPort", info.https_port.to_string()))
         .child(text("ExternalPort", info.external_port.to_string()))
+        .child(text(
+            "MaxLumaPixelsHEVC",
+            info.max_luma_pixels_hevc.to_string(),
+        ))
         .child(text("mac", &info.mac))
         .child(text("LocalIP", &info.local_ip))
         .child(text(
@@ -151,6 +155,10 @@ mod tests {
         assert!(xml.contains("<hostname>captured-host Monitor 1</hostname>"));
         assert!(xml.contains("<HttpsPort>47984</HttpsPort>"));
         assert!(xml.contains("<PairStatus>0</PairStatus>"));
+        assert!(
+            xml.contains("<MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>"),
+            "Moonlight only offers HEVC when this capability is non-zero"
+        );
     }
 
     #[test]

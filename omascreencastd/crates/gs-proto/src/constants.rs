@@ -84,6 +84,15 @@ pub const CODEC_MODE_H264: u32 = 0x0000_0001;
 /// `ServerCodecModeSupport` bit for H.265/HEVC Main 8-bit.
 pub const CODEC_MODE_HEVC: u32 = 0x0000_0100;
 
+/// `MaxLumaPixelsHEVC` reported by `/serverinfo`.
+///
+/// Moonlight gates HEVC on this field, not on [`CODEC_MODE_HEVC`] alone: it
+/// treats a missing or zero value as "the host cannot encode HEVC" and removes
+/// HEVC from the codecs it will offer, even when the SDP advertises it. Sunshine
+/// sends this same sentinel when its HEVC encoder is available, so a client that
+/// works against Sunshine sees the same capability here.
+pub const MAX_LUMA_PIXELS_HEVC: u32 = 1_869_449_984;
+
 /// `ServerCodecModeSupport` bit for AV1. Not advertised in 0.2.0.
 pub const CODEC_MODE_AV1: u32 = 0x0000_1000;
 

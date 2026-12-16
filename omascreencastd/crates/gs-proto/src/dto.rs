@@ -42,6 +42,13 @@ pub struct ServerInfo {
     /// the HTTP discovery port, not [`Self::https_port`].
     #[serde(rename = "ExternalPort")]
     pub external_port: u16,
+    /// Maximum luma pixels the HEVC encoder supports.
+    ///
+    /// Moonlight removes HEVC from the codecs it will offer when this is `0`,
+    /// regardless of [`Self::server_codec_mode_support`], so it must carry the
+    /// sentinel in [`crate::MAX_LUMA_PIXELS_HEVC`] whenever HEVC is available.
+    #[serde(rename = "MaxLumaPixelsHEVC")]
+    pub max_luma_pixels_hevc: u32,
     /// Host MAC address, lowercase colon-separated.
     pub mac: String,
     /// LAN address of the host.
@@ -89,6 +96,7 @@ impl ServerInfo {
             uniqueid: uniqueid.into(),
             https_port,
             external_port: http_port,
+            max_luma_pixels_hevc: crate::MAX_LUMA_PIXELS_HEVC,
             mac: mac.into(),
             session_url0: format!("rtsp://{local_ip}:{rtsp_port}"),
             local_ip,
@@ -285,6 +293,7 @@ mod tests {
             "uniqueid",
             "HttpsPort",
             "ExternalPort",
+            "MaxLumaPixelsHEVC",
             "mac",
             "LocalIP",
             "ServerCodecModeSupport",

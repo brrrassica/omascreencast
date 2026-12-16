@@ -6,6 +6,15 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **`/serverinfo` reports `MaxLumaPixelsHEVC`.** Moonlight decides whether the
+  host can encode HEVC from this field and drops HEVC from the codecs it offers
+  when it is missing or zero, however the SDP and `ServerCodecModeSupport`
+  describe the host. It now carries `1869449984`, the same sentinel Sunshine
+  sends while HEVC is enabled, so a client with a working HEVC decoder
+  negotiates HEVC instead of silently falling back to H.264.
+
 ### Changed
 
 - **Capture buffers are recycled instead of reallocated every frame.** The
