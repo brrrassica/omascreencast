@@ -22,12 +22,20 @@ pub const H264_PAYLOAD_TYPE: u8 = 96;
 /// RTP clock rate for H.264, fixed by RFC 6184.
 pub const H264_CLOCK_RATE: u32 = 90_000;
 
+/// Payload type for Opus audio in the GameStream SDP.
+pub const OPUS_PAYLOAD_TYPE: u8 = 97;
+
+/// RTP clock rate for Opus, fixed by RFC 7587.
+pub const OPUS_CLOCK_RATE: u32 = 48_000;
+
 /// `profile-level-id` advertised for H.264.
 ///
-/// `42e02a` is constrained-baseline (profile `0x42`, constraint flags `0xe0`)
-/// at level 4.2 (`0x2a`), which covers 1080p60. It is a hint: the encoder's own
-/// SPS in the bitstream is authoritative, and the client tolerates a mismatch.
-pub const H264_PROFILE_LEVEL_ID: &str = "42e02a";
+/// `640c2a` is High profile (`0x64`), constraint flags `0x0c`, level 4.2
+/// (`0x2a`): exactly the SPS that `h264_vaapi` emits for this pipeline. The
+/// client treats the in-band SPS as authoritative, but advertising a
+/// constrained-baseline value for a High-profile stream made some decoders
+/// reconfigure and ask for a fresh IDR.
+pub const H264_PROFILE_LEVEL_ID: &str = "640c2a";
 
 /// The `packetization-mode` advertised for H.264.
 ///
@@ -48,6 +56,8 @@ pub struct VideoSdp {
     pub profile_level_id: String,
     /// `packetization-mode` value.
     pub packetization_mode: u8,
+    /// Whether an Opus audio stream is advertised as `streamid=1`.
+    pub with_audio: bool,
 }
 
 impl VideoSdp {
@@ -60,7 +70,15 @@ impl VideoSdp {
             payload_type: H264_PAYLOAD_TYPE,
             profile_level_id: H264_PROFILE_LEVEL_ID.to_owned(),
             packetization_mode: H264_PACKETIZATION_MODE,
+            with_audio: false,
         }
+    }
+
+    /// Also advertise the Opus audio stream (`streamid=1`, M5-T3).
+    #[must_use]
+    pub fn with_audio(mut self) -> Self {
+        self.with_audio = true;
+        self
     }
 
     /// Render the SDP document, CRLF-terminated as the wire form requires.
@@ -81,10 +99,25 @@ impl VideoSdp {
                 "a=fmtp:{payload} packetization-mode={};profile-level-id={}",
                 self.packetization_mode, self.profile_level_id
             ),
+            // Moonlight recognises HEVC support by this marker (the HEVC VPS
+            // prefix), not by an rtpmap: it searches the SDP text for it and
+            // picks HEVC when its decoder supports it, H.264 otherwise. A bare
+            // line is intentional; clients that only parse `a=` lines ignore it.
+            String::from("sprop-parameter-sets=AAAAAU"),
             format!("a=framerate:{}", self.mode.fps),
             format!("a=x-omascreencast-mode:{mode}"),
             String::from("a=control:streamid=0"),
         ];
+        if self.with_audio {
+            lines.push(format!("m=audio 0 RTP/AVP {OPUS_PAYLOAD_TYPE}"));
+            lines.push(format!(
+                "a=rtpmap:{OPUS_PAYLOAD_TYPE} OPUS/{OPUS_CLOCK_RATE}/2"
+            ));
+            lines.push(format!(
+                "a=fmtp:{OPUS_PAYLOAD_TYPE} stereo=1;sprop-stereo=1"
+            ));
+            lines.push(String::from("a=control:streamid=1"));
+        }
         // SDP lines are CRLF-terminated; a trailing CRLF is part of the document.
         lines.push(String::new());
         lines.join("\r\n")
@@ -117,6 +150,22 @@ mod tests {
     }
 
     #[test]
+    fn sdp_marks_hevc_support_for_the_client() {
+        let sdp = VideoSdp::new("host", mode()).to_sdp();
+        assert!(sdp.contains("sprop-parameter-sets=AAAAAU\r\n"));
+    }
+
+    #[test]
+    fn audio_is_advertised_only_when_requested() {
+        let video_only = VideoSdp::new("192.168.1.2", mode()).to_sdp();
+        assert!(!video_only.contains("m=audio"));
+        let with_audio = VideoSdp::new("192.168.1.2", mode()).with_audio().to_sdp();
+        assert!(with_audio.contains("m=audio 0 RTP/AVP 97\r\n"));
+        assert!(with_audio.contains("a=rtpmap:97 OPUS/48000/2\r\n"));
+        assert!(with_audio.contains("a=control:streamid=1\r\n"));
+    }
+
+    #[test]
     fn sdp_carries_the_negotiated_mode_and_framerate() {
         let sdp = VideoSdp::new("10.0.0.5", mode()).to_sdp();
         assert!(sdp.contains("i=GameStream 1920x1080x60\r\n"));
@@ -128,7 +177,7 @@ mod tests {
     fn sdp_advertises_packetization_mode_one() {
         let sdp = VideoSdp::new("host", mode()).to_sdp();
         assert!(sdp.contains("packetization-mode=1"));
-        assert!(sdp.contains("profile-level-id=42e02a"));
+        assert!(sdp.contains("profile-level-id=640c2a"));
     }
 
     #[test]

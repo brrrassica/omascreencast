@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Omascreencast — your TV as a second monitor</title>
-  <meta name="description" content="An Omarchy Quattro plugin that turns a Chromecast TV into an arrangeable virtual second monitor, plus a monitor arranger for every display.">
+  <meta name="description" content="An Omarchy Quattro plugin that serves an arrangeable virtual second monitor to a Moonlight/GameStream client (or a Chromecast TV), plus a monitor arranger for every display.">
   <link rel="canonical" href="https://omascreencast.alatcerdas.tech/">
   <meta property="og:title" content="Omascreencast">
-  <meta property="og:description" content="Use a Chromecast TV as a real, arrangeable second display on Hyprland. Userspace only.">
+  <meta property="og:description" content="Use your TV as a real, arrangeable second display on Hyprland over GameStream/Moonlight or Chromecast. Userspace only.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://omascreencast.alatcerdas.tech">
   <meta property="og:image" content="https://omascreencast.alatcerdas.tech/preview.png">
@@ -133,12 +133,12 @@
     <main>
       <div class="hero">
         <div>
-          <span class="pill"><span class="dot"></span> v0.1.2 · Omarchy Quattro</span>
+          <span class="pill"><span class="dot"></span> v0.2.0 · Omarchy Quattro</span>
           <h1>Use your TV as a <span>second monitor.</span></h1>
           <p class="lede">
             Omascreencast creates a real Hyprland headless output, extends your desktop onto it,
-            and streams that display to a Chromecast TV over the LAN. Arrange it like any other
-            monitor — because that is exactly what it is.
+            and serves that display to a Moonlight/GameStream client (or a Chromecast TV) over
+            the LAN. Arrange it like any other monitor — because that is exactly what it is.
           </p>
           <div class="cta">
             <a class="btn primary" href="#install">Install</a>
@@ -201,17 +201,19 @@
           <div class="step">
             <div>
               <h3>Check dependencies</h3>
-              <p>Open the panel → Doctor. If Python packages are missing, <strong>Set up</strong> provisions a private venv — no root.</p>
+              <p>Open the panel → Doctor. GameStream needs <code>ffmpeg</code>, VAAPI, Hyprland and Wayland; the Chromecast transport additionally needs Python packages, which <strong>Set up</strong> provisions into a private venv — no root.</p>
               <pre><span class="c"># optional, faster path (needs root once):</span>
-sudo pacman -S python-pychromecast python-zeroconf wf-recorder ffmpeg</pre>
+sudo pacman -S ffmpeg libva-mesa-driver python-pychromecast python-zeroconf</pre>
             </div>
           </div>
           <div class="step">
             <div>
-              <h3>Open one port, then cast</h3>
-              <p>The TV must fetch the stream from your machine. <code>doctor</code> shows the exact rule; nothing changes automatically.</p>
-              <pre>sudo ufw allow 7236/tcp
-<span class="c"># then: panel → pick your TV → “Use TV as monitor”</span></pre>
+              <h3>Open the ports, then stream</h3>
+              <p>The client must reach your machine. <code>doctor</code> shows the exact rules; nothing changes automatically.</p>
+              <pre>sudo ufw allow 47984/tcp &amp;&amp; sudo ufw allow 47989/tcp
+sudo ufw allow 48010/tcp
+sudo ufw allow 47999/udp &amp;&amp; sudo ufw allow 47998/udp
+<span class="c"># then: Moonlight on the TV discovers this host, pairs with a PIN</span></pre>
             </div>
           </div>
           <div class="step">
@@ -238,11 +240,11 @@ sudo pacman -S python-pychromecast python-zeroconf wf-recorder ffmpeg</pre>
           <div class="card">
             <h3>What it is not</h3>
             <ul>
-              <li>One-way sink: input from the TV is impossible</li>
-              <li>~2 s latency: not for competitive gaming</li>
-              <li>No EDID or hotplug: choose mode and scale yourself</li>
-              <li>No audio in v0.1.0 (lands in v0.1.x)</li>
-              <li>Chromecast only; Miracast/WFD and DLNA are out of scope</li>
+              <li>Input from the TV is discarded in 0.2.0 (D8)</li>
+              <li>GameStream targets sub-frame transport latency; the encoder dominates the budget</li>
+              <li>The client dictates the mode; the host clamps it to 1080p60 or 4K30 · 25 Mbps</li>
+              <li>Audio over GameStream is still landing</li>
+              <li>Chromecast is the legacy transport, removed in 0.3.0; Miracast/WFD and DLNA are out of scope</li>
             </ul>
           </div>
         </div>

@@ -20,6 +20,53 @@ use std::process::Command;
 
 use gs_proto::StreamMode;
 
+/// The parts of a Hyprland monitor entry the arranger needs.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct MonitorGeometry {
+    name: String,
+    #[serde(default)]
+    x: i64,
+    #[serde(default)]
+    y: i64,
+    #[serde(default)]
+    width: i64,
+    #[serde(default)]
+    height: i64,
+    #[serde(default = "default_scale")]
+    scale: f64,
+    #[serde(default)]
+    transform: i64,
+    #[serde(default)]
+    focused: bool,
+    #[serde(default)]
+    disabled: bool,
+}
+
+fn default_scale() -> f64 {
+    1.0
+}
+
+impl MonitorGeometry {
+    /// Size in layout pixels, matching Hyprland's own scale/transform rules.
+    fn logical_size(&self) -> (i64, i64) {
+        let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let mut width = (self.width as f64 / scale).round() as i64;
+        let mut height = (self.height as f64 / scale).round() as i64;
+        // 90°/270° transforms swap the logical axes.
+        if self.transform.rem_euclid(2) == 1 {
+            std::mem::swap(&mut width, &mut height);
+        }
+        (width, height)
+    }
+
+    /// Whether this is a laptop panel rather than an external display.
+    fn is_internal(&self) -> bool {
+        ["eDP-", "LVDS-", "DSI-"]
+            .iter()
+            .any(|prefix| self.name.starts_with(prefix))
+    }
+}
+
 /// Why an output operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OutputError {
@@ -58,6 +105,14 @@ pub trait OutputManager: std::fmt::Debug + Send + Sync {
     ///
     /// [`OutputError`] when the compositor refuses or is unavailable.
     fn remove_output(&self, name: &str) -> Result<(), OutputError>;
+
+    /// Every output name the compositor currently reports.
+    ///
+    /// # Errors
+    ///
+    /// [`OutputError`] when the compositor is unavailable or its listing cannot
+    /// be parsed.
+    fn list_outputs(&self) -> Result<Vec<String>, OutputError>;
 }
 
 /// An [`OutputManager`] backed by `hyprctl`.
@@ -126,16 +181,37 @@ impl HyprlandOutput {
         Ok(stdout)
     }
 
+    /// Every monitor the compositor currently reports, with geometry.
+    fn monitors(&self) -> Result<Vec<MonitorGeometry>, OutputError> {
+        let json = self.run("monitors", &["monitors", "all", "-j"])?;
+        parse_monitors(&json)
+    }
+
     /// The names of every monitor the compositor currently reports.
     fn monitor_names(&self) -> Result<Vec<String>, OutputError> {
-        let json = self.run("monitors", &["monitors", "all", "-j"])?;
-        parse_monitor_names(&json)
+        Ok(self
+            .monitors()?
+            .into_iter()
+            .map(|monitor| monitor.name)
+            .collect())
     }
 }
 
 impl OutputManager for HyprlandOutput {
+    fn list_outputs(&self) -> Result<Vec<String>, OutputError> {
+        self.monitor_names()
+    }
+
     fn create_headless(&self, mode: StreamMode) -> Result<String, OutputError> {
-        let before = self.monitor_names()?;
+        let before_monitors = self.monitors()?;
+        let before: Vec<String> = before_monitors
+            .iter()
+            .map(|monitor| monitor.name.clone())
+            .collect();
+        // Place the new display from the layout that exists before it is
+        // created; afterwards Hyprland's auto placement would already have
+        // picked a diagonal spot.
+        let position = placement_right_of_internal(&before_monitors, mode);
         self.run("create", &["output", "create", "headless"])?;
 
         // From here on the output exists in the compositor but the caller
@@ -144,7 +220,7 @@ impl OutputManager for HyprlandOutput {
         // it. Any failure below rolls the creation back before propagating.
         match self.identify_created(&before) {
             Ok(created) => {
-                if let Err(error) = self.apply_mode(&created, mode) {
+                if let Err(error) = self.apply_arrangement(&created, mode, &position) {
                     self.discard_created(&created, "a mode change failed");
                     return Err(error);
                 }
@@ -180,9 +256,14 @@ impl HyprlandOutput {
     }
 
     /// Point the freshly created headless output at the session mode.
-    fn apply_mode(&self, name: &str, mode: StreamMode) -> Result<(), OutputError> {
+    fn apply_arrangement(
+        &self,
+        name: &str,
+        mode: StreamMode,
+        position: &str,
+    ) -> Result<(), OutputError> {
         let rule = format!(
-            "hl.monitor({{ output = \"{name}\", mode = \"{}x{}@{}\", position = \"auto\", scale = 1 }})",
+            "hl.monitor({{ output = \"{name}\", mode = \"{}x{}@{}\", position = \"{position}\", scale = 1 }})",
             mode.width, mode.height, mode.fps
         );
         self.run("eval", &["eval", &rule])?;
@@ -204,11 +285,43 @@ impl HyprlandOutput {
     }
 }
 
+/// Place a new display immediately right of the internal panel, with both
+/// bottoms on the same line.
+///
+/// The internal panel wins even when another display is focused: that is the
+/// screen the user thinks of as "the laptop", and putting the stream beside it
+/// keeps the pointer able to cross (Hyprland only moves between adjacent
+/// outputs). Falls back to the focused display, then any physical display.
+fn placement_right_of_internal(monitors: &[MonitorGeometry], mode: StreamMode) -> String {
+    let usable = |monitor: &MonitorGeometry| {
+        !monitor.disabled && !monitor.name.starts_with("HEADLESS-")
+    };
+    let primary = monitors
+        .iter()
+        .find(|monitor| monitor.is_internal() && usable(monitor))
+        .or_else(|| monitors.iter().find(|monitor| monitor.focused && usable(monitor)))
+        .or_else(|| monitors.iter().find(|monitor| usable(monitor)));
+    let Some(primary) = primary else {
+        return String::from("auto");
+    };
+    let (width, height) = primary.logical_size();
+    let x = primary.x + width;
+    // Bottom-align: the new display's lower edge meets the panel's.
+    let y = primary.y + height - i64::from(mode.height);
+    format!("{x}x{y}")
+}
+
+/// Parse the geometry fields from `hyprctl monitors all -j`.
+fn parse_monitors(json: &str) -> Result<Vec<MonitorGeometry>, OutputError> {
+    serde_json::from_str(json).map_err(|error| OutputError::Parse(format!("{error}: {json}")))
+}
+
 /// Extract monitor names from `hyprctl monitors all -j` output.
 ///
 /// Tolerant of a missing or unexpected `name` field: a monitor without one is
 /// skipped rather than failing the whole listing, because naming is what the
 /// diff needs and a single odd entry should not strand a session.
+#[cfg(test)]
 fn parse_monitor_names(json: &str) -> Result<Vec<String>, OutputError> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|error| OutputError::Parse(format!("{error}: {json}")))?;
@@ -257,5 +370,82 @@ mod tests {
             parse_monitor_names("not json"),
             Err(OutputError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn a_new_display_goes_right_of_the_internal_panel_with_bottoms_aligned() {
+        let monitors = parse_monitors(
+            r#"[
+                {"name":"eDP-1","x":0,"y":1080,"width":1920,"height":1080,"scale":1.0,"focused":false},
+                {"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"focused":true}
+            ]"#,
+        )
+        .unwrap();
+        // 1080p stream: right of eDP-1 and bottom-aligned at y = 1080.
+        assert_eq!(
+            placement_right_of_internal(
+                &monitors,
+                StreamMode {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60
+                }
+            ),
+            "1920x1080"
+        );
+        // A 4K stream is taller, so bottom alignment lifts it to y = 0.
+        assert_eq!(
+            placement_right_of_internal(
+                &monitors,
+                StreamMode {
+                    width: 3840,
+                    height: 2160,
+                    fps: 30
+                }
+            ),
+            "1920x0"
+        );
+    }
+
+    #[test]
+    fn the_internal_panel_geometry_accounts_for_scale_and_rotation() {
+        let monitors = parse_monitors(
+            r#"[{"name":"eDP-1","x":100,"y":50,"width":2560,"height":1600,"scale":2.0,"transform":1}]"#,
+        )
+        .unwrap();
+        // scale 2 halves both dimensions; transform 1 swaps them.
+        assert_eq!(
+            placement_right_of_internal(
+                &monitors,
+                StreamMode {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60
+                }
+            ),
+            "900x250"
+        );
+    }
+
+    #[test]
+    fn headless_outputs_are_not_used_as_the_internal_anchor() {
+        let monitors = parse_monitors(
+            r#"[
+                {"name":"HEADLESS-9","x":0,"y":0,"width":3840,"height":2160,"focused":true},
+                {"name":"eDP-1","x":0,"y":0,"width":1920,"height":1080}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            placement_right_of_internal(
+                &monitors,
+                StreamMode {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60
+                }
+            ),
+            "1920x0"
+        );
     }
 }

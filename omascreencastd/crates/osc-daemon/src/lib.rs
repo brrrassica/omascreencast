@@ -9,23 +9,53 @@
 #![deny(missing_docs)]
 
 pub mod control;
+pub mod doctor;
 pub mod ipc;
 pub mod output;
+pub mod ports;
+pub mod priority;
+pub mod reconcile;
 pub mod rtsp;
 pub mod session;
+pub mod state;
 
 pub use control::{ControlError, ControlServer, control_path, control_path_for, send_command};
 pub use gs_http::{DaemonState, DiscoveryServer, HttpServer, ServerConfig};
 pub use ipc::{IpcError, IpcHub, IpcServer, socket_path, socket_path_for};
 pub use output::{HyprlandOutput, OutputError, OutputManager};
+pub use ports::{PortConflict, PortProblem, PortSpec, Transport, check_ports, gamestream_ports};
+pub use reconcile::{ReconcileError, ReconcileReport, reconcile};
 pub use rtsp::{RtspServer, RtspServerError};
 pub use session::{ActiveSession, SessionManager};
+pub use state::{RecordedSession, SessionRecord, state_path};
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gs_crypto::PendingInfo;
 use gs_http::{EventSink, HttpError};
 use gs_proto::ipc::{CommandReply, IpcCommand, IpcEvent, PairingRequest};
+
+/// Set when an operator asks the serving process to stop.
+///
+/// The control handler runs on a connection thread with no access to the main
+/// loop, so the request crosses the boundary as one process-wide flag that the
+/// main loop polls. One daemon means one flag; tests take it back to false.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Ask the serving process to shut down after its current work.
+pub fn request_shutdown() {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+/// Whether a shutdown has been requested, clearing the request.
+///
+/// The in-process shell and tests both poll this; only the first caller sees
+/// `true`, so a stale request can never stop an unrelated later run.
+#[must_use]
+pub fn take_shutdown_request() -> bool {
+    SHUTDOWN.swap(false, Ordering::SeqCst)
+}
 
 /// Bridges pairing lifecycle events from `gs-http` onto the IPC event stream.
 ///
@@ -100,13 +130,73 @@ pub fn execute(state: &DaemonState, command: IpcCommand) -> CommandReply {
                 detail: Some(format!("declined pairing request {id}")),
             }
         }
+        IpcCommand::ClientsList => CommandReply::Clients {
+            clients: state
+                .paired_clients()
+                .into_iter()
+                .map(|client| gs_proto::ipc::PairedClient {
+                    id: client.id,
+                    name: client.name,
+                    address: client.address,
+                    fingerprint: client.fingerprint,
+                })
+                .collect(),
+        },
+        IpcCommand::Unpair { id } => match state.unpair(&id) {
+            Ok(true) => CommandReply::Ack {
+                ok: true,
+                detail: Some(format!("unpaired {id}")),
+            },
+            Ok(false) => CommandReply::Ack {
+                ok: true,
+                detail: Some(format!("no paired client with id {id}")),
+            },
+            Err(error) => CommandReply::Error {
+                detail: describe(&error),
+            },
+        },
+        IpcCommand::Doctor => {
+            // The daemon is serving this request, so the port preflight would
+            // only find its own listeners; report them as held instead.
+            let (ok, checks) = doctor::report_serving(state.paths(), state.config().local_ip);
+            CommandReply::Doctor { ok, checks }
+        }
+        IpcCommand::SetDropPolicy { policy } => match session::DropPolicy::parse(&policy) {
+            Some(parsed) => {
+                state.sessions().apply_drop_policy(parsed.as_str());
+                CommandReply::Ack {
+                    ok: true,
+                    detail: Some(format!("drop policy set to {}", parsed.as_str())),
+                }
+            }
+            None => CommandReply::Error {
+                detail: String::from("the drop policy must be keep or remove"),
+            },
+        },
+        IpcCommand::SessionCancel => match state.sessions().cancel() {
+            Ok(()) => CommandReply::Ack {
+                ok: true,
+                detail: Some(String::from("session cancelled")),
+            },
+            Err(error) => CommandReply::Error {
+                detail: error.to_string(),
+            },
+        },
         IpcCommand::Status => CommandReply::Status {
             hostname: state.config().hostname.clone(),
             paired: state.is_paired(),
             paired_clients: state.paired_count(),
             pending: state.pending_pairings().len(),
             streaming: state.is_streaming(),
+            drop_policy: state.sessions().drop_policy_name().to_owned(),
         },
+        IpcCommand::Shutdown => {
+            request_shutdown();
+            CommandReply::Ack {
+                ok: true,
+                detail: Some(String::from("shutting down")),
+            }
+        }
     }
 }
 
@@ -153,6 +243,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             Ipv4Addr::new(192, 168, 1, 2),
             47984,
+            47989,
             48010,
         );
         let state = DaemonState::new(
@@ -177,8 +268,25 @@ mod tests {
                 paired_clients: 0,
                 pending: 0,
                 streaming: false,
+                drop_policy: String::from("keep"),
             }
         );
+    }
+
+    #[test]
+    fn shutdown_sets_the_process_flag_once() {
+        let _ = take_shutdown_request();
+        let (_dir, state) = state();
+        let reply = execute(&state, IpcCommand::Shutdown);
+        assert_eq!(
+            reply,
+            CommandReply::Ack {
+                ok: true,
+                detail: Some(String::from("shutting down")),
+            }
+        );
+        assert!(take_shutdown_request());
+        assert!(!take_shutdown_request());
     }
 
     #[test]

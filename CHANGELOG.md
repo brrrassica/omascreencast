@@ -6,10 +6,132 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-17
+
+Audio reliability release: stutter-free Opus on long 1080p60 streams, a
+daemon that the panel can always stop and restart, and lower audio/video
+latency.
+
+### Fixed
+
+- **Start/stop survives a shell restart.** A daemon that outlived Quickshell is
+  reparented and invisible to the panel's child handle, so toggling GameStream
+  off left it running and toggling back on could not take it over. The control
+  socket now exposes `shutdown`, the panel asks whoever owns the socket to
+  exit, and a supervisor timer starts the daemon whenever GameStream is
+  selected and no socket answers.
+
+- **No audio on Moonlight.** Three host-side bugs silenced the audio stream.
+  Audio RTP packets set the marker bit, and Moonlight reads the second header
+  byte as a whole payload type, so `0xE1` did not match `97` and every packet
+  was discarded; the marker is now clear. The host also encoded 20 ms Opus
+  frames while Moonlight sizes its decoder from `x-nv-aqos.packetDuration`
+  (5 ms by default) and libopus rejects a longer packet with
+  `OPUS_BUFFER_TOO_SMALL`; the encoder now follows the announced duration.
+  Finally, Moonlight sets `NVFF_AUDIO_ENCRYPTION` in its ANNOUNCE and drops
+  every packet it cannot decrypt. The host now AES-128-CBC encrypts each Opus
+  frame with the `rikey`/`rikeyid` from `/launch`, padding per packet and using
+  the same per-sequence IV as Sunshine.
+
+- **New stream displays land on the right.** The `HEADLESS-*` output is placed
+  immediately right of the internal panel with its bottom edge aligned to the
+  panel's, instead of at Hyprland's diagonal `auto` position. Scale and
+  rotation of the panel are respected, and headless outputs are never used as
+  the anchor.
+
+- **Legacy session records are cleaned up.** A `session.json` written by an
+  older install used `output` and omitted `mode`; the daemon treated it as
+  corrupt and skipped startup reconciliation, leaving disconnected
+  `HEADLESS-*` displays behind. The record is now read in both shapes so the
+  stale output is removed on the next start.
+
+- **Audio no longer stutters on long streams.** The sink monitor follows the
+  PipeWire graph clock, which runs a percent or two slower than the wall clock
+  on a busy machine. Opus therefore produced slightly fewer than 200 frames a
+  second while the RTP timestamps still advanced at 48 kHz, so the client's
+  small queue drained and underran every few hundred milliseconds. The capture
+  now uses wall-clock timestamps plus `aresample=async=1`, which keeps the
+  delivered sample rate equal to real time and removes the drift.
+
+- **Audio no longer crackles.** Opus was encoding variable-bitrate frames, but
+  Moonlight reassembles audio into fixed-size FEC shards and discards a packet
+  whose length differs from its block, logging `Audio block size mismatch`
+  and `Audio FEC has been disabled` — an audible click per block. libavformat
+  also buffered 32 KiB of Ogg (seconds of audio) before writing to the pipe,
+  so the client received audio in bursts that overflowed its queue. Encoding
+  is now CBR (`-vbr off`) and each page is flushed as it is produced, with a
+  1 KiB capture fragment; the client receives one constant-size frame every
+  5 ms with no FEC errors or dropped packets.
+
+### Changed
+
+- **Audio is prioritised over video.** To keep audio out of the way of the
+  video pipeline under load, the capture/encode threads and video `ffmpeg`
+  child are lowered to nice 10, and the audio thread asks for nice −5
+  (best-effort). The audio socket is marked DSCP EF with a small send buffer;
+  video is marked AF41 with a larger one.
+
+- **Lower end-to-end latency.** VAAPI now runs with `-async_depth 1` instead
+  of queuing two frames, and the video pacer's keyframe bucket dropped from
+  one second to 300 ms so a large IDR cannot hold up audio or starve the
+  decoder for a full second.
+
+## [0.2.1] - 2026-12-16
+
+Patch release on top of 0.2.0: higher modes, HEVC, stream-scoped audio, and
+the fixes gathered since.
+
+### Added
+
+- **4K streaming.** The GameStream host accepts modes up to 3840x2160 and
+  clamps them to 1080p60 or 4K30 at 25 Mbps (60 fps is only sustained up to
+  1080p). Colour conversion runs on the GPU video processor and BGRA is
+  converted to NV12 in-process before the encoder pipe.
+
+### Changed
+
+- **HEVC by default, H.264 as fallback.** The host advertises HEVC Main
+  alongside H.264; the client picks what it can decode and announces its
+  choice, and keyframe detection understands both codecs.
+- **Audio routing.** A stream now creates its own PipeWire sink,
+  *Omascreencast Audio Sink*, makes it the session default and captures its
+  monitor, instead of muting the host's sink. The previous default is
+  restored when the stream ends.
+
+### Fixed
+
+- **HEVC streams were rejected by the client.** Access units were grouped with
+  H.264 NAL rules, so the picture after an HEVC keyframe was glued to it and
+  HEVC SEI NALs were mistaken for filler. Moonlight discards such a keyframe
+  and keeps requesting a new IDR until the session drops; the codec's own
+  6-bit NAL type is now used for grouping and filler detection.
+- **First-time Google TV pairing.** `tv_remote.py pair` now generates the
+  client certificate via `async_generate_cert_if_missing()` before connecting
+  and reports unreachable TVs / cert errors as JSONL `error` events instead of
+  crashing with a raw traceback on a fresh install.
+- **Pairing-code stdin timeout.** The documented 120 s deadline
+  (`PAIRING_CODE_TIMEOUT_SECONDS`) is now enforced with `asyncio.wait_for`, so
+  `pair` emits its `timeout` error event instead of blocking forever when no
+  code is entered.
+
 ## [0.2.0] — 2026-12-07
 
 ### Added
 
+- **GameStream host for Moonlight clients (`omascreencastd`).** A clean-room
+  Rust daemon that advertises `_nvstream._tcp`, serves the GameStream HTTPS
+  control endpoints, pairs clients with a PIN, creates the `HEADLESS-*` output
+  at the client-requested (clamped) mode, and streams the output back over
+  RTSP/RTP: `wlr-screencopy` shared-memory capture, an `ffmpeg` VAAPI H.264
+  child, RTP packetisation, and a token-bucket pacer. The panel gains a
+  GAMESTREAM section (transport switch, pairing approval, session card,
+  paired-client unpair, host checks).
+- **Crash-safe session reconciliation.** `session.json` is written atomically
+  and reconciled at startup, so an output left by a crash is removed while a
+  foreign `HEADLESS-*` output is only reported.
+- **`omascreencastd doctor`.** Checks identity, the GameStream port set,
+  VAAPI, FFmpeg, Wayland, Hyprland, and the data directory; the panel shows the
+  same report over IPC.
 - **Google TV remote in the panel.** Each discovered device row gains a remote
   button that opens a REMOTE section: a D-pad plus Back/Home/Power over the
   Android TV Remote protocol v2 (`scripts/tv_remote.py`, the protocol the
@@ -23,6 +145,10 @@ All notable changes to omascreencast are documented here. The format follows
 ### Changed
 
 - The plugin reports **0.2.0**, aligning with the GameStream daemon version.
+- **GameStream is the default transport.** The Chromecast transport remains
+  selectable and is scheduled for removal in 0.3.0.
+- `serve` binds the address on the interface carrying the default route and
+  preflights the whole GameStream port set before starting.
 
 ### Fixed
 
@@ -148,9 +274,9 @@ connected display. Userspace only.
 
 Tracked openly for v0.1.x and later:
 
-- **Hardware verification on the author's receivers** (Sony Bravia X75J,
-  Panasonic) is still being completed for codec negotiation (HEVC vs H.264) and
-  end-to-end playback. The safe H.264 default covers unknown receivers.
+- **Hardware verification on real receivers** is still being completed for
+  codec negotiation (HEVC vs H.264) and end-to-end playback. The safe H.264
+  default covers unknown receivers.
 - **Capture-backend benchmark** (`wf-recorder` vs zero-copy `wl-screenrec`) is
   not finalised; `wf-recorder` is the default because it pins the GOP the
   packager assumes, and `wl-screenrec` remains the fallback.

@@ -1,9 +1,11 @@
 # Performance and latency
 
-This is the tracked record of the latency work behind **0.1.1**. It separates
-**objective, automated measurements** from **subjective glass-to-glass
-observations**, because the receiver does not expose a reliable live-edge
-position and the final number is ultimately what a human sees.
+This is the tracked record of the latency work behind **0.1.1**, on the legacy
+**Chromecast** transport (the GameStream path has its own latency budget and is
+measured separately). It separates **objective, automated measurements** from
+**subjective glass-to-glass observations**, because the receiver does not expose
+a reliable live-edge position and the final number is ultimately what a human
+sees.
 
 Full raw spike logs and helper scripts are kept locally under the gitignored
 `plans/` directory; this document is the reproducible summary.
@@ -12,16 +14,15 @@ Full raw spike logs and helper scripts are kept locally under the gitignored
 
 | Item | Value |
 |---|---|
-| Receiver | Panasonic TV, `PANASONIC TV`, build `3.72.446070` |
-| Receiver IP | `192.168.100.54` (`eureka_info`: `ethernet_connected: true`) |
-| Host | Lenovo laptop, `enp1s0` wired `192.168.100.45/24`, `wlp2s0` DOWN |
+| Receiver | 1080p-class HLS TV receiver (Chromecast built in), wired Ethernet |
+| Host | x86-64 laptop, wired Ethernet, Wi-Fi disabled for the measurement |
 | Capture output | `HEADLESS-spike`, 1920x1080@60 |
 | Codec / pipeline | H.264 VAAPI → fMP4 → LL-HLS tags → in-memory HTTP server |
 | Date | 2026-10-30 |
 
-> **Tailscale caveat.** A policy route for `192.168.100.0/24` via `tailscale0`
-> was active during the first attempt. It was stopped before measuring so the
-> numbers below describe the direct wired LAN, not the tailnet.
+Both machines were on the same wired LAN with no VPN route in between: a
+policy route that was active during the first attempt was stopped before
+measuring, so the numbers below describe the direct link.
 
 ## Objective measurements
 
@@ -94,7 +95,7 @@ plausible way for Wi-Fi-class latency to account for the multi-second delay.
 - **Wi-Fi was not the dominant cause.** Wired Ethernet removes jitter and
   retransmit risk, but the receiver's HLS buffering/startup policy still
   dominates.
-- **LL-HLS tags remain the main latency lever.** Even though this Panasonic
+- **LL-HLS tags remain the main latency lever.** Even though this receiver
   ignores `#EXT-X-PART` (it fetches full segments only), the LL-HLS metadata
   roughly halves startup latency versus a plain fMP4 playlist.
 - **0.1.1 removes avoidable delays**, not the receiver floor: host-first
@@ -104,17 +105,20 @@ plausible way for Wi-Fi-class latency to account for the multi-second delay.
 ## Reproduce
 
 ```sh
+# set this to the receiver's address
+TV=192.168.1.50
+
 # network leg
-ping -c 20 192.168.100.54
-nc -z -w 3 192.168.100.54 8009
+ping -c 20 "$TV"
+nc -z -w 3 "$TV" 8009
 
 # LL-HLS vs plain fMP4 (local spike helper; see plans/spikes/)
-python3 plans/spikes/cast_probe.py 192.168.100.54 30 ll
-python3 plans/spikes/cast_probe.py 192.168.100.54 30 plain
+python3 plans/spikes/cast_probe.py "$TV" 30 ll
+python3 plans/spikes/cast_probe.py "$TV" 30 plain
 
 # real engine path (host-first connect, takeover, playback wait)
 python3 scripts/cast_engine.py stream \
-  --output HEADLESS-spike --host 192.168.100.54 --duration 20
+  --output HEADLESS-spike --host "$TV" --duration 20
 ```
 
 Ensure the headless output exists (`hyprctl output create headless

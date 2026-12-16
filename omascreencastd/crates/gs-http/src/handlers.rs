@@ -21,6 +21,7 @@ use gs_proto::xml::Element;
 
 use crate::request::Request;
 use crate::route::Route;
+use crate::session::SessionError;
 use crate::state::{DaemonState, HttpError};
 use crate::xml;
 
@@ -109,7 +110,7 @@ pub fn handle(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Respons
         return Response::error(route, &HttpError::Unauthorized);
     }
     let result = match route {
-        Route::ServerInfo => server_info(state),
+        Route::ServerInfo => server_info(state, peer),
         Route::AppList => app_list(state),
         Route::ServerCertificate => server_certificate(state),
         Route::Pair => pair(state, request, peer),
@@ -143,8 +144,17 @@ const fn route_placeholder() -> Route {
     Route::ServerInfo
 }
 
-fn server_info(state: &DaemonState) -> Result<Response, HttpError> {
-    let info = state.server_info();
+fn server_info(state: &DaemonState, peer: Peer<'_>) -> Result<Response, HttpError> {
+    // Sunshine's rule, and what Moonlight expects: a client is only "paired"
+    // once it has presented a certificate the host trusts. On the plaintext
+    // discovery port no certificate is presented at all, so the answer is
+    // always 0 there and a new client is offered the PIN exchange.
+    let pair_status = if state.is_trusted(peer.fingerprint) {
+        gs_proto::PAIR_STATUS_PAIRED
+    } else {
+        gs_proto::PAIR_STATUS_UNPAIRED
+    };
+    let info = state.server_info(pair_status);
     Ok(xml_response(gs_proto::wire::server_info(&info)))
 }
 
@@ -180,8 +190,8 @@ fn pair(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Respon
     if let Some(challenge) = request.query_param("clientchallenge") {
         return pair_client_challenge(state, &challenge, peer.address);
     }
-    if request.query_param("serverchallengeresp").is_some() {
-        return pair_server_challenge_response(state, peer.address);
+    if let Some(proof) = request.query_param("serverchallengeresp") {
+        return pair_server_challenge_response(state, &proof, peer.address);
     }
     if let Some(secret) = request.query_param("clientpairingsecret") {
         return pair_client_pairing_secret(state, request, &secret, peer);
@@ -196,6 +206,17 @@ fn pair(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Respon
         "getservercert" => {
             let pem = std::str::from_utf8(state.identity().certificate_pem())
                 .map_err(|error| HttpError::Internal(error.to_string()))?;
+            // A client that retries pairing starts the handshake over. Replace
+            // a session still waiting for approval instead of keeping it, or
+            // the new clientchallenge is rejected as out of order.
+            if let Some(id) = state.session_for_address(peer.address) {
+                if matches!(
+                    state.phase_of(&id),
+                    Some(PairingPhase::AwaitingApproval | PairingPhase::AwaitingClientChallenge)
+                ) {
+                    state.cancel_pairing(&id);
+                }
+            }
             // Remember the pairing attempt (and the salt the client chose) so the
             // custom-approval and proof phases have a session to hang off.
             if state.session_for_address(peer.address).is_none() {
@@ -217,7 +238,9 @@ fn pair(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Respon
         "clientchallenge" => Err(HttpError::BadRequest(String::from(
             "missing clientchallenge",
         ))),
-        "serverchallengeresp" => pair_server_challenge_response(state, peer.address),
+        "serverchallengeresp" => Err(HttpError::BadRequest(String::from(
+            "missing serverchallengeresp",
+        ))),
         "clientpairingsecret" => Err(HttpError::BadRequest(String::from(
             "missing clientpairingsecret",
         ))),
@@ -250,19 +273,45 @@ fn pair_client_challenge(
         )));
     }
     if let Some(response) = state.accept_client_challenge(&id, challenge)? {
+        tracing::debug!(
+            challenge = %xml::hex_encode(&response.challenge),
+            proof = %xml::hex_encode(&response.proof),
+            "pairing: clientchallenge answered"
+        );
         return Ok(xml_response(xml::challengeresponse(
             &response.challenge,
             &response.proof,
         )));
     }
-    Ok(xml_response(xml::status(true)))
+    // The client is showing the PIN and waiting on this response, so hold the
+    // connection open until the operator approves (Sunshine does the same).
+    // Bounded so an abandoned request cannot pin a connection thread forever;
+    // each connection has its own thread.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Some(response) = state.challenge_response(&id) {
+            return Ok(xml_response(xml::challengeresponse(
+                &response.challenge,
+                &response.proof,
+            )));
+        }
+        if state.phase_of(&id).is_none() || std::time::Instant::now() >= deadline {
+            break;
+        }
+    }
+    Ok(xml_response(xml::status(false)))
 }
 
 /// Phase 3 driven by a `/pair?serverchallengeresp=<hex>` request.
 fn pair_server_challenge_response(
     state: &DaemonState,
+    hex: &str,
     address: &str,
 ) -> Result<Response, HttpError> {
+    let proof = xml::hex_decode(hex).map_err(|error| {
+        HttpError::BadRequest(format!("invalid server challenge response: {error}"))
+    })?;
     let Some(id) = state.session_for_address(address) else {
         return Err(HttpError::BadRequest(String::from("no pairing request")));
     };
@@ -274,8 +323,9 @@ fn pair_server_challenge_response(
         }
         None => return Err(HttpError::BadRequest(String::from("no pairing request"))),
     }
-    match state.challenge_response(&id) {
-        Some(response) => Ok(xml_response(xml::pairingsecret(&response.proof))),
+    state.record_client_proof(&id, proof)?;
+    match state.server_pairing_secret(&id)? {
+        Some(secret) => Ok(xml_response(xml::pairingsecret(&secret))),
         None => Ok(xml_response(xml::status(false))),
     }
 }
@@ -402,7 +452,19 @@ fn launch(state: &DaemonState, request: &Request) -> Result<Response, HttpError>
     state
         .events()
         .session_request(params.mode.as_deref().unwrap_or("default"), app_id);
-    state.sessions().launch(&params)?;
+    // A previous attempt that never reached PLAY (or whose client already
+    // dropped) is not a stream: a retrying client replaces it instead of
+    // getting "host is already streaming" forever.
+    match state.sessions().launch(&params) {
+        Ok(_) => {}
+        Err(SessionError::Busy(_))
+            if !state.sessions().has_played() || state.sessions().is_disconnected() =>
+        {
+            let _ = state.sessions().cancel();
+            state.sessions().launch(&params)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     Ok(xml_response(gs_proto::wire::launch_response(
         &LaunchResponse::new(
             &state.config().local_ip.to_string(),
@@ -521,6 +583,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             Ipv4Addr::new(192, 168, 1, 2),
             47984,
+            47989,
             48010,
         );
         let mut trust = TrustStore::empty();
@@ -546,6 +609,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             Ipv4Addr::new(192, 168, 1, 2),
             47984,
+            47989,
             48010,
         );
         let state = DaemonState::new(
@@ -609,6 +673,24 @@ mod tests {
     }
 
     #[test]
+    fn pair_status_is_per_client_not_per_host() {
+        // One paired client must not make the host look paired to everyone:
+        // Moonlight then skips the PIN exchange and every HTTPS request it
+        // makes afterwards fails for the lack of a trusted certificate.
+        let (_dir, state, _trust) = state_with_trust();
+
+        let response = handle(&state, &request("GET", "/serverinfo", ""), peer("10.0.0.3"));
+        let text = String::from_utf8(response.body).unwrap();
+        let doc = Element::parse(&text).unwrap();
+        assert_eq!(doc.child_text("PairStatus"), Some("0"));
+
+        let response = handle(&state, &request("GET", "/serverinfo", ""), trusted_peer());
+        let text = String::from_utf8(response.body).unwrap();
+        let doc = Element::parse(&text).unwrap();
+        assert_eq!(doc.child_text("PairStatus"), Some("1"));
+    }
+
+    #[test]
     fn applist_has_the_single_desktop_app() {
         let (_dir, state) = state();
         let response = handle(&state, &request("GET", "/applist", ""), peer("10.0.0.2"));
@@ -629,7 +711,20 @@ mod tests {
         );
         assert_eq!(response.status, 200);
         let body = String::from_utf8(response.body).unwrap();
-        assert!(body.contains("BEGIN CERTIFICATE"));
+        let doc = Element::parse(&body).unwrap();
+        assert_eq!(
+            doc.attributes
+                .first()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(("status_code", "200"))
+        );
+        assert_eq!(doc.child_text("paired"), Some("1"));
+        let cert = crate::xml::hex_decode(doc.child_text("plaincert").unwrap()).unwrap();
+        assert!(
+            String::from_utf8(cert)
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
     }
 
     #[test]
@@ -647,17 +742,20 @@ mod tests {
     #[test]
     fn pair_stores_the_clientcert_query_parameter() {
         let (_dir, state) = state();
+        // A Moonlight client sends its certificate hex-encoded as PEM text;
+        // the session stores it as DER.
+        let identity = Identity::generate("client").unwrap();
         let mut request = request("GET", "/pair", "");
         request.query = format!(
             "devicename=TV&clientcert={}",
-            xml::hex_encode(b"client-der")
+            xml::hex_encode(identity.certificate_pem())
         );
         assert_eq!(handle(&state, &request, peer("10.0.0.2")).status, 200);
 
         let id = state.session_for_address("10.0.0.2").unwrap();
         assert_eq!(
-            state.client_certificate_der(&id).as_deref(),
-            Some(b"client-der".as_slice())
+            state.client_certificate_der(&id),
+            Some(identity.certificate_der().unwrap())
         );
     }
 
@@ -666,10 +764,8 @@ mod tests {
         use gs_crypto::PairingCrypto as _;
 
         let (_dir, state) = state();
-        let der = Identity::generate("client")
-            .unwrap()
-            .certificate_der()
-            .unwrap();
+        let client = Identity::generate("client").unwrap();
+        let der = client.certificate_der().unwrap();
         let salt = b"fixed-salt-bytes";
         let pin = Pin::parse("1234").unwrap();
 
@@ -682,40 +778,58 @@ mod tests {
         assert_eq!(handle(&state, &start, peer("10.0.0.2")).status, 200);
         let id = state.session_for_address("10.0.0.2").unwrap();
 
+        let crypto = gs_crypto::GameStreamCrypto::new(
+            state.identity().certificate(),
+            state.identity().key(),
+        );
+        let key = crypto.derive_pin_key(&pin, salt).unwrap();
+        // The operator approves before the client challenge arrives, so the
+        // challenge request is answered at once instead of being held for it.
+        assert!(state.approve_pairing(&id, &pin).unwrap().is_none());
+
+        let client_secret = b"client-secret-01";
         let mut challenge = request("GET", "/pair", "");
         challenge.query = format!(
             "phrase=clientchallenge&clientchallenge={}",
-            xml::hex_encode(b"client-challenge")
+            xml::hex_encode(&crypto.encrypt(&key, client_secret).unwrap())
         );
-        assert_eq!(handle(&state, &challenge, peer("10.0.0.2")).status, 200);
-        assert_eq!(state.phase_of(&id), Some(PairingPhase::AwaitingApproval));
+        let reply = handle(&state, &challenge, peer("10.0.0.2"));
+        assert_eq!(reply.status, 200);
+        let doc = Element::parse(&String::from_utf8(reply.body).unwrap()).unwrap();
+        assert_eq!(doc.child_text("paired"), Some("1"));
+        let response = xml::hex_decode(doc.child_text("challengeresponse").unwrap()).unwrap();
+        let plaintext = crypto.decrypt(&key, &response).unwrap();
+        let server_secret = &plaintext[32..48];
 
-        let server_challenge = state
-            .approve_pairing(&id, &pin)
-            .unwrap()
-            .expect("client challenge was recorded");
+        let client_secret2 = b"client-secret-02";
+        let proof = crypto
+            .client_proof(&der, client_secret2, server_secret)
+            .unwrap();
+        let encrypted_proof = crypto.encrypt(&key, &proof).unwrap();
         let mut response = request("GET", "/pair", "");
-        response.query = String::from("phrase=serverchallengeresp&serverchallengeresp=00");
+        response.query = format!(
+            "phrase=serverchallengeresp&serverchallengeresp={}",
+            xml::hex_encode(&encrypted_proof)
+        );
         let reply = handle(&state, &response, peer("10.0.0.2"));
         assert_eq!(reply.status, 200);
         let doc = Element::parse(&String::from_utf8(reply.body).unwrap()).unwrap();
         assert_eq!(doc.child_text("paired"), Some("1"));
-        let expected_secret = xml::hex_encode(&server_challenge.proof);
-        assert_eq!(
-            doc.child_text("pairingsecret"),
-            Some(expected_secret.as_str())
-        );
+        let pairing_secret = xml::hex_decode(doc.child_text("pairingsecret").unwrap()).unwrap();
+        assert_eq!(&pairing_secret[..16], server_secret);
+        assert!(pairing_secret.len() > 16, "the signature is appended");
 
-        let key = gs_crypto::ReferenceCrypto
-            .derive_pin_key(&pin, salt)
-            .unwrap();
-        let proof = gs_crypto::ReferenceCrypto
-            .expected_client_proof(&key, &server_challenge.challenge)
-            .unwrap();
+        let mut signer =
+            openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), client.key())
+                .unwrap();
+        signer.update(client_secret2).unwrap();
+        let signature = signer.sign_to_vec().unwrap();
+        let mut blob = client_secret2.to_vec();
+        blob.extend_from_slice(&signature);
         let mut secret = request("GET", "/pair", "");
         secret.query = format!(
             "phrase=clientpairingsecret&clientpairingsecret={}",
-            xml::hex_encode(&proof)
+            xml::hex_encode(&blob)
         );
         let reply = handle(&state, &secret, peer("10.0.0.2"));
         assert_eq!(reply.status, 200);
@@ -822,9 +936,9 @@ mod tests {
         assert_eq!(response.status, 200);
         let text = String::from_utf8(response.body).unwrap();
         let doc = Element::parse(&text).unwrap();
-        assert_eq!(doc.child_text("Gamesession"), Some("1"));
+        assert_eq!(doc.child_text("gamesession"), Some("1"));
         assert_eq!(
-            doc.child_text("SessionUrl0"),
+            doc.child_text("sessionUrl0"),
             Some("rtsp://192.168.1.2:48010")
         );
     }

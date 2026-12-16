@@ -251,6 +251,115 @@ function sessionPhaseLabel(session) {
 }
 
 // Parse the JSON emitted by scripts/bootstrap.py doctor.
+// --- GameStream daemon (M4) ------------------------------------------------
+// The daemon writes one JSON object per line on its event socket and one reply
+// per command on its control socket. These parsers are total: an unknown or
+// malformed line returns null/invalid rather than throwing, so a newer daemon
+// cannot crash an older panel.
+
+function parseDaemonEvent(raw) {
+  try {
+    var e = JSON.parse(String(raw || ""))
+    if (!e || typeof e !== "object") return null
+    var kind = String(e.event || "")
+    if (kind === "phase") {
+      return {
+        kind: kind,
+        session: String(e.session || ""),
+        phase: String(e.phase || ""),
+        detail: String(e.detail || "")
+      }
+    }
+    if (kind === "pairing_pending") {
+      return {
+        kind: kind,
+        id: String(e.id || ""),
+        name: String(e.name || ""),
+        address: String(e.address || "")
+      }
+    }
+    if (kind === "pairing_result") {
+      return { kind: kind, id: String(e.id || ""), ok: e.ok === true }
+    }
+    if (kind === "session_request") {
+      return { kind: kind, mode: String(e.mode || ""), appid: Number(e.appid || 0) }
+    }
+  } catch (err) {}
+  return null
+}
+
+function parseDaemonReply(raw) {
+  try {
+    var r = JSON.parse(String(raw || ""))
+    if (!r || typeof r !== "object") return { kind: "invalid" }
+    var kind = String(r.reply || "")
+    if (kind === "pairing_list") {
+      return { kind: kind, pending: r.pending instanceof Array ? r.pending : [] }
+    }
+    if (kind === "clients") {
+      return { kind: kind, clients: r.clients instanceof Array ? r.clients : [] }
+    }
+    if (kind === "doctor") {
+      return {
+        kind: kind,
+        ok: r.ok === true,
+        checks: r.checks instanceof Array ? r.checks : []
+      }
+    }
+    if (kind === "ack") {
+      return { kind: kind, ok: r.ok === true, detail: String(r.detail || "") }
+    }
+    if (kind === "error") return { kind: kind, detail: String(r.detail || "") }
+    if (kind === "status") return { kind: kind, status: r }
+    return { kind: "invalid" }
+  } catch (err) {
+    return { kind: "invalid" }
+  }
+}
+
+// --- settings migration (M4-T6) -------------------------------------------
+// The GameStream caps are the server's, not user choices (D14): the client
+// requests a mode and the host clamps it. These are the values the host
+// enforces, shown so the panel and the daemon cannot drift.
+var GAMESTREAM_CAPS = {
+  width: 3840, height: 2160, fps: 60, fpsAbove1080p: 30, bitrateMbps: 25
+}
+
+function gamestreamCapsLabel() {
+  return GAMESTREAM_CAPS.width + "x" + GAMESTREAM_CAPS.height + " max · "
+    + GAMESTREAM_CAPS.fps + " fps up to 1080p, " + GAMESTREAM_CAPS.fpsAbove1080p
+    + " fps above · " + GAMESTREAM_CAPS.bitrateMbps + " Mbps"
+}
+
+// Normalise stored settings for the 0.2.0 transport split.
+//
+// A pre-0.2.0 install has no `transport` key, and the manifest default would
+// otherwise silently move an existing Chromecast user to GameStream. If any
+// Chromecast-only setting was customised, keep that transport; otherwise adopt
+// the new default. Unknown keys are preserved so a newer shell can add its own.
+function migrateSettings(values) {
+  var v = values || {}
+  var out = {}
+  for (var key in v) {
+    if (Object.prototype.hasOwnProperty.call(v, key)) out[key] = v[key]
+  }
+  var transport = String(out.transport || "")
+  if (transport !== "gamestream" && transport !== "chromecast") {
+    var customised =
+      String(out.deviceNickname || "") !== "" ||
+      String(out.codec || "auto") !== "auto" ||
+      (out.resolution !== undefined && String(out.resolution) !== "1920x1080@60") ||
+      (out.fps !== undefined && Number(out.fps) !== 30) ||
+      (out.bitrateMbps !== undefined && Number(out.bitrateMbps) !== 6) ||
+      String(out.audio || "Off") !== "Off" ||
+      out.autoReconnect === true ||
+      String(out.dropPolicy || "keep") !== "keep"
+    transport = customised ? "chromecast" : "gamestream"
+  }
+  out.transport = transport
+  return out
+}
+
 function parseDoctor(raw) {
   var result = {
     ok: false,
@@ -813,7 +922,23 @@ var _TRANSLATIONS = {
     pair_failed: "Remote pairing failed",
     pair_first: "Pair the remote with this TV first",
     remote_unreachable: "TV not reachable",
-    remote_hint: "D-pad needs an Android/Google TV; volume and play keys work over Cast."
+    remote_hint: "D-pad needs an Android/Google TV; volume and play keys work over Cast.",
+    gamestream: "GameStream",
+    chromecast: "Chromecast",
+    transport: "Transport",
+    daemon_connected: "Host daemon connected",
+    daemon_offline: "Host daemon not running",
+    pairing_request: "Pairing request",
+    pin: "PIN",
+    approve: "Approve",
+    decline: "Decline",
+    paired_clients: "Paired clients",
+    no_paired_clients: "No paired clients",
+    unpair: "Unpair",
+    stream_session: "Stream session",
+    gs_idle: "Idle",
+    gs_doctor: "Host checks",
+    retry: "Retry"
   },
   id: {
     searching: "Mencari…",
@@ -857,7 +982,23 @@ var _TRANSLATIONS = {
     pair_failed: "Penyambungan remote gagal",
     pair_first: "Sambungkan remote dengan TV ini dulu",
     remote_unreachable: "TV tidak dapat dihubungi",
-    remote_hint: "D-pad butuh TV Android/Google; tombol volume dan putar bekerja lewat Cast."
+    remote_hint: "D-pad butuh TV Android/Google; tombol volume dan putar bekerja lewat Cast.",
+    gamestream: "GameStream",
+    chromecast: "Chromecast",
+    transport: "Transport",
+    daemon_connected: "Daemon host terhubung",
+    daemon_offline: "Daemon host tidak berjalan",
+    pairing_request: "Permintaan penyambungan",
+    pin: "PIN",
+    approve: "Setujui",
+    decline: "Tolak",
+    paired_clients: "Klien tersambung",
+    no_paired_clients: "Belum ada klien tersambung",
+    unpair: "Putuskan",
+    stream_session: "Sesi siaran",
+    gs_idle: "Menganggur",
+    gs_doctor: "Pemeriksaan host",
+    retry: "Coba lagi"
   }
 }
 

@@ -19,12 +19,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use gs_crypto::{
-    ClientInfo, Identity, IdentityPaths, PairedClient, PairingError, PairingEvent, PairingManager,
-    PairingPhase, ReferenceCrypto, TrustStore, TrustedClient, certificate_fingerprint,
+    ClientInfo, GameStreamCrypto, Identity, IdentityPaths, PairedClient, PairingError,
+    PairingEvent, PairingManager, PairingPhase, TrustStore, TrustedClient, certificate_fingerprint,
     now_epoch_seconds,
 };
 use gs_proto::dto::ServerInfo;
-use gs_proto::{PAIR_STATUS_PAIRED, PAIR_STATUS_UNPAIRED};
 
 use crate::session::{NullSessions, SessionController};
 
@@ -101,6 +100,8 @@ pub struct ServerConfig {
     pub local_ip: Ipv4Addr,
     /// HTTPS port the client should use.
     pub https_port: u16,
+    /// Plaintext HTTP discovery port, advertised as `ExternalPort`.
+    pub http_port: u16,
     /// RTSP port advertised in `SessionUrl0`.
     pub rtsp_port: u16,
 }
@@ -114,6 +115,7 @@ impl ServerConfig {
         mac: impl Into<String>,
         local_ip: Ipv4Addr,
         https_port: u16,
+        http_port: u16,
         rtsp_port: u16,
     ) -> Self {
         Self {
@@ -122,6 +124,7 @@ impl ServerConfig {
             mac: mac.into(),
             local_ip,
             https_port,
+            http_port,
             rtsp_port,
         }
     }
@@ -239,6 +242,7 @@ impl DaemonState {
         events: Arc<dyn EventSink>,
         trust: TrustStore,
     ) -> Self {
+        let pairing_crypto = GameStreamCrypto::new(identity.certificate(), identity.key());
         Self {
             inner: Arc::new(Inner {
                 identity,
@@ -247,7 +251,7 @@ impl DaemonState {
                 events,
                 sessions: Arc::new(NullSessions),
                 shared: Mutex::new(Shared {
-                    pairing: PairingManager::with_defaults(Arc::new(ReferenceCrypto)),
+                    pairing: PairingManager::with_defaults(Arc::new(pairing_crypto)),
                     trust,
                 }),
                 clock: Clock::system(),
@@ -341,21 +345,29 @@ impl DaemonState {
         self.shared().trust.len()
     }
 
-    /// A `/serverinfo` payload for the current state.
+    /// The paired clients, for the operator's unpair list.
     #[must_use]
-    pub fn server_info(&self) -> ServerInfo {
+    pub fn paired_clients(&self) -> Vec<gs_crypto::TrustedClient> {
+        self.shared().trust.clients().to_vec()
+    }
+
+    /// A `/serverinfo` payload for the current state.
+    ///
+    /// `pair_status` is per request, not per host: it answers "is *this*
+    /// client already paired?", which is what Moonlight uses to decide
+    /// whether adding the computer still needs the PIN exchange. Reporting
+    /// the host-wide trust state here makes a new client skip pairing and
+    /// then fail every HTTPS request it has no certificate for.
+    #[must_use]
+    pub fn server_info(&self, pair_status: u8) -> ServerInfo {
         let config = &self.inner.config;
-        let pair_status = if self.is_paired() {
-            PAIR_STATUS_PAIRED
-        } else {
-            PAIR_STATUS_UNPAIRED
-        };
         ServerInfo::idle(
             &config.hostname,
             &config.uniqueid,
             &config.mac,
             config.local_ip.to_string(),
             config.https_port,
+            config.http_port,
             config.rtsp_port,
             pair_status,
         )
@@ -421,10 +433,13 @@ impl DaemonState {
             .as_deref()
             .and_then(|value| crate::xml::hex_decode(value).ok())
             .filter(|decoded| !decoded.is_empty());
+        // The client sends its certificate hex-encoded, and what it encodes is
+        // PEM text. Everything downstream works on DER, so normalise here.
         let client_certificate_der = clientcert_hex
             .as_deref()
             .and_then(|value| crate::xml::hex_decode(value).ok())
-            .filter(|decoded| !decoded.is_empty());
+            .filter(|decoded| !decoded.is_empty())
+            .and_then(|decoded| gs_crypto::certificate_to_der(&decoded));
         let (info, event, expired) = {
             let mut shared = self.shared();
             shared.pairing.begin_with_salt(
@@ -502,6 +517,28 @@ impl DaemonState {
             .and_then(gs_crypto::PairingSession::server_challenge_response)
     }
 
+    /// Record the client's encrypted proof from `/serverchallengeresp`.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError`] when the session is unknown, expired or in the wrong
+    /// phase.
+    pub fn record_client_proof(&self, id: &str, proof: Vec<u8>) -> Result<(), HttpError> {
+        let now = self.now();
+        self.shared().pairing.record_client_proof(id, proof, now)?;
+        Ok(())
+    }
+
+    /// The pairing secret to send: `server_secret || signature`.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError`] when the session is unknown or signing fails.
+    pub fn server_pairing_secret(&self, id: &str) -> Result<Option<Vec<u8>>, HttpError> {
+        let now = self.now();
+        Ok(self.shared().pairing.server_pairing_secret(id, now)?)
+    }
+
     /// Approve a session with the PIN the TV displayed.
     ///
     /// Returns the challenge response to deliver, or `None` when the client has
@@ -567,6 +604,11 @@ impl DaemonState {
             };
             let fingerprint = certificate_fingerprint(&der)
                 .map_err(|error| HttpError::BadRequest(error.to_string()))?;
+            // Anchor the certificate the connection presented so the proof
+            // check uses the same one the trust store is about to record.
+            shared
+                .pairing
+                .set_client_certificate(id, der.clone(), now)?;
             let paired = shared.pairing.verify_client_secret(id, proof, now)?;
             let record = TrustedClient::new(
                 &paired.id,
@@ -639,9 +681,99 @@ impl DaemonState {
     }
 }
 
+/// The state a fake client leaves behind after a real pairing exchange, for
+/// tests that need a session already past the PIN.
+#[cfg(test)]
+pub(crate) struct PairingDriver {
+    /// Pairing session id.
+    pub id: String,
+    /// What the client sends as `clientpairingsecret`: secret || signature.
+    pub blob: Vec<u8>,
+    /// The client certificate DER.
+    pub client_der: Vec<u8>,
+}
+
+#[cfg(test)]
+impl DaemonState {
+    /// Drive a fake client through the real crypto to the client-secret phase.
+    ///
+    /// The session is opened without a client certificate, mirroring a client
+    /// that only presents one later; the returned certificate is the one the
+    /// client would send with its final request.
+    pub(crate) fn drive_to_awaiting_client_secret(&self) -> PairingDriver {
+        self.drive_pairing(false)
+    }
+
+    /// Like [`Self::drive_to_awaiting_client_secret`], with the client
+    /// certificate already stored on the session from the first request.
+    pub(crate) fn drive_to_awaiting_client_secret_with_certificate(&self) -> PairingDriver {
+        self.drive_pairing(true)
+    }
+
+    fn drive_pairing(&self, store_certificate: bool) -> PairingDriver {
+        use gs_crypto::PairingCrypto as _;
+
+        let client = Identity::generate("client").unwrap();
+        let client_der = client.certificate_der().unwrap();
+        let info = if store_certificate {
+            self.begin_pairing_with_salt(
+                "TV",
+                "10.0.0.2",
+                None,
+                Some(crate::xml::hex_encode(&client_der)),
+            )
+            .unwrap()
+        } else {
+            self.begin_pairing("TV", "10.0.0.2").unwrap()
+        };
+        let salt = self
+            .shared()
+            .pairing
+            .get(&info.id, self.now())
+            .unwrap()
+            .salt()
+            .to_vec();
+        let pin = gs_crypto::Pin::parse("1234").unwrap();
+        let crypto = GameStreamCrypto::new(self.identity().certificate(), self.identity().key());
+        let key = crypto.derive_pin_key(&pin, &salt).unwrap();
+
+        let client_secret = b"client-secret-01";
+        let encrypted = crypto.encrypt(&key, client_secret).unwrap();
+        self.accept_client_challenge(&info.id, encrypted).unwrap();
+        let challenge = self
+            .approve_pairing(&info.id, &pin)
+            .unwrap()
+            .expect("server challenge");
+        let plaintext = crypto.decrypt(&key, &challenge.challenge).unwrap();
+        let server_secret = plaintext[32..48].to_vec();
+
+        let client_secret2 = b"client-secret-02";
+        let proof = crypto
+            .client_proof(&client_der, client_secret2, &server_secret)
+            .unwrap();
+        let encrypted_proof = crypto.encrypt(&key, &proof).unwrap();
+        self.record_client_proof(&info.id, encrypted_proof).unwrap();
+
+        let mut signer =
+            openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), client.key())
+                .unwrap();
+        signer.update(client_secret2).unwrap();
+        let signature = signer.sign_to_vec().unwrap();
+        let mut blob = client_secret2.to_vec();
+        blob.extend_from_slice(&signature);
+
+        PairingDriver {
+            id: info.id,
+            blob,
+            client_der,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gs_proto::PAIR_STATUS_UNPAIRED;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -672,6 +804,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             Ipv4Addr::new(192, 168, 1, 2),
             47984,
+            47989,
             48010,
         );
         let state = DaemonState::new(identity, paths, config, sink, TrustStore::empty());
@@ -681,7 +814,10 @@ mod tests {
     #[test]
     fn serverinfo_reports_unpaired_then_paired() {
         let (_dir, state) = state();
-        assert_eq!(state.server_info().pair_status, PAIR_STATUS_UNPAIRED);
+        assert_eq!(
+            state.server_info(PAIR_STATUS_UNPAIRED).pair_status,
+            PAIR_STATUS_UNPAIRED
+        );
         let info = state
             .begin_pairing("Living Room TV", "192.168.1.40")
             .unwrap();
@@ -721,35 +857,8 @@ mod tests {
     }
 
     fn drive_to_awaiting_client_secret(state: &DaemonState) -> (String, Vec<u8>, Vec<u8>) {
-        use gs_crypto::PairingCrypto as _;
-
-        let info = state.begin_pairing("TV", "10.0.0.2").unwrap();
-        state
-            .accept_client_challenge(&info.id, b"client-challenge".to_vec())
-            .unwrap();
-        let pin = gs_crypto::Pin::parse("1234").unwrap();
-        let challenge = state
-            .approve_pairing(&info.id, &pin)
-            .unwrap()
-            .expect("server challenge");
-        let salt = state
-            .shared()
-            .pairing
-            .get(&info.id, state.now())
-            .unwrap()
-            .salt()
-            .to_vec();
-        let key = gs_crypto::ReferenceCrypto
-            .derive_pin_key(&pin, &salt)
-            .unwrap();
-        let proof = gs_crypto::ReferenceCrypto
-            .expected_client_proof(&key, &challenge.challenge)
-            .unwrap();
-        let client_der = Identity::generate("client")
-            .unwrap()
-            .certificate_der()
-            .unwrap();
-        (info.id, proof, client_der)
+        let driver = state.drive_to_awaiting_client_secret();
+        (driver.id, driver.blob, driver.client_der)
     }
 
     #[test]
@@ -850,40 +959,11 @@ mod tests {
 
     #[test]
     fn query_client_certificate_anchors_trust_without_peer_cert() {
-        use gs_crypto::PairingCrypto as _;
-
         let (_dir, state) = state();
-        let der = Identity::generate("client")
-            .unwrap()
-            .certificate_der()
-            .unwrap();
-        let hex = crate::xml::hex_encode(&der);
-        let info = state
-            .begin_pairing_with_salt("TV", "10.0.0.2", None, Some(hex))
-            .unwrap();
+        let driver = state.drive_to_awaiting_client_secret_with_certificate();
         state
-            .accept_client_challenge(&info.id, b"client-challenge".to_vec())
+            .accept_client_secret(&driver.id, &driver.blob, None)
             .unwrap();
-        let pin = gs_crypto::Pin::parse("1234").unwrap();
-        let challenge = state
-            .approve_pairing(&info.id, &pin)
-            .unwrap()
-            .expect("challenge");
-        let salt = state
-            .shared()
-            .pairing
-            .get(&info.id, state.now())
-            .unwrap()
-            .salt()
-            .to_vec();
-        let key = gs_crypto::ReferenceCrypto
-            .derive_pin_key(&pin, &salt)
-            .unwrap();
-        let proof = gs_crypto::ReferenceCrypto
-            .expected_client_proof(&key, &challenge.challenge)
-            .unwrap();
-
-        state.accept_client_secret(&info.id, &proof, None).unwrap();
         assert!(state.is_paired());
     }
 

@@ -75,8 +75,12 @@ pub struct Advertisement {
     pub gfe_version: String,
     /// LAN address the client should connect to.
     pub address: std::net::Ipv4Addr,
-    /// HTTPS control port.
-    pub https_port: u16,
+    /// Plaintext discovery port the client fetches `/serverinfo` from.
+    ///
+    /// Moonlight takes the SRV port as the host's HTTP port, so advertising
+    /// the HTTPS control port here makes it send plain HTTP to the TLS
+    /// listener and the connection fails.
+    pub http_port: u16,
 }
 
 impl Advertisement {
@@ -117,7 +121,7 @@ impl Advertisement {
             &self.hostname,
             &self.mdns_hostname(),
             self.address.to_string(),
-            self.https_port,
+            self.http_port,
             properties,
         )
         .map_err(|error| AdvertiseError::Build(error.to_string()))
@@ -138,6 +142,22 @@ pub enum AdvertiseError {
     /// service, for example because every interface was down.
     #[error("mdns registration failed: {0}")]
     Register(String),
+}
+
+/// Check that an mDNS responder can start on this host, without registering
+/// anything.
+///
+/// The doctor uses this instead of a real advertisement: a diagnostic must
+/// never leave a service record on the network.
+///
+/// # Errors
+///
+/// [`AdvertiseError::Daemon`] when the responder cannot start, usually because
+/// the multicast socket cannot be bound.
+pub fn probe() -> Result<(), AdvertiseError> {
+    let daemon = ServiceDaemon::new().map_err(|error| AdvertiseError::Daemon(error.to_string()))?;
+    let _ = daemon.shutdown();
+    Ok(())
 }
 
 /// A registered `_nvstream._tcp` advertisement.
@@ -217,6 +237,14 @@ pub const WITHDRAW_TIMEOUT: std::time::Duration = std::time::Duration::from_mill
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_responder_can_be_probed_without_advertising() {
+        // On a host with networking this succeeds; in a network namespace with
+        // no multicast it may not, which is exactly what the doctor reports.
+        let result = super::probe();
+        assert!(result.is_ok(), "probe failed: {result:?}");
+    }
+
     use super::*;
 
     fn advertisement() -> Advertisement {
@@ -226,7 +254,7 @@ mod tests {
             app_version: String::from("7.1.431.-1"),
             gfe_version: String::from("7.1.431.0"),
             address: std::net::Ipv4Addr::new(192, 168, 1, 2),
-            https_port: 47984,
+            http_port: 47989,
         }
     }
 
@@ -294,7 +322,7 @@ mod tests {
     #[test]
     fn service_info_carries_the_port_and_address() {
         let info = advertisement().service_info().unwrap();
-        assert_eq!(info.get_port(), 47984);
+        assert_eq!(info.get_port(), 47989);
         assert_eq!(info.get_hostname(), "omascreencast-test.local.");
         assert_eq!(
             info.get_fullname(),

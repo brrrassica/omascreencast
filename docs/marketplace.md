@@ -7,17 +7,17 @@ manifest and this file in sync when the listing changes.
 |---|---|
 | **Name** | Omascreencast |
 | **Plugin id** | `tech.alatcerdas.omascreencast` |
-| **Version** | 0.2.0 |
-| **Tagline** | Use a Chromecast TV as an arrangeable virtual second monitor. |
+| **Version** | 0.2.2 |
+| **Tagline** | Use your TV as an arrangeable virtual second monitor over GameStream/Moonlight or Chromecast. |
 | **Category** | System |
-| **Aliases** | `omascreencast`, `cast-monitor`, `virtual-monitor`, `network-monitor`, `display-arranger` |
-| **Tags** | `chromecast`, `cast`, `monitor`, `display`, `hyprland`, `headless`, `virtual-output`, `screen-casting`, `arranger`, `hls`, `wayland` |
+| **Aliases** | `omascreencast`, `cast-monitor`, `virtual-monitor`, `network-monitor`, `display-arranger`, `moonlight`, `gamestream`, `sunshine` |
+| **Tags** | `gamestream`, `moonlight`, `sunshine`, `chromecast`, `cast`, `monitor`, `display`, `hyprland`, `headless`, `virtual-output`, `screen-casting`, `arranger`, `rtp`, `wayland` |
 | **Author** | Sam Ralial |
 | **License** | MIT |
 | **Kinds** | `bar-widget`, `service` |
 | **Default bar section** | right |
 | **Permissions** | `system.display` |
-| **Requirements** | Omarchy Quattro (Hyprland + Quickshell), `ffmpeg`, `wf-recorder` or `wl-screenrec`, Python 3 with `pychromecast` + `zeroconf` |
+| **Requirements** | Omarchy Quattro (Hyprland + Quickshell), `ffmpeg` + VAAPI for GameStream; `wf-recorder`/`wl-screenrec` and Python 3 with `pychromecast` + `zeroconf` for the legacy Chromecast transport |
 | **Screenshot** | [`preview.png`](../preview.png) (1200×675) |
 | **Homepage** | <https://omascreencast.alatcerdas.tech> |
 | **Mirror** | <https://brrrassica.github.io/omascreencast/> |
@@ -27,19 +27,22 @@ manifest and this file in sync when the listing changes.
 
 ## Short description (≤ 160 chars)
 
-> Cast a Hyprland headless output to a Chromecast TV as a real second monitor — plus an arranger for every display. Userspace only.
+> Serve a Hyprland headless output to Moonlight/GameStream (or a Chromecast) as a real second monitor — plus an arranger for every display. Userspace only.
 
 ## Long description
 
 Omascreencast extends your desktop onto a **real Hyprland headless output** and
-streams that output to a Chromecast TV over the LAN. The TV becomes a second
-display you can position, resize, scale, rotate, mirror, or disable alongside
-your physical monitors — not a mirror of monitor #1.
+serves that output to your TV over the LAN. The 0.2.0 transport is
+**GameStream/Moonlight**, hosted by the `omascreencastd` Rust daemon: the TV
+discovers the host over mDNS, pairs with a PIN approved in the panel, and
+launches a stream the host clamps to 1080p60 or 4K30 · 25 Mbps · H.264/HEVC 4:2:0 SDR. The
+legacy **Chromecast** transport remains selectable until 0.3.0. The TV becomes a
+second display you can position, resize, scale, rotate, mirror, or disable
+alongside your physical monitors.
 
 It includes a monitor arranger for all displays, a bar widget with clear
-casting state, trial/keep/revert layout changes, crash reconciliation, and a
-fully rootless dependency path. Latency is measured at roughly two seconds
-glass-to-glass; it is a reference/overflow display, not a gaming display.
+session state, trial/keep/revert layout changes, crash reconciliation, and a
+fully rootless runtime. Input from the TV is discarded in 0.2.0.
 
 ## Security baseline checklist
 
@@ -56,11 +59,12 @@ glass-to-glass; it is a reference/overflow display, not a gaming display.
 ## Suggested marketplace copy
 
 **What it does**
-- Turns a Chromecast TV into a genuine second display via a `HEADLESS-*` output.
+- Serves a genuine second display to a Moonlight/GameStream client (or a Chromecast) via a `HEADLESS-*` output.
 - Arranges every display: drag, snap, mode, scale, rotation, disable, mirror.
 - Keeps state honest: trials with auto-revert, crash reconciliation, idempotent teardown.
 
 **Honest limitations**
-- One-way and ~2 s latency; no input path, no audio in v0.1.0.
-- No EDID or hotplug: pick mode and scale yourself.
-- One inbound stream port must be reachable from the TV.
+- No input from the TV in 0.2.0 (the control channel is answered, input is discarded).
+- GameStream targets sub-frame transport latency; the legacy Chromecast path is ~2 s glass-to-glass.
+- The client chooses the mode; the host clamps it to 1080p60 or 4K30 · 25 Mbps.
+- The GameStream inbound port set (TCP 47984/47989/48010, UDP 47999/47998/48000) must be reachable from the TV.

@@ -23,7 +23,7 @@ pub const DEFAULT_HTTP_PORT: u16 = 47989;
 /// `SessionUrl0` and used for both plaintext and encrypted RTSP.
 pub const DEFAULT_RTSP_PORT: u16 = 48010;
 
-/// The default control-channel UDP port reported in the RTSP `SETUP` response.
+/// The default host-bound UDP port for the GameStream control channel.
 pub const DEFAULT_CONTROL_PORT: u16 = 47999;
 
 /// The default video RTP port base; the client requests its own ports in
@@ -72,29 +72,39 @@ pub const DESKTOP_APP_ID: u16 = 1;
 
 /// Capability bitfield reported as `ServerCodecModeSupport`.
 ///
-/// Only H.264 is claimed in 0.2.0 (D14: H.264 4:2:0 8-bit SDR only). The
-/// bitmask still has to be syntactically valid so clients that gate the launch
-/// button on it agree the host supports *something*. An unsupported request is
-/// remapped rather than refused, so claiming H.264 alone is intentional.
-pub const SERVER_CODEC_MODE_SUPPORT: u32 = CODEC_MODE_H264;
+/// H.264 and HEVC Main 8-bit are claimed (D14). The client picks between them
+/// from the SDP and its own decoder support, then announces the choice, so
+/// H.264 stays advertised as the universal fallback. An unsupported request is
+/// remapped rather than refused.
+pub const SERVER_CODEC_MODE_SUPPORT: u32 = CODEC_MODE_H264 | CODEC_MODE_HEVC;
 
-/// `ServerCodecModeSupport` bit for H.264 (the only codec 0.2.0 accepts).
+/// `ServerCodecModeSupport` bit for H.264.
 pub const CODEC_MODE_H264: u32 = 0x0000_0001;
 
-/// `ServerCodecModeSupport` bit for H.265/HEVC. Not advertised in 0.2.0.
+/// `ServerCodecModeSupport` bit for H.265/HEVC Main 8-bit.
 pub const CODEC_MODE_HEVC: u32 = 0x0000_0100;
 
 /// `ServerCodecModeSupport` bit for AV1. Not advertised in 0.2.0.
 pub const CODEC_MODE_AV1: u32 = 0x0000_1000;
 
 /// Server-side resolution cap width (D14).
-pub const MAX_WIDTH: u16 = 1920;
+pub const MAX_WIDTH: u16 = 3840;
 
 /// Server-side resolution cap height (D14).
-pub const MAX_HEIGHT: u16 = 1080;
+pub const MAX_HEIGHT: u16 = 2160;
 
-/// Server-side framerate cap (D14).
+/// Server-side framerate cap up to 1080p (D14).
 pub const MAX_FPS: u16 = 60;
+
+/// Server-side framerate cap above 1080p (D14).
+///
+/// The capture-to-encode path sustains roughly 35 fps at 4K on a current
+/// integrated GPU, so a 4K60 request would spend half its frames dropped and
+/// look worse than an honest 4K30. Clamping keeps the stream smooth.
+pub const MAX_FPS_HIGH_RES: u16 = 30;
+
+/// Pixel count above which [`MAX_FPS_HIGH_RES`] applies (1080p).
+const HIGH_RES_PIXELS: u32 = 1920 * 1080;
 
 /// Server-side bitrate cap in kbit/s (D14: 25 Mbps).
 pub const MAX_BITRATE_KBPS: u32 = 25_000;
@@ -147,10 +157,18 @@ impl StreamMode {
     /// actual mode it got through `SessionUrl0`/`/launch` parameters.
     #[must_use]
     pub fn clamp(self) -> Self {
+        let width = self.width.min(MAX_WIDTH);
+        let height = self.height.min(MAX_HEIGHT);
+        // Wider than `u16` can hold at 4K, so compare in `u32`.
+        let max_fps = if u32::from(width) * u32::from(height) > HIGH_RES_PIXELS {
+            MAX_FPS_HIGH_RES
+        } else {
+            MAX_FPS
+        };
         Self {
-            width: self.width.min(MAX_WIDTH),
-            height: self.height.min(MAX_HEIGHT),
-            fps: self.fps.min(MAX_FPS),
+            width,
+            height,
+            fps: self.fps.min(max_fps),
         }
     }
 
@@ -207,9 +225,9 @@ mod tests {
         for bit in [CODEC_MODE_H264, CODEC_MODE_HEVC, CODEC_MODE_AV1] {
             assert_eq!(bit.count_ones(), 1, "{bit:#x} must be a single bit");
         }
-        // 0.2.0 advertises H.264 only.
-        assert_eq!(SERVER_CODEC_MODE_SUPPORT, CODEC_MODE_H264);
-        assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_HEVC, 0);
+        assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_H264, CODEC_MODE_H264);
+        assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_HEVC, CODEC_MODE_HEVC);
+        assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_AV1, 0);
     }
 
     #[test]
@@ -255,8 +273,15 @@ mod tests {
             StreamMode {
                 width: MAX_WIDTH,
                 height: MAX_HEIGHT,
-                fps: MAX_FPS
+                fps: MAX_FPS_HIGH_RES
             }
+        );
+        // 1080p keeps the full framerate, and a 4K60 request drops to 30.
+        let full_hd = StreamMode::parse("1920x1080x60").unwrap();
+        assert_eq!(full_hd.clamp(), full_hd);
+        assert_eq!(
+            StreamMode::parse("3840x2160x60").unwrap().clamp().fps,
+            MAX_FPS_HIGH_RES
         );
         // A mode under the caps is untouched.
         let small = StreamMode::parse("1280x720x30").unwrap();

@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
 import "Model.js" as Model
 
 // omascreencast — headless service singleton (`kind: service`).
@@ -20,7 +21,7 @@ Item {
   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
 
   readonly property string pluginId: "tech.alatcerdas.omascreencast"
-  readonly property string pluginVersion: "0.2.0"
+  readonly property string pluginVersion: "0.2.2"
 
   // Absolute path to this plugin's bundled helper scripts, resolved relative
   // to this QML file (not OMARCHY_PATH string math) so helpers are found
@@ -35,6 +36,16 @@ Item {
   readonly property string sessionScript: scriptsDir + "/session.py"
   readonly property string tvRemote: scriptsDir + "/tv_remote.py"
   readonly property string displayScript: scriptsDir + "/display_config.py"
+  readonly property string daemonScript: scriptsDir + "/daemon.sh"
+
+  // The shell's per-widget settings live in shell.json. Reading the file here
+  // is deliberate: a service is a singleton while the panel exists once per
+  // monitor and popup, so pushing settings from a panel instance is racy
+  // (an instance without the inline entry can clobber a real value with a
+  // default). One watched file is the single source of truth.
+  readonly property string shellConfigPath:
+    (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config"))
+      + "/omarchy/shell.json"
 
   // --- shared state (read by Panel.qml) ---
   property var monitors: []
@@ -46,6 +57,10 @@ Item {
   // "undefined" (undefined assigned to `visible` makes QML fall back to true).
   property bool doctorReady: false
   property string lastError: ""
+  // This plugin's inline entry from shell.json, as last read by the service
+  // or pushed by the bar widget. The panel seeds its settings from it so a
+  // popup instance (which gets no inline entry) keeps the widget's values.
+  property var latestEntry: ({})
   // Active virtual-monitor session (single source of truth: session.py).
   property var activeSession: null
   property var sessionOrphans: []
@@ -93,6 +108,40 @@ Item {
   // the system lacks pychromecast/zeroconf. Resolved by `doctor`.
   property string pythonPath: "python3"
   property bool ready: false
+
+  // --- GameStream host daemon (0.2.0 transport) ------------------------
+  // The daemon advertises this host; the TV discovers it, pairs with a PIN,
+  // and launches. Events arrive as JSONL on daemon.sock and operator commands
+  // go to control.sock. One command is in flight at a time because replies
+  // carry no request id.
+  property string transport: "gamestream"
+  property bool gsDaemonConnected: false
+  property var gsPairingRequests: []
+  property var gsPairedClients: []
+  property var gsDoctorChecks: []
+  property bool gsDoctorOk: false
+  property string gsPhase: ""
+  property string gsSession: ""
+  property string gsDetail: ""
+  property var gsSessionRequest: null
+  property string gsNotice: ""
+  property var gsControlQueue: []
+  property bool gsControlBusy: false
+  // The command whose reply we are waiting for, so a dropped connection can
+  // put it back in the queue instead of losing it forever.
+  property var gsControlInFlight: null
+  // Last drop policy sent to this daemon connection, so a settings echo does
+  // not spam the control socket and a daemon restart re-sends it.
+  property string gsSentDropPolicy: ""
+  readonly property string gsRuntimeDir: Quickshell.env("XDG_RUNTIME_DIR")
+  readonly property string gsEventPath: gsRuntimeDir + "/omascreencast/daemon.sock"
+  readonly property string gsControlPath: gsRuntimeDir + "/omascreencast/control.sock"
+  readonly property bool gsActive: transport === "gamestream"
+  // The Python session engine is the legacy transport's; under GameStream the
+  // daemon owns the HEADLESS output and session.py must never reconcile or
+  // rearrange it (M4-T7/M4-T8).
+  readonly property bool legacyTransport: transport === "chromecast"
+  property bool legacyActive: false
 
   // --- M5 settings (mirrored from the bar entry by Panel.qml) ------------
   property var settings: ({})
@@ -144,7 +193,7 @@ Item {
 
   // --- settings / notifications -----------------------------------------
   function applySettings(values) {
-    var v = values || {}
+    var v = Model.migrateSettings(values || {})
     settings = v
     language = String(v.language || "auto")
     autoReconnect = v.autoReconnect === true
@@ -154,6 +203,233 @@ Item {
     bitrateMbps = Number(v.bitrateMbps || 6)
     codec = String(v.codec || "auto")
     dropPolicy = String(v.dropPolicy || "keep")
+    transport = String(v.transport || "gamestream")
+    gsSyncDropPolicy()
+    syncTransport()
+    syncGameStream()
+  }
+
+  // Find this plugin's entry anywhere in the shell.json tree.
+  function findPluginEntry(node, id) {
+    if (!node) return null
+    if (node instanceof Array) {
+      for (var i = 0; i < node.length; i++) {
+        var found = findPluginEntry(node[i], id)
+        if (found) return found
+      }
+      return null
+    }
+    if (typeof node !== "object") return null
+    if (String(node.id || "") === id) return node
+    for (var key in node) {
+      if (!Object.prototype.hasOwnProperty.call(node, key)) continue
+      var child = findPluginEntry(node[key], id)
+      if (child) return child
+    }
+    return null
+  }
+
+  function loadShellSettings(raw) {
+    try {
+      var entry = findPluginEntry(JSON.parse(String(raw || "{}")), pluginId)
+      if (entry) {
+        latestEntry = entry
+        applySettings(entry)
+      }
+    } catch (error) {
+      lastError = "could not read shell settings: " + error
+    }
+  }
+
+  FileView {
+    id: shellConfig
+    path: root.shellConfigPath
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.loadShellSettings(text())
+    onFileChanged: reload()
+  }
+
+  // --- GameStream daemon client ----------------------------------------
+  function gsConnect() {
+    if (!gsActive) return
+    if (!gsEventSocket.connected) gsEventSocket.connected = true
+  }
+
+  function gsStartDaemon() {
+    // A daemon that outlived a shell restart is not this shell's child, so it
+    // must be detected through the socket rather than the process handle.
+    if (!daemonProc.running && !gsDaemonConnected) daemonProc.running = true
+  }
+
+  function gsStopDaemon() {
+    // The child handle is only valid for a daemon this shell started. After a
+    // shell restart the process is reparented and `running` is false, so ask
+    // the daemon that owns the control socket to exit cleanly.
+    if (gsDaemonConnected) gsSendCommand({ command: "shutdown" })
+    else if (daemonProc.running) daemonProc.running = false
+  }
+
+  function gsSendCommand(command) {
+    gsControlQueue.push(command)
+    gsPumpControl()
+  }
+
+  function gsPumpControl() {
+    if (gsControlBusy || gsControlQueue.length === 0) return
+    if (!gsControlSocket.connected) {
+      gsControlSocket.connected = true
+      return
+    }
+    var command = gsControlQueue.shift()
+    gsControlInFlight = command
+    gsControlBusy = true
+    gsControlSocket.write(JSON.stringify(command) + "\n")
+    gsControlSocket.flush()
+  }
+
+  // A reply will never arrive on a dead socket: requeue the in-flight command
+  // and let the next connection drain the queue.
+  function gsResetControl() {
+    if (gsControlInFlight !== null) {
+      gsControlQueue.unshift(gsControlInFlight)
+      gsControlInFlight = null
+    }
+    gsControlBusy = false
+  }
+
+  function gsHandleReply(line) {
+    var reply = Model.parseDaemonReply(line)
+    gsControlInFlight = null
+    gsControlBusy = false
+    if (reply.kind === "pairing_list") {
+      gsPairingRequests = reply.pending
+    } else if (reply.kind === "clients") {
+      gsPairedClients = reply.clients
+    } else if (reply.kind === "doctor") {
+      gsDoctorChecks = reply.checks
+      gsDoctorOk = reply.ok
+    } else if (reply.kind === "ack") {
+      gsNotice = reply.detail
+      gsRefreshHost()
+    } else if (reply.kind === "error") {
+      gsNotice = reply.detail
+    }
+    gsPumpControl()
+  }
+
+  function gsRefreshHost() {
+    gsSendCommand({ command: "pairing_list" })
+    gsSendCommand({ command: "clients_list" })
+    gsSendCommand({ command: "doctor" })
+  }
+
+  // Tell the daemon what a client drop should do (M6-T2). Safe to call before
+  // the socket is up: the command waits in the queue.
+  function gsSyncDropPolicy() {
+    if (gsSentDropPolicy === dropPolicy) return
+    gsSentDropPolicy = dropPolicy
+    gsSendCommand({ command: "set_drop_policy", policy: dropPolicy })
+  }
+
+  function gsHandleEvent(line) {
+    var event = Model.parseDaemonEvent(line)
+    if (!event) return
+    if (event.kind === "phase") {
+      gsPhase = event.phase
+      gsSession = event.session
+      gsDetail = event.detail
+      // M6-T2: the daemon owns the drop policy now; the session card shows
+      // the phase/detail it reports for whichever policy took effect.
+    } else if (event.kind === "pairing_pending") {
+      var next = []
+      var found = false
+      for (var i = 0; i < gsPairingRequests.length; i++) {
+        var request = gsPairingRequests[i]
+        if (String(request.id) === event.id) {
+          next.push({ id: event.id, name: event.name, address: event.address })
+          found = true
+        } else {
+          next.push(request)
+        }
+      }
+      if (!found) next.push({ id: event.id, name: event.name, address: event.address })
+      gsPairingRequests = next
+      notify(Model.tr(uiLanguage, "pairing_request"), event.name + " · " + event.address)
+    } else if (event.kind === "pairing_result") {
+      var kept = []
+      for (var j = 0; j < gsPairingRequests.length; j++) {
+        if (String(gsPairingRequests[j].id) !== event.id) kept.push(gsPairingRequests[j])
+      }
+      gsPairingRequests = kept
+      gsRefreshHost()
+    } else if (event.kind === "session_request") {
+      gsSessionRequest = event
+    }
+  }
+
+  function gsApprovePairing(id, pin) {
+    gsSendCommand({ command: "pairing_approve", id: String(id), pin: String(pin) })
+  }
+
+  function gsCancelPairing(id) {
+    gsSendCommand({ command: "pairing_cancel", id: String(id) })
+  }
+
+  function gsUnpair(id) {
+    gsSendCommand({ command: "unpair", id: String(id) })
+  }
+
+  function gsCancelSession() {
+    gsSendCommand({ command: "session_cancel" })
+  }
+
+  function gsRunDoctor() {
+    gsSendCommand({ command: "doctor" })
+  }
+
+  function gsSetTransport(value) {
+    transport = String(value)
+    syncTransport()
+    syncGameStream()
+  }
+
+  // The daemon follows the transport: started and connected for GameStream,
+  // stopped for Chromecast. Called on every transport change so switching
+  // back from Chromecast does not leave the host down until a shell restart.
+  function syncGameStream() {
+    if (gsActive) {
+      gsConnect()
+      gsStartDaemon()
+    } else {
+      gsStopDaemon()
+    }
+  }
+
+  // Start or stop the legacy Python session engine with the transport.
+  //
+  // The daemon creates, positions, and removes its own HEADLESS output, so
+  // leaving session.py running would make it see that output as an orphan and
+  // stop or remove it. The display arranger stays independent: only the
+  // session engine is gated.
+  function syncTransport() {
+    if (legacyTransport && !legacyActive) {
+      legacyActive = true
+      runDoctor()
+      reconcileSession()
+      return
+    }
+    if (legacyTransport || !legacyActive) return
+    legacyActive = false
+    if (discoveryProc.running) discoveryProc.running = false
+    discovering = false
+    discoveryRetry.stop()
+    restartDiscovery.stop()
+    rearrangeTimer.stop()
+    if (reconcileProc.running) reconcileProc.running = false
+    if (statusProc.running) statusProc.running = false
+    if (rearrangeProc.running) rearrangeProc.running = false
+    stopEvents()
   }
 
   function connectOptions() {
@@ -259,6 +535,7 @@ Item {
   // --- session lifecycle (M2) -------------------------------------------
 
   function refreshSession() {
+    if (!legacyTransport) return
     if (sessionBusy || statusProc.running) return
     statusProc.command = [pythonPath, sessionScript, "status"]
     statusProc.running = true
@@ -385,6 +662,9 @@ Item {
   // Compare recorded state with Hyprland reality: cleans stale sessions and
   // reports untracked HEADLESS-* outputs (never removes them automatically).
   function reconcileSession() {
+    // Last line of defence: even a stray call must not let session.py touch
+    // the daemon's output.
+    if (!legacyTransport) return
     if (sessionBusy || reconcileProc.running) return
     reconcileProc.command = [pythonPath, sessionScript, "reconcile"]
     reconcileProc.running = true
@@ -564,6 +844,7 @@ Item {
   }
 
   function startDiscovery() {
+    if (!legacyTransport) return
     if (discoveryProc.running || !ready) return
     // Discovery only needs the Python modules; capture binaries are required
     // later, at cast time.
@@ -581,6 +862,7 @@ Item {
   // this run's slice and re-emits them on stdout. The panel/service state is
   // therefore driven by events, not by polling session.json.
   function startEvents() {
+    if (!legacyTransport) return
     if (eventsProc.running || activeSession === null) return
     if (String(activeSession.phase || "") === "disconnected") return
     eventPhase = String(activeSession.phase || "")
@@ -696,10 +978,12 @@ Item {
   }
 
   function scheduleRearrange() {
+    if (!legacyTransport) return
     rearrangeTimer.restart()
   }
 
   function runRearrange() {
+    if (!legacyTransport) return
     if (rearrangeProc.running) return
     rearrangeProc.command = [pythonPath, sessionScript, "rearrange"]
     rearrangeProc.running = true
@@ -708,8 +992,101 @@ Item {
   Component.onCompleted: {
     refreshMonitors()
     refreshDisplayRules()
-    runDoctor()
-    reconcileSession()
+    syncTransport()
+    syncGameStream()
+  }
+
+  // The host daemon, started with the shell and stopped with it. If one is
+  // already running (started by the user or a package unit), this instance
+  // exits on the socket guard and the panel simply connects to the first.
+  Process {
+    id: daemonProc
+    command: ["sh", root.daemonScript, "serve"]
+    running: false
+    onExited: (exitCode) => {
+      if (exitCode !== 0) root.gsNotice = "host daemon exited (" + exitCode + ")"
+    }
+  }
+
+  // --- GameStream daemon sockets ---------------------------------------
+  Socket {
+    id: gsEventSocket
+    path: root.gsEventPath
+    onConnectionStateChanged: {
+      root.gsDaemonConnected = connected
+      if (connected) {
+        // A new daemon connection has its own default policy.
+        root.gsSentDropPolicy = ""
+        root.gsSyncDropPolicy()
+        root.gsRefreshHost()
+      }
+    }
+    onError: root.gsNotice = "event socket unavailable"
+    parser: SplitParser {
+      onRead: (line) => root.gsHandleEvent(line)
+    }
+  }
+
+  Socket {
+    id: gsControlSocket
+    path: root.gsControlPath
+    onConnectionStateChanged: {
+      if (connected) {
+        // A stale failure notice outlives the connection that caused it.
+        if (root.gsNotice === "control socket unavailable") root.gsNotice = ""
+        root.gsPumpControl()
+      } else {
+        root.gsResetControl()
+      }
+    }
+    onError: {
+      root.gsResetControl()
+      // Never touch the socket here: Quickshell's own error handler is still
+      // running and dereferences it afterwards, so disconnecting synchronously
+      // crashes the whole shell. The retry timer does the cleanup instead.
+      gsControlRetry.restart()
+      // While the daemon is still starting its control socket does not exist
+      // yet; the queue retries, so only warn once the daemon is up.
+      if (root.gsDaemonConnected) root.gsNotice = "control socket unavailable"
+    }
+    parser: SplitParser {
+      onRead: (line) => root.gsHandleReply(line)
+    }
+  }
+
+  Timer {
+    id: gsControlRetry
+    interval: 500
+    repeat: false
+    onTriggered: {
+      // Quickshell keeps a socket that errored after it connected, so setting
+      // `connected` to true again would be a no-op on a dead socket. Force it
+      // closed first, then let the disconnect settle before reconnecting.
+      if (gsControlSocket.connected) {
+        gsControlSocket.connected = false
+        gsControlRetry.restart()
+        return
+      }
+      root.gsPumpControl()
+    }
+  }
+
+  Timer {
+    interval: 3000
+    repeat: true
+    running: root.gsActive && !root.gsDaemonConnected
+    onTriggered: root.gsConnect()
+  }
+
+  // Supervise the serving process rather than trusting this shell's child
+  // handle. A daemon started before a shell restart is reparented, and one
+  // stopped through the control socket may still be exiting: keep starting
+  // until the socket answers, so start/stop can no longer strand the host.
+  Timer {
+    interval: 1000
+    repeat: true
+    running: root.gsActive && !root.gsDaemonConnected && !daemonProc.running
+    onTriggered: root.gsStartDaemon()
   }
 
   // --- dependency doctor: resolve deps, then start discovery -------------
@@ -726,7 +1103,10 @@ Item {
         root.ready = true
         if (d.pythonOk) {
           root.lastError = ""
-          root.startDiscovery()
+          // GameStream is served by the daemon, not by the Chromecast engine;
+          // discovery only runs while the Chromecast transport is selected
+          // (M4-T7).
+          if (root.transport === "chromecast") root.startDiscovery()
         } else {
           root.lastError = "Missing Python dependencies — open Doctor"
         }
@@ -787,7 +1167,10 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
-    onExited: root.pairingActive = false
+    onExited: {
+      root.pairingActive = false
+      root.pairingCodeNeeded = false
+    }
   }
 
   // --- remote key sends (D-pad / back / home / power) --------------------
@@ -1310,9 +1693,100 @@ Item {
     onTriggered: root.refreshMonitors()
   }
 
+  // --- identify: a number on each physical output ------------------------
+  //
+  // The arranger can flash its cards, but that does not tell an operator
+  // standing in front of the screens which output is which. These overlays
+  // sit on every real output for a couple of seconds with its number and
+  // name. They live in the service so they outlive the popup that asked for
+  // them and can be triggered from a keybind.
+  property bool identifyActive: false
+
+  function identify() {
+    identifyActive = true
+    identifyTimer.restart()
+  }
+
+  Timer {
+    id: identifyTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.identifyActive = false
+  }
+
+  component IdentifyOverlay: PanelWindow {
+    id: overlay
+
+    property int number: 0
+    property var targetScreen: null
+
+    screen: targetScreen
+    visible: root.identifyActive && targetScreen !== null
+    color: "transparent"
+    anchors { top: true; left: true; bottom: true; right: true }
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    WlrLayershell.namespace: "omascreencast-identify"
+    mask: Region {}
+
+    Rectangle {
+      id: badge
+      anchors.centerIn: parent
+      width: Math.min(overlay.width, overlay.height) * 0.3
+      height: width
+      radius: width / 2
+      color: "#e6000000"
+      border.width: 4
+      border.color: "#4a9eff"
+
+      Column {
+        anchors.centerIn: parent
+        spacing: 4
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          text: overlay.number
+          color: "white"
+          font.pixelSize: Math.round(badge.width * 0.42)
+          font.bold: true
+        }
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          text: overlay.targetScreen ? String(overlay.targetScreen.name || "") : ""
+          color: "white"
+          font.pixelSize: Math.round(badge.width * 0.09)
+        }
+      }
+    }
+  }
+
+  IdentifyOverlay {
+    number: 1
+    targetScreen: Quickshell.screens.length > 0 ? Quickshell.screens[0] : null
+  }
+  IdentifyOverlay {
+    number: 2
+    targetScreen: Quickshell.screens.length > 1 ? Quickshell.screens[1] : null
+  }
+  IdentifyOverlay {
+    number: 3
+    targetScreen: Quickshell.screens.length > 2 ? Quickshell.screens[2] : null
+  }
+  IdentifyOverlay {
+    number: 4
+    targetScreen: Quickshell.screens.length > 3 ? Quickshell.screens[3] : null
+  }
+
   // --- IPC surface for keybinds and scripts (M5) ------------------------
   IpcHandler {
     target: "omascreencast"
+
+    function identify(): string {
+      root.identify()
+      return "ok"
+    }
 
     function start(payloadJson: string): string {
       try {

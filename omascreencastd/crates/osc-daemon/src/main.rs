@@ -1,8 +1,8 @@
 //! `omascreencastd` — the 0.2.0 GameStream host.
 //!
-//! M1 lands the identity, pairing, trust store, and IPC surface. `serve` starts
-//! the HTTPS listener, the event socket, and the control socket; `pair` drives
-//! operator approval over the control socket. RTSP and streaming arrive in M2.
+//! `serve` starts mDNS, the HTTPS control listener, the plaintext discovery
+//! listener, RTSP, the event socket, and the control socket; `pair` drives
+//! operator approval over the control socket.
 //!
 //! One binary with subcommands is D13: there is deliberately no second CLI.
 
@@ -18,8 +18,8 @@ use gs_crypto::{Identity, TrustStore, identity_paths, paths_under};
 use gs_proto::ipc::{CommandReply, IpcCommand};
 use osc_daemon::control::{control_path, send_command};
 use osc_daemon::{
-    ControlServer, DaemonState, DiscoveryServer, HttpServer, HubEventSink, IpcHub, IpcServer,
-    RtspServer, SessionManager, command_handler,
+    ControlServer, DaemonState, DiscoveryServer, HttpServer, HubEventSink, HyprlandOutput, IpcHub,
+    IpcServer, RtspServer, SessionManager, command_handler,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -54,18 +54,21 @@ enum Command {
     Identity,
     /// Run the HTTPS, IPC, and control listeners (M1-T5..T10).
     Serve {
-        /// Address to bind the HTTPS listener to.
-        #[arg(long, default_value = "0.0.0.0")]
-        bind: Ipv4Addr,
+        /// Address to bind every listener to. Defaults to the address on the
+        /// interface carrying the default route (D16); `0.0.0.0` is accepted
+        /// only as an explicit opt-in to exposing every interface.
+        #[arg(long)]
+        bind: Option<Ipv4Addr>,
         /// HTTPS port; `0` asks the OS for an ephemeral port.
         #[arg(long, default_value_t = gs_proto::DEFAULT_HTTPS_PORT)]
         https_port: u16,
-        /// Plaintext discovery port that answers only `/serverinfo`; `0` asks
-        /// the OS for an ephemeral port. Matches the captured host's split,
-        /// where 47989 is unauthenticated discovery and 47984 is trusted TLS.
+        /// Plaintext discovery port; `0` asks the OS for an ephemeral port.
+        /// It serves `/serverinfo` and the unpaired read/pairing routes, but
+        /// no session route: 47989 is unauthenticated discovery, 47984 is
+        /// trusted TLS.
         #[arg(long, default_value_t = gs_proto::DEFAULT_HTTP_PORT)]
         http_port: u16,
-        /// RTSP port advertised to clients (bound in M2).
+        /// RTSP port advertised to clients and bound by `serve`.
         #[arg(long, default_value_t = gs_proto::DEFAULT_RTSP_PORT)]
         rtsp_port: u16,
         /// MAC address to advertise. Defaults to a locally-administered value
@@ -112,7 +115,7 @@ fn main() {
         Command::Pair { pin, id } => pair(pin.as_deref(), id.as_deref()),
         // Not yet implemented; keep the failure explicit rather than silently
         // exiting 0, so a half-built daemon is never mistaken for a working one.
-        Command::Doctor => Err(Box::new(NotYetImplemented) as Box<dyn std::error::Error>),
+        Command::Doctor => doctor(&cli),
     };
 
     if let Err(error) = result {
@@ -137,12 +140,35 @@ fn identity(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 #[allow(clippy::too_many_arguments)]
 fn serve(
     cli: &Cli,
-    bind: Ipv4Addr,
+    bind: Option<Ipv4Addr>,
     https_port: u16,
     http_port: u16,
     rtsp_port: u16,
     mac: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let local_ip = gs_http::local_ipv4();
+    let bind = bind.unwrap_or(local_ip);
+    if bind.is_unspecified() {
+        eprintln!(
+            "omascreencastd: warning: binding every interface exposes the host beyond the \
+             default-route interface (D16); pairing is still required"
+        );
+    }
+    // M6-T6: check the whole inbound set before starting anything, so an
+    // occupied port is one exact message instead of half a server.
+    let specs = osc_daemon::gamestream_ports(
+        https_port,
+        http_port,
+        rtsp_port,
+        gs_proto::DEFAULT_CONTROL_PORT,
+    );
+    let conflicts = osc_daemon::check_ports(bind, &specs);
+    if !conflicts.is_empty() {
+        for conflict in &conflicts {
+            eprintln!("omascreencastd: port conflict: {conflict}");
+        }
+        return Err("cannot start while GameStream ports are occupied".into());
+    }
     // `/serverinfo` has to name the port the client should use, so an ephemeral
     // request is resolved before the config is built rather than after bind.
     let https_port = resolve_https_port(bind, https_port)?;
@@ -164,8 +190,31 @@ fn serve(
         mac,
         local_ip,
         https_port,
+        http_port,
         rtsp_port,
     );
+    // M6-T1/T4: converge any record a crash left behind before a new session
+    // can start. Foreign HEADLESS outputs are reported, never removed.
+    if let Ok(path) = osc_daemon::state_path() {
+        match osc_daemon::reconcile(&HyprlandOutput::new(), &path) {
+            Ok(report) => {
+                for name in &report.removed {
+                    eprintln!("omascreencastd: reconciled and removed {name}");
+                }
+                for name in &report.orphans {
+                    eprintln!(
+                        "omascreencastd: {name} is a headless output this host does not own; leaving it alone"
+                    );
+                }
+                for error in &report.errors {
+                    eprintln!("omascreencastd: could not reconcile {error}");
+                }
+            }
+            Err(error) => {
+                eprintln!("omascreencastd: startup reconciliation skipped: {error}");
+            }
+        }
+    }
     // The session manager must be installed before the state is shared, so
     // `/launch`, the RTSP server, and `status` all see the same one.
     let sessions = Arc::new(SessionManager::new(hub.clone()));
@@ -176,10 +225,17 @@ fn serve(
     let mut ipc = IpcServer::bind(osc_daemon::socket_path()?, event_hub)?;
     let mut control = ControlServer::bind(control_path()?, command_handler(state.clone()))?;
     let mut https = HttpServer::bind(bind, https_port, state.clone())?;
-    // Discovery is a separate plaintext socket that answers only `/serverinfo`,
-    // mirroring the captured host. It never exposes a pairing or launch route.
+    // Discovery is a separate plaintext socket. It serves `/serverinfo` and the
+    // routes open to an unpaired client (including the pairing phases), but no
+    // session route, mirroring the captured host.
     let mut discovery = DiscoveryServer::bind(bind, http_port, state.clone())?;
-    let mut rtsp = RtspServer::bind(bind, rtsp_port, sessions, hub.clone())?;
+    let mut rtsp = RtspServer::bind(
+        bind,
+        rtsp_port,
+        gs_proto::DEFAULT_CONTROL_PORT,
+        sessions,
+        hub.clone(),
+    )?;
 
     // Advertise last, so the host is not discoverable before it can answer.
     // A responder that cannot start is reported and skipped rather than fatal:
@@ -191,7 +247,7 @@ fn serve(
         app_version: gs_proto::PROTOCOL_VERSION.to_owned(),
         gfe_version: gs_proto::SERVER_FEATURE_VERSION.to_owned(),
         address: local_ip,
-        https_port: https.local_addr().port(),
+        http_port: discovery.local_addr().port(),
     };
     let advertiser = match gs_mdns::Advertiser::start(&advertisement) {
         Ok(advertiser) => Some(advertiser),
@@ -308,6 +364,9 @@ fn pair(pin: Option<&str>, id: Option<&str>) -> Result<(), Box<dyn std::error::E
         CommandReply::Status { .. } => {
             println!("use `clients` for the paired-client list");
         }
+        CommandReply::Clients { .. } | CommandReply::Doctor { .. } => {
+            println!("unexpected reply for a pairing command");
+        }
         CommandReply::Error { detail } => return Err(detail.into()),
     }
     Ok(())
@@ -374,13 +433,17 @@ fn hostname() -> String {
 
 /// Block until the process is asked to stop.
 ///
-/// SIGINT/SIGTERM are not handled specially yet: the default disposition
-/// terminates the process, and the listener sockets are removed by their
-/// `Drop` implementations only on a clean exit. M6-T4 owns crash-only
-/// recovery, including the stale-socket cleanup that makes a kill safe.
+/// SIGINT/SIGTERM keep their default disposition, so a killed process leaves
+/// its listener sockets for the next bind to clear. The control socket's
+/// `shutdown` command instead lands here, which lets the daemon run its normal
+/// teardown: withdraw mDNS, cancel the session (removing its output), and drop
+/// the listeners.
 fn wait_for_shutdown() {
     loop {
-        std::thread::sleep(Duration::from_secs(1));
+        if osc_daemon::take_shutdown_request() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -398,15 +461,21 @@ fn init_tracing(verbose: u8) {
         .try_init();
 }
 
-#[derive(Debug)]
-struct NotYetImplemented;
-
-impl std::fmt::Display for NotYetImplemented {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "not implemented yet; see plans/towards-0.2.0.md for the milestone that lands it",
-        )
+/// Check the host's prerequisites and print one line per check.
+fn doctor(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = resolved_paths(cli)?;
+    let (ok, checks) = osc_daemon::doctor::report(&paths, gs_http::local_ipv4());
+    for check in &checks {
+        println!(
+            "{:<22} {}  {}",
+            check.name,
+            if check.ok { "ok  " } else { "FAIL" },
+            check.detail
+        );
     }
+    if !ok {
+        let failures = checks.iter().filter(|check| !check.ok).count();
+        return Err(format!("{failures} check(s) failed").into());
+    }
+    Ok(())
 }
-
-impl std::error::Error for NotYetImplemented {}

@@ -1,101 +1,141 @@
-//! The byte-level pairing contract, isolated behind one trait.
+//! The byte-level pairing contract and the GameStream implementation.
 //!
-//! # Why a trait
+//! # The exchange (server generation 7+)
 //!
-//! The state machine in [`super::session`] must not encode a guess about a
-//! salt length, an iteration count, or an IV derivation. Those are wire facts
-//! and are pinned by the M0 trace corpus (M0-T5). Until that capture exists,
-//! every such decision lives behind [`PairingCrypto`], so replacing the guess
-//! with the captured truth touches this file only.
+//! The client picks a 16-byte salt and sends it with its certificate on the
+//! first `/pair` request. Both sides derive the same AES-128 key:
 //!
-//! # What [`ReferenceCrypto`] is and is not
+//! ```text
+//! key = SHA-256(salt || pin)[0..16]        (gen 7+; SHA-1 for older servers)
+//! ```
 //!
-//! It is a **provisional, self-consistent implementation**: PIN-derived keys
-//! via PBKDF2-HMAC-SHA256, SHA-256 challenge hashes, constant-time comparison.
-//! It exists so the handshake can be exercised end to end in tests today.
+//! The client then sends `AES-ECB(key, client_secret)`; the host answers with
+//! `AES-ECB(key, server_proof || server_secret)` where
 //!
-//! It is **not** claimed to interoperate with Moonlight. Treating it as the
-//! real algorithm would be exactly the kind of quiet scope change the plan
-//! forbids: a real client will not complete pairing against it, and that
-//! failure is expected rather than a bug to paper over.
+//! ```text
+//! server_proof = SHA-256(client_secret || server_cert_signature || server_secret)
+//! ```
+//!
+//! and `server_cert_signature` is the signature field of the host certificate.
+//! The client proves itself with a second, fresh secret:
+//!
+//! ```text
+//! client_proof = SHA-256(server_secret || client_cert_signature || client_secret2)
+//! ```
+//!
+//! sent encrypted under the same key, followed by
+//! `client_secret2 || RSA-SHA256-sign(client_key, client_secret2)`.
+//!
+//! The PIN never travels: it only feeds the AES key, so a wrong PIN yields a
+//! different key and the proofs do not verify.
 //!
 //! # Clean-room note
 //!
-//! Built on the public OpenSSL API. No GPL or `moonlight-common-c` source is
-//! consulted or transcribed.
+//! Built on the public OpenSSL API and the observed wire behaviour of a real
+//! Moonlight client. No GPL or `moonlight-common-c` source is consulted or
+//! transcribed.
 
 use openssl::hash::{MessageDigest, hash};
-use openssl::pkcs5::pbkdf2_hmac;
-use openssl::rand::rand_bytes;
+use openssl::pkey::{PKey, Private};
+use openssl::sign::{Signer, Verifier};
+use openssl::symm::{Cipher, Crypter, Mode};
+use openssl::x509::X509;
 
 use super::{PairingError, Pin};
 
-/// Length of every symmetric key and challenge hash this module produces.
+/// Length of the derived key material.
+///
+/// Gen 7 derives a full SHA-256 digest; AES-128 uses its first 16 bytes.
 pub const KEY_LEN: usize = 32;
 
-/// Length of the random salt sent in the first pairing response.
-///
-/// Provisional: the real salt length is a trace fact.
-pub const SALT_LEN: usize = 16;
+/// The AES key length the challenge exchange actually uses.
+const AES_KEY_LEN: usize = 16;
 
-/// PBKDF2 work factor used by [`ReferenceCrypto`].
-///
-/// Provisional, and deliberately high enough that a stolen salt is not free to
-/// attack. The real exchange's factor is a trace fact; nothing above this trait
-/// depends on the number.
-pub const PBKDF2_ROUNDS: usize = 10_000;
+/// Length of the client and server secrets inside a challenge.
+pub const SECRET_LEN: usize = 16;
+
+/// Length of the random salt the client sends with its certificate.
+pub const SALT_LEN: usize = 16;
 
 /// The cryptographic operations a pairing handshake needs.
 ///
 /// Implementors must be cheap to clone or share; the state machine holds one
 /// for the lifetime of a session.
 pub trait PairingCrypto: std::fmt::Debug + Send + Sync {
-    /// Generate a fresh random salt for a new pairing session.
+    /// Generate a fresh random salt for a session that has none.
     ///
     /// # Errors
     ///
     /// Returns [`PairingError::Crypto`] when the system entropy source fails.
     fn new_salt(&self) -> Result<Vec<u8>, PairingError>;
 
-    /// Derive the pairing key from the operator's PIN and the session salt.
-    ///
-    /// The key is the seed for every later operation in the session.
+    /// Derive the pairing key from the operator's PIN and the client's salt.
     ///
     /// # Errors
     ///
-    /// Returns [`PairingError::Crypto`] when key derivation fails.
+    /// Returns [`PairingError::Crypto`] when hashing fails.
     fn derive_pin_key(&self, pin: &Pin, salt: &[u8]) -> Result<[u8; KEY_LEN], PairingError>;
 
-    /// Compute the server's challenge response from the pairing key and the
-    /// client's challenge bytes.
+    /// AES-128-ECB decrypt, no padding.
     ///
     /// # Errors
     ///
-    /// Returns [`PairingError::Crypto`] when hashing or the keyed step fails.
+    /// Returns [`PairingError::Crypto`] for a bad key or a length that is not a
+    /// whole number of AES blocks.
+    fn decrypt(&self, key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, PairingError>;
+
+    /// AES-128-ECB encrypt, no padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PairingError::Crypto`] for a bad key or a length that is not a
+    /// whole number of AES blocks.
+    fn encrypt(&self, key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, PairingError>;
+
+    /// The proof the host sends: `SHA-256(client_secret || server_cert_sig || server_secret)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PairingError::Crypto`] when hashing fails.
     fn server_proof(
         &self,
-        key: &[u8; KEY_LEN],
-        client_challenge: &[u8],
+        client_secret: &[u8],
+        server_secret: &[u8],
     ) -> Result<Vec<u8>, PairingError>;
 
-    /// Compute the value the client is expected to return for the server's
-    /// challenge.
-    ///
-    /// This is the host-side expectation only; it is never sent.
+    /// The proof the client is expected to send:
+    /// `SHA-256(server_secret || client_cert_sig || client_secret)`.
     ///
     /// # Errors
     ///
-    /// Returns [`PairingError::Crypto`] when hashing or the keyed step fails.
-    fn expected_client_proof(
+    /// Returns [`PairingError::Crypto`] when the client certificate cannot be
+    /// parsed or hashing fails.
+    fn client_proof(
         &self,
-        key: &[u8; KEY_LEN],
-        server_challenge: &[u8],
+        client_certificate_der: &[u8],
+        client_secret: &[u8],
+        server_secret: &[u8],
     ) -> Result<Vec<u8>, PairingError>;
+
+    /// RSA-SHA256 signature over the server secret with the host key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PairingError::Crypto`] when signing fails.
+    fn sign_server_secret(&self, server_secret: &[u8]) -> Result<Vec<u8>, PairingError>;
+
+    /// Verify the client's RSA-SHA256 signature over its secret.
+    fn verify_client_secret(
+        &self,
+        client_certificate_der: &[u8],
+        client_secret: &[u8],
+        signature: &[u8],
+    ) -> bool;
 
     /// Constant-time comparison of two byte strings.
     ///
-    /// The default implementation is already constant-time with respect to
-    /// content and is not meant to be overridden.
+    /// The default implementation is constant-time with respect to content and
+    /// is not meant to be overridden.
     fn proofs_match(&self, expected: &[u8], received: &[u8]) -> bool {
         if expected.len() != received.len() {
             return false;
@@ -108,18 +148,32 @@ pub trait PairingCrypto: std::fmt::Debug + Send + Sync {
     }
 }
 
-/// A provisional [`PairingCrypto`] used until the trace corpus pins the real
-/// byte-level exchange. See the module note.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ReferenceCrypto;
+/// The GameStream implementation, holding the host identity it must prove.
+#[derive(Clone)]
+pub struct GameStreamCrypto {
+    /// The signature field of the host certificate.
+    server_certificate_signature: Vec<u8>,
+    key: PKey<Private>,
+}
 
-impl ReferenceCrypto {
-    /// SHA-256 of `data`, used as the unkeyed half of both proofs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PairingError::Crypto`] if OpenSSL refuses to hash, which means
-    /// the platform's crypto library is broken.
+impl std::fmt::Debug for GameStreamCrypto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GameStreamCrypto")
+            .field("key_bits", &self.key.bits())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GameStreamCrypto {
+    /// Build the crypto from the host's certificate and matching private key.
+    #[must_use]
+    pub fn new(certificate: &X509, key: &PKey<Private>) -> Self {
+        Self {
+            server_certificate_signature: certificate.signature().as_slice().to_vec(),
+            key: key.clone(),
+        }
+    }
+
     fn sha256(data: &[u8]) -> Result<[u8; KEY_LEN], PairingError> {
         let digest = hash(MessageDigest::sha256(), data)
             .map_err(|error| PairingError::Crypto(error.to_string()))?;
@@ -134,71 +188,112 @@ impl ReferenceCrypto {
         Ok(out)
     }
 
-    /// A keyed hash: `SHA-256(key || 0x00 || domain || 0x00 || data)`.
-    ///
-    /// This mirrors the shape of an HMAC without claiming to be one; the real
-    /// construction is a trace fact and lives behind the trait.
-    ///
-    /// The `domain` label is not cosmetic. Without it both proofs would be the
-    /// same function of the same key, so a client could return the server's own
-    /// proof and be accepted — a reflection attack. Distinct labels make the
-    /// two values non-interchangeable even though the reference construction is
-    /// provisional.
-    ///
-    /// # Errors
-    ///
-    /// Propagates [`Self::sha256`].
-    fn keyed_hash(key: &[u8], domain: &[u8], data: &[u8]) -> Result<[u8; KEY_LEN], PairingError> {
-        let mut material = Vec::with_capacity(key.len() + domain.len() + data.len() + 2);
-        material.extend_from_slice(key);
-        material.push(0);
-        material.extend_from_slice(domain);
-        material.push(0);
-        material.extend_from_slice(data);
-        Self::sha256(&material)
+    fn aes(key: &[u8; KEY_LEN], data: &[u8], mode: Mode) -> Result<Vec<u8>, PairingError> {
+        let cipher = Cipher::aes_128_ecb();
+        if data.len() % cipher.block_size() != 0 {
+            return Err(PairingError::Crypto(String::from(
+                "challenge is not a whole number of AES blocks",
+            )));
+        }
+        let mut crypter = Crypter::new(cipher, mode, &key[..AES_KEY_LEN], None)
+            .map_err(|error| PairingError::Crypto(error.to_string()))?;
+        crypter.pad(false);
+        let mut out = vec![0u8; data.len() + cipher.block_size()];
+        let mut count = crypter
+            .update(data, &mut out)
+            .map_err(|error| PairingError::Crypto(error.to_string()))?;
+        count += crypter
+            .finalize(&mut out[count..])
+            .map_err(|error| PairingError::Crypto(error.to_string()))?;
+        out.truncate(count);
+        Ok(out)
+    }
+
+    fn certificate_signature(certificate_der: &[u8]) -> Result<Vec<u8>, PairingError> {
+        let certificate = X509::from_der(certificate_der)
+            .map_err(|error| PairingError::Crypto(error.to_string()))?;
+        Ok(certificate.signature().as_slice().to_vec())
     }
 }
 
-impl PairingCrypto for ReferenceCrypto {
+impl PairingCrypto for GameStreamCrypto {
     fn new_salt(&self) -> Result<Vec<u8>, PairingError> {
         let mut salt = vec![0u8; SALT_LEN];
-        rand_bytes(&mut salt).map_err(|error| PairingError::Crypto(error.to_string()))?;
+        openssl::rand::rand_bytes(&mut salt)
+            .map_err(|error| PairingError::Crypto(error.to_string()))?;
         Ok(salt)
     }
 
     fn derive_pin_key(&self, pin: &Pin, salt: &[u8]) -> Result<[u8; KEY_LEN], PairingError> {
         // `Pin::as_bytes` is the only way to reach the digits, so no other
         // module can accidentally derive a key from a redacted `Display`.
-        let pin_bytes = pin.as_bytes();
-        let mut key = [0u8; KEY_LEN];
-        // Argument order is (password, salt, iterations, digest, out).
-        pbkdf2_hmac(
-            pin_bytes,
-            salt,
-            PBKDF2_ROUNDS,
-            MessageDigest::sha256(),
-            &mut key,
-        )
-        .map_err(|error| PairingError::Crypto(error.to_string()))?;
-        Ok(key)
+        let mut material = Vec::with_capacity(salt.len() + pin.as_bytes().len());
+        material.extend_from_slice(salt);
+        material.extend_from_slice(pin.as_bytes());
+        Self::sha256(&material)
+    }
+
+    fn decrypt(&self, key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, PairingError> {
+        Self::aes(key, data, Mode::Decrypt)
+    }
+
+    fn encrypt(&self, key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, PairingError> {
+        Self::aes(key, data, Mode::Encrypt)
     }
 
     fn server_proof(
         &self,
-        key: &[u8; KEY_LEN],
-        client_challenge: &[u8],
+        client_secret: &[u8],
+        server_secret: &[u8],
     ) -> Result<Vec<u8>, PairingError> {
-        // The server's proof is a keyed hash over the client's challenge. The
-        // exact construction is provisional; see the module note.
-        Ok(Self::keyed_hash(key, b"server-proof", client_challenge)?.to_vec())
+        let mut material = Vec::new();
+        material.extend_from_slice(client_secret);
+        material.extend_from_slice(&self.server_certificate_signature);
+        material.extend_from_slice(server_secret);
+        Ok(Self::sha256(&material)?.to_vec())
     }
 
-    fn expected_client_proof(
+    fn client_proof(
         &self,
-        key: &[u8; KEY_LEN],
-        server_challenge: &[u8],
+        client_certificate_der: &[u8],
+        client_secret: &[u8],
+        server_secret: &[u8],
     ) -> Result<Vec<u8>, PairingError> {
-        Ok(Self::keyed_hash(key, b"client-proof", server_challenge)?.to_vec())
+        let client_signature = Self::certificate_signature(client_certificate_der)?;
+        let mut material = Vec::new();
+        material.extend_from_slice(server_secret);
+        material.extend_from_slice(&client_signature);
+        material.extend_from_slice(client_secret);
+        Ok(Self::sha256(&material)?.to_vec())
+    }
+
+    fn sign_server_secret(&self, server_secret: &[u8]) -> Result<Vec<u8>, PairingError> {
+        let mut signer = Signer::new(MessageDigest::sha256(), &self.key)
+            .map_err(|error| PairingError::Crypto(error.to_string()))?;
+        signer
+            .update(server_secret)
+            .map_err(|error| PairingError::Crypto(error.to_string()))?;
+        signer
+            .sign_to_vec()
+            .map_err(|error| PairingError::Crypto(error.to_string()))
+    }
+
+    fn verify_client_secret(
+        &self,
+        client_certificate_der: &[u8],
+        client_secret: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        let Ok(certificate) = X509::from_der(client_certificate_der) else {
+            return false;
+        };
+        let Ok(public_key) = certificate.public_key() else {
+            return false;
+        };
+        let Ok(mut verifier) = Verifier::new(MessageDigest::sha256(), &public_key) else {
+            return false;
+        };
+        verifier.update(client_secret).is_ok() && verifier.verify(signature).unwrap_or(false)
     }
 }
 
@@ -206,15 +301,14 @@ impl PairingCrypto for ReferenceCrypto {
 mod tests {
     use super::*;
 
-    fn key_for(pin: &str) -> [u8; KEY_LEN] {
-        ReferenceCrypto
-            .derive_pin_key(&Pin::parse(pin).unwrap(), b"fixed-salt")
-            .unwrap()
+    fn crypto() -> GameStreamCrypto {
+        let identity = crate::Identity::generate("test-host").unwrap();
+        GameStreamCrypto::new(identity.certificate(), identity.key())
     }
 
     #[test]
     fn salt_is_random_and_the_expected_length() {
-        let crypto = ReferenceCrypto;
+        let crypto = crypto();
         let first = crypto.new_salt().unwrap();
         let second = crypto.new_salt().unwrap();
         assert_eq!(first.len(), SALT_LEN);
@@ -223,59 +317,83 @@ mod tests {
 
     #[test]
     fn key_derivation_is_deterministic_and_pin_sensitive() {
-        assert_eq!(key_for("1234"), key_for("1234"));
-        assert_ne!(key_for("1234"), key_for("1235"));
-    }
-
-    #[test]
-    fn key_derivation_is_salt_sensitive() {
+        let crypto = crypto();
         let pin = Pin::parse("1234").unwrap();
-        let crypto = ReferenceCrypto;
-        let first = crypto.derive_pin_key(&pin, b"salt-a").unwrap();
-        let second = crypto.derive_pin_key(&pin, b"salt-b").unwrap();
-        assert_ne!(first, second);
-    }
-
-    #[test]
-    fn proofs_are_keyed_and_challenge_sensitive() {
-        let crypto = ReferenceCrypto;
-        let key = key_for("1234");
-        let proof = crypto.server_proof(&key, b"client-challenge").unwrap();
-        assert_eq!(proof.len(), KEY_LEN);
-        assert_ne!(
-            proof,
-            crypto.server_proof(&key, b"other-challenge").unwrap()
+        let other = Pin::parse("1235").unwrap();
+        assert_eq!(
+            crypto.derive_pin_key(&pin, b"fixed-salt").unwrap(),
+            crypto.derive_pin_key(&pin, b"fixed-salt").unwrap()
         );
-
-        let other_key = key_for("9999");
         assert_ne!(
-            proof,
-            crypto
-                .server_proof(&other_key, b"client-challenge")
-                .unwrap()
+            crypto.derive_pin_key(&pin, b"fixed-salt").unwrap(),
+            crypto.derive_pin_key(&other, b"fixed-salt").unwrap()
         );
     }
 
     #[test]
-    fn proof_comparison_is_length_aware_and_exact() {
-        let crypto = ReferenceCrypto;
-        assert!(crypto.proofs_match(b"abcd", b"abcd"));
-        assert!(!crypto.proofs_match(b"abcd", b"abce"));
-        assert!(!crypto.proofs_match(b"abcd", b"abc"));
-        assert!(!crypto.proofs_match(b"", b"a"));
-        assert!(crypto.proofs_match(b"", b""));
+    fn the_key_is_sha256_of_salt_then_pin() {
+        let crypto = crypto();
+        let pin = Pin::parse("4321").unwrap();
+        let salt = b"0123456789abcdef";
+        let expected = GameStreamCrypto::sha256(b"0123456789abcdef4321").unwrap();
+        assert_eq!(crypto.derive_pin_key(&pin, salt).unwrap(), expected);
     }
 
     #[test]
-    fn server_and_client_proofs_use_different_inputs() {
-        // The two proofs must not be interchangeable: reusing the client's
-        // challenge where the server's belongs would accept a reflected value.
-        let crypto = ReferenceCrypto;
-        let key = key_for("1234");
-        let challenge = b"challenge-bytes";
-        assert_ne!(
-            crypto.server_proof(&key, challenge).unwrap(),
-            crypto.expected_client_proof(&key, challenge).unwrap()
-        );
+    fn encrypt_and_decrypt_round_trip() {
+        let crypto = crypto();
+        let key = crypto
+            .derive_pin_key(&Pin::parse("1234").unwrap(), b"salt")
+            .unwrap();
+        let plaintext = b"0123456789abcdef";
+        let ciphertext = crypto.encrypt(&key, plaintext).unwrap();
+        assert_eq!(ciphertext.len(), plaintext.len());
+        assert_ne!(ciphertext, plaintext);
+        assert_eq!(crypto.decrypt(&key, &ciphertext).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn a_partial_block_is_refused() {
+        let crypto = crypto();
+        let key = [0u8; KEY_LEN];
+        assert!(crypto.encrypt(&key, b"short").is_err());
+    }
+
+    #[test]
+    fn the_client_signature_verifies_only_against_its_own_certificate() {
+        let crypto = crypto();
+        let client = crate::Identity::generate("client").unwrap();
+        let secret = b"0123456789abcdef";
+        let mut signer = Signer::new(MessageDigest::sha256(), client.key()).unwrap();
+        signer.update(secret).unwrap();
+        let signature = signer.sign_to_vec().unwrap();
+        assert!(crypto.verify_client_secret(
+            &client.certificate_der().unwrap(),
+            secret,
+            &signature
+        ));
+        assert!(!crypto.verify_client_secret(
+            &client.certificate_der().unwrap(),
+            b"another-secret!",
+            &signature
+        ));
+        let other = crate::Identity::generate("other").unwrap();
+        assert!(!crypto.verify_client_secret(
+            &other.certificate_der().unwrap(),
+            secret,
+            &signature
+        ));
+    }
+
+    #[test]
+    fn the_servers_secret_signature_verifies_with_the_host_certificate() {
+        let identity = crate::Identity::generate("test-host").unwrap();
+        let crypto = GameStreamCrypto::new(identity.certificate(), identity.key());
+        let secret = b"0123456789abcdef";
+        let signature = crypto.sign_server_secret(secret).unwrap();
+        let public_key = identity.certificate().public_key().unwrap();
+        let mut verifier = Verifier::new(MessageDigest::sha256(), &public_key).unwrap();
+        verifier.update(secret).unwrap();
+        assert!(verifier.verify(&signature).unwrap());
     }
 }

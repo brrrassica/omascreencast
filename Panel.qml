@@ -22,8 +22,29 @@ Panel {
   ipcTarget: "omascreencast"
   manageIpc: false
 
-  // Injected by the shell; null only if the service entry failed to load.
+  // The shared service singleton. The shell injects `service` only into
+  // panel/overlay/menu plugins; a bar widget is handed a bar facade instead,
+  // so resolve it through `bar.shell` (scoped to this plugin's own id). It is
+  // a plain property refreshed by resolveService() because serviceFor() is a
+  // function, not a bindable property.
   property var service: null
+
+  function resolveService() {
+    if (service) return
+    if (!bar || !bar.shell) return
+    var resolved = bar.shell.serviceFor("tech.alatcerdas.omascreencast")
+    if (resolved) service = resolved
+  }
+
+  onBarChanged: resolveService()
+
+  // The service entry can still be loading when the bar builds this widget.
+  Timer {
+    interval: 500
+    repeat: true
+    running: root.service === null && root.bar !== null
+    onTriggered: root.resolveService()
+  }
 
   // Read from this widget's inline shell.json entry (see Ui/BarWidget.setting).
   readonly property string codec: setting("codec", "auto")
@@ -35,6 +56,9 @@ Panel {
   readonly property string deviceNickname: setting("deviceNickname", "")
   readonly property bool autoReconnect: setting("autoReconnect", false) === true
   readonly property string dropPolicy: setting("dropPolicy", "keep")
+  // M4-T6 migration: a pre-0.2.0 install has no transport key, so infer it
+  // from the stored Chromecast settings instead of blindly taking the default.
+  readonly property string transport: Model.migrateSettings(root.settings || {}).transport
   readonly property string uiLanguage: language === "auto" ? "en" : language
 
   // Tunables handed to session.py create (M3).
@@ -49,42 +73,88 @@ Panel {
 
   // --- settings (M5) -----------------------------------------------------
   function currentSettings() {
+    // Derive from the raw inline entry, not the bound convenience properties:
+    // inside a settings-change handler those have not re-evaluated yet.
+    var v = Model.migrateSettings(root.settings || {})
     return {
-      codec: root.codec,
-      resolution: root.resolution,
-      fps: root.fps,
-      bitrateMbps: root.bitrateMbps,
-      audio: root.audio,
-      language: root.language,
-      deviceNickname: root.deviceNickname,
-      autoReconnect: root.autoReconnect,
-      dropPolicy: root.dropPolicy
+      codec: String(v.codec || "auto"),
+      resolution: String(v.resolution || "1920x1080@60"),
+      fps: Number(v.fps || 30),
+      bitrateMbps: Number(v.bitrateMbps || 6),
+      audio: String(v.audio || "Off"),
+      language: String(v.language || "auto"),
+      deviceNickname: String(v.deviceNickname || ""),
+      autoReconnect: v.autoReconnect === true,
+      dropPolicy: String(v.dropPolicy || "keep"),
+      transport: String(v.transport || "gamestream")
     }
   }
 
   function applySettingsToService() {
-    if (root.service) root.service.applySettings(root.currentSettings())
+    // Only an instance that actually received the inline entry may push
+    // settings: the popup instance has the service but sees {}, and sending
+    // its defaults would clobber the real values.
+    if (!root.service || Object.keys(root.settings || {}).length === 0) return
+    root.service.applySettings(root.currentSettings())
+  }
+
+  // The transport is persisted like any other setting, and the service is told
+  // immediately so its daemon socket connects without waiting for a reload.
+  function selectTransport(value) {
+    root.persistSettings({ transport: String(value) })
+    if (root.service) root.service.gsSetTransport(String(value))
   }
 
   // Applied locally first so the panel redraws on the click itself; the
   // shell.json write comes back as the same value (same pattern as the
   // first-party clock panel).
   function persistSettings(values) {
+    // Merge into the newest known entry, not this instance's copy: settings are
+    // delivered asynchronously and a popup instance may still see {}. The
+    // service singleton watches shell.json, so it holds the authoritative one.
+    var base = root.settings || {}
+    if (root.service && root.service.latestEntry
+        && Object.keys(root.service.latestEntry).length > 0)
+      base = root.service.latestEntry
     var entry = { id: root.moduleName }
-    for (var existing in root.settings) {
-      if (existing !== "id") entry[existing] = root.settings[existing]
+    for (var existing in base) {
+      if (existing !== "id"
+          && Object.prototype.hasOwnProperty.call(base, existing))
+        entry[existing] = base[existing]
     }
     for (var key in values) {
       if (Object.prototype.hasOwnProperty.call(values, key)) entry[key] = values[key]
     }
     root.settings = entry
+    if (root.service) root.service.latestEntry = entry
     if (root.bar && root.bar.shell
         && typeof root.bar.shell.updateEntryInline === "function")
       root.bar.shell.updateEntryInline(root.moduleName, entry)
     applySettingsToService()
   }
 
-  Component.onCompleted: applySettingsToService()
+  // Only the bar-widget instance receives the inline entry; the popup
+  // instance sees {} and must not clobber the real settings with defaults.
+  Component.onCompleted: {
+    resolveService()
+    applySettingsToService()
+  }
+
+  // The shell delivers the widget's inline settings asynchronously, so the
+  // initial Component.onCompleted often sees {}. Re-apply whenever they
+  // arrive; otherwise the service keeps the manifest defaults forever.
+  onSettingsChanged: {
+    var raw = root.settings || {}
+    if (Object.keys(raw).length === 0) return
+    var values = Model.migrateSettings(raw)
+    // Persist the inferred transport once (M4-T6), but only once the entry is
+    // non-empty: a fresh install needs no migration.
+    if (raw.transport === undefined && Object.keys(raw).length > 0)
+      root.persistSettings({ transport: values.transport })
+    // Feed the raw values straight to the service: the settings-derived
+    // properties have not re-evaluated yet inside this handler.
+    if (root.service) root.service.applySettings(values)
+  }
 
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
@@ -117,6 +187,18 @@ Panel {
   readonly property string displayError: service ? service.displayError : ""
   readonly property bool displayBusy: service ? service.displayBusy : false
   readonly property bool provisioning: service ? service.provisioning : false
+  // --- GameStream host state (0.2.0 transport) ---------------------------
+  readonly property bool gsDaemonConnected: service ? service.gsDaemonConnected : false
+  readonly property bool gsIdentifyActive: service ? service.identifyActive : false
+  readonly property var gsPairingRequests: service ? service.gsPairingRequests : []
+  readonly property var gsPairedClients: service ? service.gsPairedClients : []
+  readonly property var gsDoctorChecks: service ? service.gsDoctorChecks : []
+  readonly property bool gsDoctorOk: service ? service.gsDoctorOk : false
+  readonly property string gsPhase: service ? service.gsPhase : ""
+  readonly property string gsSession: service ? service.gsSession : ""
+  readonly property string gsDetail: service ? service.gsDetail : ""
+  readonly property string gsNotice: service ? service.gsNotice : ""
+  property var gsPins: ({})
   readonly property var overlappingPairs: Model.overlappingDisplays(monitors)
   readonly property string barState: service
     ? service.barState
@@ -185,8 +267,10 @@ Panel {
     var sections = []
     if (confirmDisconnect) sections.push("confirm")
     if (trialActive) sections.push("trial")
-    sections.push("devices")
-    if (remoteOpen) sections.push("remote")
+    if (root.transport === "chromecast") {
+      sections.push("devices")
+      if (remoteOpen) sections.push("remote")
+    }
     return sections
   }
 
@@ -332,7 +416,6 @@ Panel {
   // --- selected display (arranger detail card) --------------------------
   property string selectedDisplayName: ""
   property var detailEdits: ({})
-  property bool identifyActive: false
 
   onTrialActiveChanged: if (!trialActive) refreshSelectedEdits()
 
@@ -395,19 +478,6 @@ Panel {
     applyDisplay(display, detailEdits)
   }
 
-  // Flash the numbering inside the arranger (no layer-shell overlays).
-  function identify() {
-    identifyActive = true
-    identifyTimer.restart()
-  }
-
-  Timer {
-    id: identifyTimer
-    interval: 1400
-    repeat: false
-    onTriggered: root.identifyActive = false
-  }
-
   // --- arranger actions (M4) --------------------------------------------
   function displayFields(display) {
     return Model.displayFieldsFor(display, root.displayRules)
@@ -457,8 +527,8 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(380))
-    contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(560))
+    contentWidth: panel.fittedContentWidth(Style.space(456))
+    contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(672))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -746,15 +816,15 @@ Panel {
                 visible: root.monitors.length > 0
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                text: root.identifyActive ? "Identify…" : "Identify"
+                text: root.gsIdentifyActive ? "Identify…" : "Identify"
                 iconText: "󰍹"
-                tooltipText: "Flash each display's number in this arrangement"
+                tooltipText: "Show each display's number on the display itself"
                 bordered: true
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 horizontalPadding: Style.space(4)
                 verticalPadding: Style.space(6)
-                onClicked: root.identify()
+                onClicked: if (root.service) root.service.identify()
               }
             }
 
@@ -1215,11 +1285,12 @@ Panel {
           }
 
           // ---------- Chromecast devices ----------
-          PanelSeparator { foreground: root.foreground }
+          PanelSeparator { foreground: root.foreground; visible: root.transport === "chromecast" }
 
           Column {
             width: parent.width
             spacing: Style.space(10)
+            visible: root.transport === "chromecast"
 
             Item {
               width: parent.width
@@ -1227,7 +1298,7 @@ Panel {
 
               PanelSectionHeader {
                 id: devicesHeader
-                text: "CHROMECAST"
+                text: root.transport === "gamestream" ? "CHROMECAST (legacy)" : "CHROMECAST"
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 anchors.left: parent.left
@@ -1276,11 +1347,308 @@ Panel {
             }
           }
 
+
+          // ---------- GameStream host ----------
+          PanelSeparator { foreground: root.foreground }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(10)
+
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(gsHeader.implicitHeight,
+                                      gsTransportRow.implicitHeight)
+
+              PanelSectionHeader {
+                id: gsHeader
+                text: "GAMESTREAM"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Row {
+                id: gsTransportRow
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(4)
+
+                Button {
+                  text: Model.tr(root.uiLanguage, "gamestream")
+                  bordered: root.transport === "gamestream"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  horizontalPadding: Style.space(4)
+                  verticalPadding: Style.space(6)
+                  onClicked: root.selectTransport("gamestream")
+                }
+
+                Button {
+                  text: Model.tr(root.uiLanguage, "chromecast")
+                  bordered: root.transport === "chromecast"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  horizontalPadding: Style.space(4)
+                  verticalPadding: Style.space(6)
+                  onClicked: root.selectTransport("chromecast")
+                }
+              }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width - gsDaemonButton.width - parent.spacing
+                text: root.gsDaemonConnected
+                  ? Model.tr(root.uiLanguage, "daemon_connected")
+                  : Model.tr(root.uiLanguage, "daemon_offline")
+                color: root.gsDaemonConnected
+                  ? Qt.darker(root.foreground, 1.3) : Color.urgent
+                font.family: root.fontFamily
+                font.pixelSize: root.captionSize
+                wrapMode: Text.Wrap
+              }
+
+              Button {
+                id: gsDaemonButton
+                text: root.gsDaemonConnected ? "Stop host" : "Start host"
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.space(6)
+                onClicked: root.gsDaemonConnected
+                  ? root.service.gsStopDaemon()
+                  : root.service.gsStartDaemon()
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: "The client chooses the mode; this host clamps it to "
+                + Model.gamestreamCapsLabel() + " · HEVC/H.264 4:2:0 8-bit SDR."
+              color: Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+              wrapMode: Text.Wrap
+            }
+
+            // Pairing requests: the TV shows four digits, the operator types
+            // them here. Approving is local-only (a client can never approve
+            // itself), which is why this goes over the control socket.
+            Repeater {
+              model: root.gsPairingRequests
+
+              Column {
+                required property var modelData
+                width: parent.width
+                spacing: Style.space(4)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: Model.tr(root.uiLanguage, "pairing_request") + ": "
+                    + modelData.name + " · " + modelData.address
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: root.bodySize
+                  font.bold: true
+                  wrapMode: Text.Wrap
+                }
+
+                Row {
+                  width: parent.width
+                  spacing: Style.space(8)
+
+                  TextField {
+                    width: parent.width - approvePairButton.width
+                      - declinePairButton.width - parent.spacing * 2
+                    placeholderText: Model.tr(root.uiLanguage, "pin")
+                    foreground: root.foreground
+                    font.family: root.fontFamily
+                    maximumLength: 4
+                    // The client only waits a few seconds for the challenge
+                    // response, so the field takes focus as soon as a request
+                    // arrives: type the four digits and press Enter.
+                    Component.onCompleted: forceActiveFocus()
+                    onTextChanged: root.gsPins[modelData.id] = text
+                    onAccepted: root.service.gsApprovePairing(
+                      modelData.id, String(root.gsPins[modelData.id] || ""))
+                  }
+
+                  Button {
+                    id: approvePairButton
+                    text: Model.tr(root.uiLanguage, "approve")
+                    iconText: "󰄬"
+                    bordered: true
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.service.gsApprovePairing(
+                      modelData.id, String(root.gsPins[modelData.id] || ""))
+                  }
+
+                  Button {
+                    id: declinePairButton
+                    text: Model.tr(root.uiLanguage, "decline")
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.service.gsCancelPairing(modelData.id)
+                  }
+                }
+              }
+            }
+
+            // Active stream.
+            Column {
+              width: parent.width
+              spacing: Style.space(4)
+              visible: root.gsSession !== ""
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: Model.tr(root.uiLanguage, "stream_session") + ": "
+                  + root.gsSession + " · " + (root.gsPhase || "?")
+                  + (root.gsDetail !== "" ? " · " + root.gsDetail : "")
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: root.bodySize
+                wrapMode: Text.Wrap
+              }
+
+              Button {
+                text: Model.tr(root.uiLanguage, "disconnect")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.space(6)
+                onClicked: root.service.gsCancelSession()
+              }
+            }
+
+            // Paired clients, with unpair.
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: Model.tr(root.uiLanguage, "paired_clients")
+              color: Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+              font.bold: true
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              visible: root.gsPairedClients.length === 0
+              text: Model.tr(root.uiLanguage, "no_paired_clients")
+              color: Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+            }
+
+            Repeater {
+              model: root.gsPairedClients
+
+              Row {
+                required property var modelData
+                width: parent.width
+                spacing: Style.space(8)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width - unpairButton.width - parent.spacing
+                  text: modelData.name + " · "
+                    + String(modelData.fingerprint || "").slice(0, 12)
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: root.captionSize
+                  elide: Text.ElideRight
+                }
+
+                Button {
+                  id: unpairButton
+                  text: Model.tr(root.uiLanguage, "unpair")
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  horizontalPadding: Style.space(4)
+                  verticalPadding: Style.space(6)
+                  onClicked: root.service.gsUnpair(modelData.id)
+                }
+              }
+            }
+
+            // Host checks, shared with `omascreencastd doctor`.
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width - gsDoctorButton.width - parent.spacing
+                text: Model.tr(root.uiLanguage, "gs_doctor") + ": "
+                  + (root.gsDoctorChecks.length === 0
+                     ? "…"
+                     : (root.gsDoctorOk ? "all checks passed" : "some checks failed"))
+                color: root.gsDoctorOk
+                  ? Qt.darker(root.foreground, 1.3) : Color.urgent
+                font.family: root.fontFamily
+                font.pixelSize: root.captionSize
+                wrapMode: Text.Wrap
+              }
+
+              Button {
+                id: gsDoctorButton
+                text: Model.tr(root.uiLanguage, "retry")
+                iconText: "󰑐"
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.space(6)
+                onClicked: root.service.gsRunDoctor()
+              }
+            }
+
+            Repeater {
+              model: root.gsDoctorChecks
+
+              Text {
+                required property var modelData
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: !modelData.ok
+                text: "· " + modelData.name + ": " + modelData.detail
+                color: Color.urgent
+                font.family: root.fontFamily
+                font.pixelSize: root.captionSize
+                wrapMode: Text.Wrap
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              visible: root.gsNotice !== ""
+              text: root.gsNotice
+              color: Qt.darker(root.foreground, 1.3)
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+              wrapMode: Text.Wrap
+            }
+          }
+
           // ---------- Google TV remote ----------
           Column {
             width: parent.width
             spacing: Style.space(10)
-            visible: root.remoteOpen
+            visible: root.remoteOpen && root.transport === "chromecast"
 
             PanelSeparator { foreground: root.foreground }
 
@@ -1380,11 +1748,12 @@ Panel {
           }
 
           // ---------- Manual IP ----------
-          PanelSeparator { foreground: root.foreground }
+          PanelSeparator { foreground: root.foreground; visible: root.transport === "chromecast" }
 
           Column {
             width: parent.width
             spacing: Style.space(8)
+            visible: root.transport === "chromecast"
 
             PanelSectionHeader {
               text: "MANUAL IP"
@@ -1508,6 +1877,10 @@ Panel {
             Row {
               width: parent.width
               spacing: Style.space(8)
+              // M4-T6: GameStream takes its mode from the client (clamped to
+              // the D14 caps), so these choices only shape a Chromecast cast.
+              enabled: root.transport === "chromecast"
+              opacity: enabled ? 1 : 0.45
 
               Column {
                 spacing: Style.space(2)
@@ -1668,12 +2041,15 @@ Panel {
             }
           }
 
-          // ---------- Doctor ----------
-          PanelSeparator { foreground: root.foreground }
+          // ---------- Doctor (legacy Chromecast dependencies) ----------
+          PanelSeparator { foreground: root.foreground; visible: root.transport === "chromecast" }
 
           Column {
             width: parent.width
             spacing: Style.space(8)
+            // The GameStream host checks live in the GAMESTREAM section, so the
+            // Python-dependency doctor only applies to the legacy transport.
+            visible: root.transport === "chromecast"
 
             Item {
               width: parent.width
@@ -1696,6 +2072,8 @@ Panel {
 
                 Button {
                   id: doctorSetup
+                  // M4-T8: the GameStream path needs no Python provisioning.
+                  visible: root.transport === "chromecast"
                   text: root.provisioning ? "Setting up…" : "Set up"
                   iconText: "󰏗"
                   bordered: true
@@ -1854,7 +2232,7 @@ Panel {
         readonly property bool isDisabled: modelData.disabled === true
         readonly property bool isSelected:
           String(modelData.name || "") === canvas.selectedName
-        readonly property bool highlighted: isSelected || root.identifyActive
+        readonly property bool highlighted: isSelected || root.gsIdentifyActive
 
         x: Math.round(canvas.pxX(dragging ? dragX : modelData.x))
         y: Math.round(canvas.pxY(dragging ? dragY : modelData.y))
@@ -1911,6 +2289,10 @@ Panel {
 
         MouseArea {
           anchors.fill: parent
+          // The panel column lives in a ScrollView; when it overflows, the
+          // flickable would steal vertical drags and the card could only be
+          // moved sideways.
+          preventStealing: true
           cursorShape: card.isDisabled ? Qt.ArrowCursor : Qt.SizeAllCursor
           property real pressX: 0
           property real pressY: 0

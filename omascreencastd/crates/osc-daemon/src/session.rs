@@ -19,7 +19,9 @@
 //! permanently busy state (the output becomes an orphan for M6-T1 to reconcile,
 //! not a lock on the session slot).
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use gs_http::{LaunchOutcome, SessionController, SessionError};
 use gs_proto::ipc::{IpcEvent, phase};
@@ -27,6 +29,7 @@ use gs_proto::{StreamMode, dto::LaunchParams};
 
 use crate::ipc::IpcHub;
 use crate::output::{HyprlandOutput, OutputManager};
+use crate::state::{self, RecordedSession};
 
 /// The mode used when the client omits `mode=` or sends something unparseable.
 ///
@@ -38,6 +41,46 @@ pub const DEFAULT_MODE: StreamMode = StreamMode {
     fps: 60,
 };
 
+/// What to do with the virtual output when the client drops (M6-T2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DropPolicy {
+    /// Keep the output for the reconnect window so the client can resume.
+    #[default]
+    Keep,
+    /// Remove the output as soon as the drop is observed.
+    Remove,
+}
+
+impl DropPolicy {
+    /// The wire/panel spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Remove => "remove",
+        }
+    }
+
+    /// Parse the panel's spelling; anything else is not a policy.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "keep" => Some(Self::Keep),
+            "remove" => Some(Self::Remove),
+            _ => None,
+        }
+    }
+
+    /// How long the output survives a drop under this policy.
+    #[must_use]
+    pub fn grace(self, keep_grace: Duration) -> Duration {
+        match self {
+            Self::Keep => keep_grace,
+            Self::Remove => Duration::ZERO,
+        }
+    }
+}
+
 /// The one live stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSession {
@@ -46,6 +89,15 @@ pub struct ActiveSession {
     pub output: String,
     /// The committed mode, already clamped (D14).
     pub mode: StreamMode,
+    /// The `rikey` the client sent on `/launch`, which keys the control
+    /// channel's AES-GCM messages and, when the client asks for it, the audio
+    /// payloads. `None` when the client sent none.
+    pub rikey: Option<gs_rtsp::RtspKey>,
+    /// The `rikeyid` from `/launch`, the big-endian base of the per-packet
+    /// audio IV. `None` when the client sent none.
+    pub rikeyid: Option<u32>,
+    /// Whether RTSP `PLAY` started the media pipeline for this session.
+    pub played: bool,
 }
 
 /// Owns the single session slot and the output lifecycle.
@@ -54,22 +106,80 @@ pub struct SessionManager {
     outputs: Arc<dyn OutputManager>,
     hub: IpcHub,
     active: Mutex<Option<ActiveSession>>,
+    /// When the client dropped, for the bounded reconnect window (M6-T3).
+    disconnected_since: Mutex<Option<Instant>>,
+    /// Whether a drop keeps or removes the output (M6-T2).
+    drop_policy: Mutex<DropPolicy>,
+    /// Where the on-disk record lives; `None` in tests that do not persist.
+    state_path: Option<PathBuf>,
 }
 
 impl SessionManager {
     /// Build a manager over a real `hyprctl` boundary and an event hub.
     #[must_use]
     pub fn new(hub: IpcHub) -> Self {
-        Self::with_outputs(Arc::new(HyprlandOutput::new()), hub)
+        Self::with_state(
+            Arc::new(HyprlandOutput::new()),
+            hub,
+            state::state_path().ok(),
+        )
     }
 
     /// Build a manager with an explicit output boundary, for tests.
     #[must_use]
     pub fn with_outputs(outputs: Arc<dyn OutputManager>, hub: IpcHub) -> Self {
+        Self::with_state(outputs, hub, None)
+    }
+
+    /// Build a manager that persists to `state_path`, for reconciliation tests.
+    #[must_use]
+    pub fn with_state(
+        outputs: Arc<dyn OutputManager>,
+        hub: IpcHub,
+        state_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             outputs,
             hub,
             active: Mutex::new(None),
+            disconnected_since: Mutex::new(None),
+            drop_policy: Mutex::new(DropPolicy::Keep),
+            state_path,
+        }
+    }
+
+    /// Write the record after a slot change.
+    ///
+    /// `active` is the new session (or `None`), and `removed` names an output
+    /// whose removal succeeded and which should leave the owned list. A write
+    /// failure is logged, not fatal: streaming must not stop because a state
+    /// file is read-only, and the next successful write repairs the record.
+    fn persist(&self, active: Option<&ActiveSession>, removed: Option<&str>) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        let mut record = match state::load(path) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the session record; not overwriting it");
+                return;
+            }
+        };
+        record.active = active.map(|session| RecordedSession {
+            name: session.output.clone(),
+            mode: session.mode.to_wire(),
+            phase: String::from("casting"),
+        });
+        if let Some(session) = active
+            && !record.owned_outputs.contains(&session.output)
+        {
+            record.owned_outputs.push(session.output.clone());
+        }
+        if let Some(name) = removed {
+            record.owned_outputs.retain(|owned| owned != name);
+        }
+        if let Err(error) = state::save(path, &record) {
+            tracing::warn!(%error, "could not persist the session record");
         }
     }
 
@@ -77,6 +187,89 @@ impl SessionManager {
     #[must_use]
     pub fn active(&self) -> Option<ActiveSession> {
         self.lock().clone()
+    }
+
+    /// Record that RTSP `PLAY` started the media pipeline.
+    pub fn mark_played(&self) {
+        if let Some(active) = self.lock().as_mut() {
+            active.played = true;
+        }
+    }
+
+    /// Record that the client connection ended while a session is live.
+    ///
+    /// The session is kept (the TV may reconnect) but the clock starts: after
+    /// [`Self::reap`]'s grace window it is torn down with a terminal phase.
+    pub fn mark_disconnected(&self, now: Instant) {
+        let Some(active) = self.active() else {
+            return;
+        };
+        let mut marker = self
+            .disconnected_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if marker.is_some() {
+            return;
+        }
+        *marker = Some(now);
+        drop(marker);
+        self.hub.emit(&IpcEvent::session_phase(
+            &active.output,
+            phase::DISCONNECTED,
+            Some(String::from("client disconnected; waiting to reconnect")),
+        ));
+    }
+
+    /// A client came back: stop the reconnect countdown.
+    pub fn clear_disconnected(&self) {
+        *self
+            .disconnected_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Set what a client drop does to the output.
+    pub fn set_drop_policy(&self, policy: DropPolicy) {
+        *self
+            .drop_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// The current drop policy.
+    #[must_use]
+    pub fn drop_policy(&self) -> DropPolicy {
+        *self
+            .drop_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Tear the session down if the reconnect window has expired.
+    ///
+    /// Returns whether it did. This is the terminal state M6-T3 asks for: a
+    /// dropped client is never left with a `HEADLESS-*` output forever.
+    pub fn reap(&self, now: Instant, keep_grace: Duration) -> bool {
+        let grace = self.drop_policy().grace(keep_grace);
+        let expired = self
+            .disconnected_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|since| now.saturating_duration_since(since) >= grace);
+        if !expired {
+            return false;
+        }
+        let output = self.active().map(|active| active.output);
+        let _ = self.cancel();
+        self.clear_disconnected();
+        if let Some(output) = output {
+            self.hub.emit(&IpcEvent::session_phase(
+                &output,
+                phase::ERROR,
+                Some(String::from("reconnect window expired; output removed")),
+            ));
+        }
+        true
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<ActiveSession>> {
@@ -104,11 +297,24 @@ impl SessionController for SessionManager {
         let output = self.outputs.create_headless(mode).map_err(|error| {
             SessionError::Unavailable(format!("could not create the stream output: {error}"))
         })?;
-        *slot = Some(ActiveSession {
+        let active = ActiveSession {
             output: output.clone(),
             mode,
-        });
+            rikey: params
+                .rikey
+                .as_deref()
+                .and_then(|hex| gs_rtsp::RtspKey::from_hex(hex).ok()),
+            // Moonlight formats the IV's first four bytes as a signed
+            // decimal, so a key id above 0x7FFF_FFFF arrives negative. Cast
+            // (do not range-check) to recover the same bit pattern Sunshine
+            // reads with `(int)` and reinterprets as big-endian `uint32_t`.
+            rikeyid: params.rikeyid.map(|value| value as u32),
+            played: false,
+        };
+        *slot = Some(active.clone());
         drop(slot);
+        self.clear_disconnected();
+        self.persist(Some(&active), None);
         self.hub.emit(&IpcEvent::session_phase(
             &output,
             phase::CASTING,
@@ -124,6 +330,7 @@ impl SessionController for SessionManager {
         // A resume while a session is live is the same session: report what it
         // already committed to rather than creating a second output.
         if let Some(active) = self.active() {
+            self.clear_disconnected();
             return Ok(LaunchOutcome {
                 mode: active.mode,
                 session_url: String::new(),
@@ -134,10 +341,12 @@ impl SessionController for SessionManager {
 
     fn cancel(&self) -> Result<(), SessionError> {
         let active = self.lock().take();
+        self.clear_disconnected();
         let Some(active) = active else {
             return Ok(());
         };
         let removal = self.outputs.remove_output(&active.output);
+        self.persist(None, removal.is_ok().then_some(active.output.as_str()));
         self.hub.emit(&IpcEvent::session_phase(
             &active.output,
             phase::DISCONNECTED,
@@ -155,6 +364,27 @@ impl SessionController for SessionManager {
 
     fn is_streaming(&self) -> bool {
         self.active().is_some()
+    }
+
+    fn has_played(&self) -> bool {
+        self.active().is_some_and(|active| active.played)
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.disconnected_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn apply_drop_policy(&self, policy: &str) {
+        if let Some(policy) = DropPolicy::parse(policy) {
+            self.set_drop_policy(policy);
+        }
+    }
+
+    fn drop_policy_name(&self) -> &'static str {
+        self.drop_policy().as_str()
     }
 }
 
@@ -183,6 +413,10 @@ mod tests {
             self.removed.lock().unwrap().push(name.to_owned());
             Ok(())
         }
+
+        fn list_outputs(&self) -> Result<Vec<String>, crate::output::OutputError> {
+            Ok(Vec::new())
+        }
     }
 
     fn manager(fail: bool) -> (Arc<FakeOutputs>, SessionManager) {
@@ -200,7 +434,7 @@ mod tests {
     fn a_launch_creates_one_output_at_the_clamped_mode() {
         let (outputs, manager) = manager(false);
         let outcome = manager.launch(&params("3840x2160x120")).unwrap();
-        assert_eq!(outcome.mode.to_wire(), "1920x1080x60");
+        assert_eq!(outcome.mode.to_wire(), "3840x2160x30");
         assert_eq!(outputs.created.load(Ordering::SeqCst), 1);
         let active = manager.active().unwrap();
         assert_eq!(active.output, "HEADLESS-1");
@@ -250,6 +484,96 @@ mod tests {
         assert!(!manager.is_streaming());
         // The slot is free again.
         assert!(manager.launch(&params("1920x1080x60")).is_ok());
+    }
+
+    #[test]
+    fn launch_and_cancel_keep_the_record_in_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let outputs = Arc::new(FakeOutputs::default());
+        let manager = SessionManager::with_state(outputs, IpcHub::new(), Some(path.clone()));
+
+        manager.launch(&params("1920x1080x60")).unwrap();
+        let record = state::load(&path).unwrap();
+        assert_eq!(record.active.unwrap().name, "HEADLESS-1");
+        assert_eq!(record.owned_outputs, [String::from("HEADLESS-1")]);
+
+        manager.cancel().unwrap();
+        let record = state::load(&path).unwrap();
+        assert!(record.active.is_none());
+        assert!(record.owned_outputs.is_empty());
+    }
+
+    #[test]
+    fn a_disconnected_session_is_reaped_after_the_grace_window() {
+        let (outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        let now = Instant::now();
+        manager.mark_disconnected(now);
+        assert!(!manager.reap(now + Duration::from_secs(29), Duration::from_secs(30)));
+        assert!(manager.is_streaming());
+        assert!(manager.reap(now + Duration::from_secs(31), Duration::from_secs(30)));
+        assert!(!manager.is_streaming());
+        assert_eq!(
+            outputs.removed.lock().unwrap().as_slice(),
+            [String::from("HEADLESS-1")]
+        );
+    }
+
+    #[test]
+    fn the_remove_policy_reaps_immediately_and_keep_waits() {
+        let (outputs, remove_manager) = manager(false);
+        remove_manager.launch(&params("1920x1080x60")).unwrap();
+        let now = Instant::now();
+        remove_manager.set_drop_policy(DropPolicy::Remove);
+        remove_manager.mark_disconnected(now);
+        assert!(remove_manager.reap(now + Duration::from_millis(1), Duration::from_secs(30)));
+        assert!(!remove_manager.is_streaming());
+        assert_eq!(
+            outputs.removed.lock().unwrap().as_slice(),
+            [String::from("HEADLESS-1")]
+        );
+
+        let (_outputs, keep_manager) = manager(false);
+        keep_manager.launch(&params("1920x1080x60")).unwrap();
+        keep_manager.set_drop_policy(DropPolicy::Keep);
+        keep_manager.mark_disconnected(now);
+        assert!(!keep_manager.reap(now + Duration::from_secs(29), Duration::from_secs(30)));
+        assert!(keep_manager.is_streaming());
+    }
+
+    #[test]
+    fn the_drop_policy_parses_only_known_values() {
+        assert_eq!(DropPolicy::parse("keep"), Some(DropPolicy::Keep));
+        assert_eq!(DropPolicy::parse("remove"), Some(DropPolicy::Remove));
+        assert_eq!(DropPolicy::parse("sometimes"), None);
+        assert_eq!(DropPolicy::default(), DropPolicy::Keep);
+    }
+
+    #[test]
+    fn a_resume_clears_the_reconnect_window() {
+        let (_outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        let now = Instant::now();
+        manager.mark_disconnected(now);
+        manager.resume(&params("1920x1080x60")).unwrap();
+        assert!(!manager.reap(now + Duration::from_secs(60), Duration::from_secs(30)));
+        assert!(manager.is_streaming());
+    }
+
+    #[test]
+    fn reaping_without_a_disconnect_is_a_no_op() {
+        let (_outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        assert!(!manager.reap(Instant::now(), Duration::from_secs(0)));
+        assert!(manager.is_streaming());
+    }
+
+    #[test]
+    fn marking_disconnected_without_a_session_is_a_no_op() {
+        let (_outputs, manager) = manager(false);
+        manager.mark_disconnected(Instant::now());
+        assert!(!manager.reap(Instant::now(), Duration::from_secs(0)));
     }
 
     #[test]

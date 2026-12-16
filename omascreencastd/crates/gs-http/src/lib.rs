@@ -5,9 +5,10 @@
 //!
 //! A real Sunshine host answers discovery on **plaintext** port 47989 and
 //! requires a trusted client certificate on **every** route of HTTPS port 47984.
-//! This crate mirrors that: [`DiscoveryServer`] answers only `/serverinfo` and
-//! returns a `404` envelope for everything else, while [`HttpServer`] carries
-//! the pairing and session routes behind the trust store.
+//! This crate mirrors that split: [`DiscoveryServer`] serves `/serverinfo` and
+//! the routes that do not need trust (including the pairing phases) but never a
+//! session route, while [`HttpServer`] carries the full route table behind the
+//! trust store.
 //!
 //! # Wire format, as captured
 //!

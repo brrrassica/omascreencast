@@ -1,22 +1,48 @@
 //! Capture backends behind one trait.
 //!
-//! **Scaffold only.** The trait lands in M3-T1, the `wlr-screencopy` dmabuf
-//! backend in M3-T2, the shm backend in M3-T3, the test-pattern backend in
-//! M2-T7, and the `wf-recorder` stopgap is removed by M3-T11 (D18).
+//! The trait is the backend boundary (M3-T1): a backend stamps frames at
+//! capture, never queues, and exposes the latest frame's bytes for the encoder
+//! to consume. The `wlr-screencopy` shared-memory backend is M3-T3 and is
+//! shippable in 0.2.0 (D18); the dmabuf backend (M3-T2) only pays off with the
+//! in-process encoder that D4 defers, so it is not required for 0.2.0.
 //!
-//! The contract is declared now, and deliberately, because it encodes the
-//! non-negotiable pipeline rule from `plans/towards-0.2.0.md` §2.4: frames are
-//! **stamped at capture** and **dropped at capture**, never queued.
+//! The contract encodes the non-negotiable pipeline rule from
+//! `plans/towards-0.2.0.md` §2.4: frames are **stamped at capture** and
+//! **dropped at capture**, never queued.
 
 #![deny(missing_docs)]
 
 pub mod test_pattern;
+pub mod wayland_dmabuf;
+pub mod wayland_shm;
 
 pub use test_pattern::{TestPattern, TestPatternError};
+pub use wayland_dmabuf::{DmabufFrame, WaylandDmabuf, WaylandDmabufError};
+pub use wayland_shm::{WaylandShm, WaylandShmError};
 
 use std::time::Duration;
 
-/// A captured frame's metadata; the pixel payload lives in the backend.
+/// Pixel layout of a captured frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameFormat {
+    /// 32-bit BGRA (Wayland `argb8888` on little-endian).
+    Bgra,
+    /// 32-bit BGRX (Wayland `xrgb8888` on little-endian).
+    Bgrx,
+    /// A format this build does not know, kept as the compositor's code.
+    Other(u32),
+}
+
+impl FrameFormat {
+    /// Bytes per pixel; every accepted format is 32-bit.
+    #[must_use]
+    pub fn bytes_per_pixel(self) -> usize {
+        4
+    }
+}
+
+/// A captured frame's metadata; the pixel payload is the backend's latest
+/// buffer, read with [`Capture::frame_data`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameMeta {
     /// Monotonic capture timestamp. Never a send timestamp.
@@ -25,6 +51,10 @@ pub struct FrameMeta {
     pub width: u32,
     /// Frame height in pixels.
     pub height: u32,
+    /// Bytes per row, including padding.
+    pub stride: usize,
+    /// Pixel layout.
+    pub format: FrameFormat,
 }
 
 /// A capture backend.
@@ -54,6 +84,11 @@ pub trait Capture: Send {
     ///
     /// Returns a backend-specific failure when the capture stream breaks.
     fn next_frame(&mut self) -> Result<Option<FrameMeta>, Self::Error>;
+
+    /// The pixel bytes of the most recent frame.
+    ///
+    /// Valid until the next [`Capture::next_frame`] call.
+    fn frame_data(&self) -> &[u8];
 
     /// Stop capturing and release compositor resources.
     ///

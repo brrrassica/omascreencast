@@ -191,7 +191,12 @@ fn accept_loop(listener: &UnixListener, handler: &CommandHandler, shutdown: &Ato
     }
 }
 
-/// Read one command, reply once, close.
+/// Serve commands on one connection until the peer closes it.
+///
+/// A client may send several commands over one connection (the shell panel
+/// keeps a single socket open), so closing after the first reply makes every
+/// later command fail with `PeerClosedError`. Each line is still one command
+/// and one reply.
 fn serve_connection(stream: UnixStream, handler: &CommandHandler) {
     let _ = stream.set_read_timeout(Some(COMMAND_TIMEOUT));
     let _ = stream.set_write_timeout(Some(COMMAND_TIMEOUT));
@@ -199,31 +204,46 @@ fn serve_connection(stream: UnixStream, handler: &CommandHandler) {
         return;
     };
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let reply = match reader
-        .by_ref()
-        .take(MAX_COMMAND_LINE as u64 + 1)
-        .read_line(&mut line)
-    {
-        Ok(0) => return,
-        Ok(count) if count > MAX_COMMAND_LINE => CommandReply::Error {
-            detail: String::from("command line too long"),
-        },
-        Ok(_) => match serde_json::from_str::<IpcCommand>(&line) {
-            Ok(command) => handler(command),
-            Err(error) => CommandReply::Error {
-                detail: format!("could not parse command: {error}"),
-            },
-        },
-        Err(error) => CommandReply::Error {
-            detail: format!("could not read command: {error}"),
-        },
-    };
+    loop {
+        let mut line = String::new();
+        let (reply, keep_open) = match reader
+            .by_ref()
+            .take(MAX_COMMAND_LINE as u64 + 1)
+            .read_line(&mut line)
+        {
+            Ok(0) => return,
+            Ok(count) if count > MAX_COMMAND_LINE => (
+                CommandReply::Error {
+                    detail: String::from("command line too long"),
+                },
+                false,
+            ),
+            Ok(_) => (
+                match serde_json::from_str::<IpcCommand>(&line) {
+                    Ok(command) => handler(command),
+                    Err(error) => CommandReply::Error {
+                        detail: format!("could not parse command: {error}"),
+                    },
+                },
+                true,
+            ),
+            Err(error) => (
+                CommandReply::Error {
+                    detail: format!("could not read command: {error}"),
+                },
+                false,
+            ),
+        };
 
-    if let Ok(mut bytes) = serde_json::to_vec(&reply) {
-        bytes.push(b'\n');
-        let _ = writer.write_all(&bytes);
-        let _ = writer.flush();
+        if let Ok(mut bytes) = serde_json::to_vec(&reply) {
+            bytes.push(b'\n');
+            if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                return;
+            }
+        }
+        if !keep_open {
+            return;
+        }
     }
 }
 
@@ -310,6 +330,34 @@ mod tests {
             reply,
             CommandReply::PairingList { pending } if pending.len() == 1
         ));
+    }
+
+    #[test]
+    fn one_connection_serves_several_commands() {
+        // The shell panel keeps a single control socket open and sends one
+        // command per action; closing after the first reply broke every
+        // subsequent Approve/Decline with PeerClosedError.
+        let handler: CommandHandler = Arc::new(|_command| CommandReply::Ack {
+            ok: true,
+            detail: None,
+        });
+        let (_dir, _server, path) = temp_server(handler);
+        let mut stream = loop {
+            match UnixStream::connect(&path) {
+                Ok(stream) => break stream,
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        stream
+            .write_all(b"{\"command\":\"pairing_list\"}\n{\"command\":\"status\"}\n")
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        for _ in 0..2 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let reply: CommandReply = serde_json::from_str(&line).unwrap();
+            assert!(matches!(reply, CommandReply::Ack { ok: true, .. }));
+        }
     }
 
     #[test]

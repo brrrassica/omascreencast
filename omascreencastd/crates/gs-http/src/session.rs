@@ -67,6 +67,30 @@ pub trait SessionController: std::fmt::Debug + Send + Sync {
 
     /// Whether a session is currently active.
     fn is_streaming(&self) -> bool;
+
+    /// Apply the client-drop policy (`"keep"` or `"remove"`).
+    ///
+    /// The default does nothing, so a protocol-only implementation needs no
+    /// change; the daemon's session manager overrides it.
+    fn apply_drop_policy(&self, _policy: &str) {}
+
+    /// The current client-drop policy, for status reporting.
+    fn drop_policy_name(&self) -> &'static str {
+        "keep"
+    }
+
+    /// Whether the active session has reached RTSP `PLAY`.
+    ///
+    /// A launch that never played is not a stream yet, so a retrying client
+    /// may replace it instead of being told the host is busy forever.
+    fn has_played(&self) -> bool {
+        false
+    }
+
+    /// Whether the client connection of the active session is gone.
+    fn is_disconnected(&self) -> bool {
+        false
+    }
 }
 
 /// A [`SessionController`] that refuses to launch anything.

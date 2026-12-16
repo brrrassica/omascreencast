@@ -133,7 +133,9 @@ class BootstrapTest(unittest.TestCase):
                     mock.patch.object(bootstrap, "_venv_has_modules",
                                       side_effect=lambda _p, modules=None: True), \
                     mock.patch.object(bootstrap, "_capture_backend",
-                                      return_value="wf-recorder"):
+                                      return_value="wf-recorder"), \
+                    mock.patch.object(bootstrap, "_which",
+                                      return_value="/usr/bin/tool"):
                 report = bootstrap.doctor()
         self.assertEqual(report["python"], str(venv / "bin" / "python"))
         self.assertTrue(report["remoteOk"])

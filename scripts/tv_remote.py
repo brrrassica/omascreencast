@@ -110,14 +110,39 @@ async def _pair_flow(protocol, remote, read_code) -> int:
     Retries on a wrong code (the TV keeps its prompt up) and re-prompts when
     the TV drops the pairing session mid-flight.
     """
+    # Pairing negotiates over TLS with our client certificate, so it must
+    # exist before the first connection; androidtvremote2 does not create it
+    # for us and would crash with a raw traceback on a fresh install.
+    generate_cert = getattr(remote, "async_generate_cert_if_missing", None)
+    if generate_cert is not None:
+        try:
+            await generate_cert()
+        except OSError as exc:
+            emit({"type": "error", "reason": "unreachable",
+                  "detail": f"cannot create client certificate for "
+                            f"{remote.host}: {exc}"})
+            return 1
     try:
         name, _ = await remote.async_get_name_and_mac()
     except Exception:  # noqa: BLE001 - display name is best-effort
         name = ""
     emit({"type": "pairing_started", "host": remote.host, "name": name})
+    cannot_connect = getattr(protocol, "CannotConnect", ())
     for attempt in range(PAIRING_ATTEMPTS):
-        await remote.async_start_pairing()
-        code = await read_code()
+        try:
+            await remote.async_start_pairing()
+        except (*cannot_connect, OSError) as exc:
+            emit({"type": "error", "reason": "unreachable",
+                  "detail": f"cannot start pairing with {remote.host}: {exc}"})
+            return 1
+        try:
+            code = await asyncio.wait_for(
+                read_code(), timeout=PAIRING_CODE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            emit({"type": "error", "reason": "timeout",
+                  "detail": f"no pairing code within "
+                            f"{PAIRING_CODE_TIMEOUT_SECONDS:g}s; run pair again"})
+            return 1
         if code is None:
             emit({"type": "error", "reason": "timeout",
                   "detail": "no pairing code entered; run pair again"})

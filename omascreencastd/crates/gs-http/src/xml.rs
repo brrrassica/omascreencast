@@ -29,27 +29,43 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// Returns [`XmlError::Malformed`] for an odd length or a non-hex character.
 pub fn hex_decode(value: &str) -> Result<Vec<u8>, XmlError> {
     let value = value.trim();
-    if value.len() % 2 != 0 {
+    let bytes = value.as_bytes();
+    if bytes.len() % 2 != 0 {
         return Err(XmlError::Malformed);
     }
-    (0..value.len())
+    (0..bytes.len())
         .step_by(2)
         .map(|index| {
-            u8::from_str_radix(&value[index..index + 2], 16).map_err(|_| XmlError::Malformed)
+            // A slice boundary can land inside a multi-byte UTF-8 character,
+            // which would panic on `&str`; work on bytes and reject any pair
+            // that is not two ASCII characters.
+            let pair =
+                std::str::from_utf8(&bytes[index..index + 2]).map_err(|_| XmlError::Malformed)?;
+            u8::from_str_radix(pair, 16).map_err(|_| XmlError::Malformed)
         })
         .collect()
 }
 
 /// The host's certificate, served to an unpaired client.
+///
+/// The shape matches Sunshine and what Moonlight parses: `paired` is `1`, the
+/// certificate is hex-encoded PEM in `plaincert`, and the status is an
+/// attribute on the root element. A PEM string in a `<cert>` element makes
+/// Moonlight abort the pairing flow.
 #[must_use]
 pub fn server_certificate(pem: &str) -> Element {
-    Element::new(ROOT).child(Element::with_text("cert", pem))
+    Element::new(ROOT)
+        .attr("status_code", "200")
+        .child(Element::with_text("paired", "1"))
+        .child(Element::with_text("plaincert", hex_encode(pem.as_bytes())))
 }
 
 /// The result of a pairing phase that carries no further data.
 #[must_use]
 pub fn status(ok: bool) -> Element {
-    Element::new(ROOT).child(Element::with_text("paired", if ok { "1" } else { "0" }))
+    Element::new(ROOT)
+        .attr("status_code", "200")
+        .child(Element::with_text("paired", if ok { "1" } else { "0" }))
 }
 
 /// The client's challenge, if the client sent one in `client-challenge`.
@@ -84,6 +100,7 @@ pub fn challengeresponse(challenge: &[u8], proof: &[u8]) -> Element {
     let mut bytes = challenge.to_vec();
     bytes.extend_from_slice(proof);
     Element::new(ROOT)
+        .attr("status_code", "200")
         .child(Element::with_text("paired", "1"))
         .child(Element::with_text("challengeresponse", hex_encode(&bytes)))
 }
@@ -92,6 +109,7 @@ pub fn challengeresponse(challenge: &[u8], proof: &[u8]) -> Element {
 #[must_use]
 pub fn pairingsecret(secret: &[u8]) -> Element {
     Element::new(ROOT)
+        .attr("status_code", "200")
         .child(Element::with_text("paired", "1"))
         .child(Element::with_text("pairingsecret", hex_encode(secret)))
 }
@@ -140,16 +158,28 @@ mod tests {
         assert_eq!(hex_decode("abc"), Err(XmlError::Malformed));
         assert_eq!(hex_decode("zz"), Err(XmlError::Malformed));
         assert_eq!(hex_decode(""), Ok(Vec::new()));
+        // Even byte length with a multi-byte character must be rejected, not
+        // panic on a slice boundary inside the character.
+        assert_eq!(hex_decode("\u{1F600}"), Err(XmlError::Malformed));
+        assert_eq!(hex_decode("0\u{1F600}"), Err(XmlError::Malformed));
     }
 
     #[test]
-    fn server_certificate_carries_the_pem() {
+    fn server_certificate_carries_the_pem_hex_encoded() {
         let document = server_certificate("-----BEGIN CERTIFICATE-----\nMIIB\n");
         let xml = document.to_xml().unwrap();
         let parsed = Element::parse(&xml).unwrap();
-        assert!(
+        assert_eq!(
             parsed
-                .child_text("cert")
+                .attributes
+                .first()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(("status_code", "200"))
+        );
+        assert_eq!(parsed.child_text("paired"), Some("1"));
+        let pem = hex_decode(parsed.child_text("plaincert").unwrap()).unwrap();
+        assert!(
+            String::from_utf8(pem)
                 .unwrap()
                 .contains("BEGIN CERTIFICATE")
         );
@@ -208,11 +238,11 @@ mod tests {
     fn status_reports_paired_as_a_flag() {
         assert_eq!(
             status(true).to_xml().unwrap(),
-            "<root><paired>1</paired></root>"
+            "<root status_code=\"200\"><paired>1</paired></root>"
         );
         assert_eq!(
             status(false).to_xml().unwrap(),
-            "<root><paired>0</paired></root>"
+            "<root status_code=\"200\"><paired>0</paired></root>"
         );
     }
 }
