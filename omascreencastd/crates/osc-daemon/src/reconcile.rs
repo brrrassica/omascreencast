@@ -105,7 +105,11 @@ pub fn reconcile(
     // Anything headless that is neither active nor owned is somebody else's.
     report.orphans = monitors
         .iter()
-        .filter(|name| name.starts_with(HEADLESS_PREFIX) && !owned.contains(*name))
+        .filter(|name| {
+            name.starts_with(HEADLESS_PREFIX)
+                && !owned.contains(*name)
+                && !report.removed.contains(*name)
+        })
         .cloned()
         .collect();
 
@@ -220,6 +224,8 @@ mod tests {
         );
         let report = reconcile(&outputs, &path).unwrap();
         assert_eq!(report.removed, [String::from("HEADLESS-3")]);
+        // A removed output is not also reported as a foreign orphan.
+        assert!(report.orphans.is_empty());
         assert!(state::load(&path).unwrap().owned_outputs.is_empty());
     }
 

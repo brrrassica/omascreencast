@@ -15,8 +15,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedSession {
     /// The `HEADLESS-*` output name.
+    ///
+    /// The v0.1.x Python recorder wrote this as `output`; accepting both lets
+    /// reconciliation clean up a record left by an older install instead of
+    /// skipping it as unparseable.
+    #[serde(alias = "output")]
     pub name: String,
-    /// The committed mode, `WIDTHxHEIGHTxFPS`.
+    /// The committed mode, `WIDTHxHEIGHTxFPS`. Older records did not keep it.
+    #[serde(default)]
     pub mode: String,
     /// The last phase the daemon reported.
     #[serde(default)]
@@ -111,6 +117,21 @@ mod tests {
                 .unwrap()
                 .contains("ownedOutputs")
         );
+    }
+
+    #[test]
+    fn a_legacy_record_with_output_and_no_mode_is_still_readable() {
+        let json = r#"{
+            "active": {"pid": 81381, "output": "HEADLESS-1", "phase": "starting",
+                       "updatedAt": "2026-12-16T12:26:39Z"},
+            "ownedOutputs": [],
+            "version": 1
+        }"#;
+        let record: SessionRecord = serde_json::from_str(json).unwrap();
+        let active = record.active.expect("legacy active session");
+        // `output` is adopted as the name so reconciliation removes it.
+        assert_eq!(active.name, "HEADLESS-1");
+        assert!(active.mode.is_empty());
     }
 
     #[test]
