@@ -146,9 +146,13 @@ fn find_start_code(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
     })
 }
 
-/// Whether an Annex-B access unit contains an IDR slice (type 5).
+/// Whether an Annex-B access unit contains a keyframe slice.
+///
+/// H.264 keyframes carry an IDR slice (type 5); HEVC ones carry an IRAP slice
+/// (types 16-21, including IDR_W_RADL and CRA), which always accompany the
+/// VPS/SPS/PPS the client needs to start decoding.
 #[must_use]
-pub fn contains_idr(access_unit: &[u8]) -> bool {
+pub fn contains_idr(access_unit: &[u8], codec: crate::Codec) -> bool {
     let mut index = 0;
     while index + 3 < access_unit.len() {
         let four = access_unit[index..].starts_with(&[0, 0, 0, 1]);
@@ -160,10 +164,15 @@ pub fn contains_idr(access_unit: &[u8]) -> bool {
         } else {
             None
         };
-        if let Some(header) = header
-            && header & 0x1F == 5
-        {
-            return true;
+        if let Some(header) = header {
+            let keyframe = match codec {
+                crate::Codec::H264 => header & 0x1F == 5,
+                // HEVC packs the 6-bit type into the top of the first byte.
+                crate::Codec::Hevc => (16..=21).contains(&((header >> 1) & 0x3F)),
+            };
+            if keyframe {
+                return true;
+            }
         }
         index += 1;
     }
@@ -242,7 +251,7 @@ mod tests {
                 0, 0, 0, 1, 0x67, 0x01, 0, 0, 0, 1, 0x68, 0x02, 0, 0, 0, 1, 0x65, 0x03
             ]
         );
-        assert!(contains_idr(&au));
+        assert!(contains_idr(&au, crate::Codec::H264));
     }
 
     #[test]
@@ -255,9 +264,25 @@ mod tests {
 
     #[test]
     fn a_p_slice_is_not_a_keyframe() {
-        assert!(!contains_idr(&[0, 0, 0, 1, 0x41, 0x9A]));
+        assert!(!contains_idr(&[0, 0, 0, 1, 0x41, 0x9A], crate::Codec::H264));
         assert!(!is_vcl(Some(&0x06)));
         assert!(is_vcl(Some(&0x41)));
+    }
+
+    #[test]
+    fn an_hevc_irap_slice_is_a_keyframe() {
+        // VPS (32), SPS (33), PPS (34) and an IDR_W_RADL (19) slice.
+        let au = [
+            0, 0, 0, 1, 32 << 1, 0x01, // VPS
+            0, 0, 0, 1, 33 << 1, 0x01, // SPS
+            0, 0, 0, 1, 34 << 1, 0x01, // PPS
+            0, 0, 0, 1, 19 << 1, 0xAF, // IDR_W_RADL
+        ];
+        assert!(contains_idr(&au, crate::Codec::Hevc));
+        // The same bytes contain no H.264 IDR slice.
+        assert!(!contains_idr(&au, crate::Codec::H264));
+        // A trailing picture (type 1) is not a keyframe.
+        assert!(!contains_idr(&[0, 0, 0, 1, 1 << 1, 0xAF], crate::Codec::Hevc));
     }
 
     #[test]
@@ -285,8 +310,8 @@ mod tests {
                 0x65, 0x88
             ]
         );
-        assert!(contains_idr(&stripped));
-        assert!(!contains_idr(&au[..6]));
+        assert!(contains_idr(&stripped, crate::Codec::H264));
+        assert!(!contains_idr(&au[..6], crate::Codec::H264));
     }
 
     #[test]

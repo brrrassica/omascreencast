@@ -5,7 +5,7 @@ GameStream used and that [Sunshine](https://github.com/LizardByte/Sunshine)
 implements on the host side and [Moonlight](https://moonlight-stream.org/)
 implements on the client side. `omascreencastd` speaks the subset a Moonlight
 client needs to discover a host, pair, launch a session, negotiate RTSP, and
-receive H.264 video and Opus audio.
+receive H.264 or HEVC video and Opus audio.
 
 This document describes that subset, the ports it uses, and what is
 **verified** versus **provisional**. The daemon is a clean-room implementation:
@@ -27,7 +27,7 @@ see [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
 | Control HTTPS | TCP | 47984 | host | TLS control API: pairing, launch, resume, cancel, unpair. |
 | RTSP | TCP | 48010 | host | `DESCRIBE`/`SETUP`/`PLAY`/`ANNOUNCE`/`TEARDOWN` for the session. |
 | Control channel | UDP | 47999 | host | Opcode channel for liveness, loss stats, keyframe requests, termination. |
-| Video RTP | UDP | client-chosen (Moonlight typically 47998) | client asks, host sends | H.264 access units. |
+| Video RTP | UDP | client-chosen (Moonlight typically 47998) | client asks, host sends | H.264 or HEVC access units. |
 | Audio RTP | UDP | client-chosen (Moonlight typically 48000) | client asks, host sends | Opus frames. |
 
 The video and audio ports are the **client's**: Moonlight sends
@@ -47,7 +47,7 @@ Moonlight                                   omascreencastd
    |     /clientpairingsecret ------------------> | PIN approved in the panel
    | GET /launch -------------------------------> | create HEADLESS-*, clamp mode
    | <---------------- Gamesession, SessionUrl0 | rtsp://<host>:48010
-   | RTSP DESCRIBE -----------------------------> | SDP (H.264 + Opus)
+   | RTSP DESCRIBE -----------------------------> | SDP (video + Opus, HEVC marker)
    | RTSP SETUP streamid=0 / streamid=1 --------> | bind UDP media sockets
    | RTSP PLAY ---------------------------------> | capture + encode + RTP
    | <----------------------- RTP video/audio --- |
@@ -148,7 +148,7 @@ launch button:
 | `ExternalPort` | Plaintext HTTP port for a remote client (Sunshine extension). It is the HTTP discovery port, **not** `HttpsPort`. | `47989` |
 | `mac` | Host MAC address. | Machine MAC. |
 | `LocalIP` | LAN address the client should use. | Default-route address. |
-| `ServerCodecModeSupport` | Codec capability bitmask. | `1` (H.264 only). |
+| `ServerCodecModeSupport` | Codec capability bitmask. | `257` (H.264 + HEVC Main 8-bit). |
 | `PairStatus` | `0` with no paired clients, `1` once at least one is paired. | Live trust-store state. |
 | `currentgame` | Running app id, `0` when idle. | `0` (not yet updated during a stream). |
 | `state` | Host state string. | `SUNSHINE_SERVER_FREE`. |
@@ -233,7 +233,8 @@ Session: 1
 
 ### SDP
 
-`DESCRIBE` advertises H.264 video as `streamid=0` and Opus audio as
+`DESCRIBE` advertises video as `streamid=0` (Moonlight picks H.264 or HEVC from
+the `sprop-parameter-sets=AAAAAU` marker and its own decoder support) and Opus audio as
 `streamid=1`:
 
 ```text
@@ -275,9 +276,10 @@ on `rtspenc` will not complete a session yet (M6-T10).
   memory backend is what the current pipeline feeds to the encoder. A
   DMA-BUF/GBM backend exists behind the same trait, but the ffmpeg child
   encoder consumes shared memory; zero-copy needs the in-process encoder.
-- Video is H.264 4:2:0 8-bit SDR through VAAPI (`/dev/dri/renderD128` on the
-  development machine), CBR low-latency at 25 Mbps with a one-second GOP. HEVC,
-  AV1, HDR, and 10-bit are not advertised in 0.2.0.
+- Video is H.264 High or HEVC Main 4:2:0 8-bit SDR through VAAPI
+  (`/dev/dri/renderD128` on the development machine), CBR low-latency at
+  25 Mbps with a one-second GOP. The client picks the codec; H.264 is the
+  fallback. AV1, HDR, and 10-bit are not advertised in 0.2.0.
 - Audio is the default sink's monitor, encoded to Opus by ffmpeg. The local
   sink is muted while streaming and restored afterwards. A/V sync has not been
   verified with a client.
@@ -285,10 +287,11 @@ on `rtspenc` will not complete a session yet (M6-T10).
 ### RTP packetisation
 
 Every media packet has a standard RFC 3550 RTP header (version 2, payload type
-96 for H.264, 97 for Opus, negotiated SSRC, sequence number, timestamp).
+96 for video (H.264 or HEVC), 97 for Opus, negotiated SSRC, sequence number,
+ timestamp).
 
 Video packets add an **8-byte GameStream payload header** between the RTP
-header and the H.264 bytes:
+header and the access-unit bytes:
 
 ```text
 0                   1                   2                   3
@@ -378,13 +381,13 @@ Only one client streams at a time.
 | HTTPS control routes | yes | no | `/applist`, `/launch` shapes provisional. |
 | Pairing state machine | yes | no | Byte-level crypto provisional. |
 | RTSP negotiation | yes | no | Exercised by unit and live tests. |
-| H.264 RTP video | yes | no | GameStream header layout provisional. |
+| H.264/HEVC RTP video | yes | no | GameStream header layout provisional. |
 | Opus RTP audio | yes | no | A/V sync unverified. |
 | Control channel | yes | no | Opcode values provisional. |
 | Encrypted RTSP | framing only | no | Not honoured by the listener. |
 | FEC / retransmission | no | — | Not part of 0.2.0. |
 | Client input | no | — | Discarded by design (D8). |
-| HDR / HEVC / AV1 / 10-bit | no | — | H.264 4:2:0 8-bit SDR only (D14). |
+| HDR / AV1 / 10-bit | no | — | H.264 High and HEVC Main, 4:2:0 8-bit SDR (D14). |
 
 Progress against these items is tracked in
 [`plans/towards-0.2.0.md`](../plans/towards-0.2.0.md), and user-visible changes

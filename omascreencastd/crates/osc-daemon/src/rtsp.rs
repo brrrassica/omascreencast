@@ -117,6 +117,8 @@ struct Pipeline {
     stop: Arc<AtomicBool>,
     /// RTP packet ceiling the client asked for on SETUP.
     mtu: usize,
+    /// Codec the client negotiated; HEVC when it asked for it.
+    codec: gs_encode::Codec,
     /// CLOCK_MONOTONIC at PLAY, shared with the audio thread so both RTP
     /// timelines have the same origin.
     session_start: Duration,
@@ -460,6 +462,8 @@ struct Connection {
     control_port: u16,
     /// RTP packet ceiling, lowered to what the client asked for on SETUP.
     video_mtu: usize,
+    /// Codec the client negotiated in ANNOUNCE.
+    video_codec: gs_encode::Codec,
     stop_capture: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
 }
@@ -478,6 +482,7 @@ impl Connection {
             bind: Ipv4Addr::UNSPECIFIED,
             control_port: gs_proto::DEFAULT_CONTROL_PORT,
             video_mtu: RTP_MTU,
+            video_codec: gs_encode::Codec::H264,
             stop_capture: Arc::new(AtomicBool::new(false)),
             capture_thread: None,
         }
@@ -494,6 +499,7 @@ impl Connection {
         self.client_video_addr = None;
         self.client_audio_addr = None;
         self.video_mtu = RTP_MTU;
+        self.video_codec = gs_encode::Codec::H264;
     }
 
     fn stop_capture(&mut self) {
@@ -616,6 +622,16 @@ fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Re
                     packet_size = size,
                     using = connection.video_mtu,
                     "client packet size (ANNOUNCE)"
+                );
+            }
+            // Moonlight announces the codec it picked from the SDP: 0 H.264,
+            // 1 HEVC. Anything else falls back to H.264.
+            if let Some(format) = parse_bit_stream_format(&request.body) {
+                connection.video_codec = gs_encode::Codec::from_bit_stream_format(format);
+                tracing::debug!(
+                    bit_stream_format = format,
+                    codec = ?connection.video_codec,
+                    "client video codec (ANNOUNCE)"
                 );
             }
             with_cseq(Response::ok())
@@ -793,6 +809,7 @@ fn play_with(
             client: video_client,
             stop: Arc::clone(&stop),
             mtu: connection.video_mtu,
+            codec: connection.video_codec,
             session_start,
         };
         match spawn(pipeline) {
@@ -952,6 +969,7 @@ fn encode_loop(pipeline: Pipeline, receiver: std::sync::mpsc::Receiver<CapturedF
         gop_frames: u16::try_from(pipeline.fps).unwrap_or(60),
         vaapi_device: default_vaapi_device(),
         pixel_format,
+        codec: pipeline.codec,
         preset: gs_encode::QualityPreset::LowLatency,
     };
     let mut encoder = FfmpegChild::new();
@@ -1105,7 +1123,7 @@ impl EncoderOutput<'_> {
                 "non-monotonic RTP timestamp"
             );
         }
-        let keyframe = contains_idr(nal);
+        let keyframe = contains_idr(nal, self.pipeline.codec);
         let max_payload = self.packetizer.max_payload().max(1);
         let total_payload = nal.len() + gs_stream::rtp::VIDEO_FRAME_HEADER_LEN;
         let last_payload_len = (total_payload - 1) % max_payload + 1;
@@ -1435,6 +1453,19 @@ fn parse_packet_size(body: &[u8]) -> Option<usize> {
     None
 }
 
+/// The client's `x-nv-vqos[0].bitStreamFormat` from the ANNOUNCE SDP, if sent.
+fn parse_bit_stream_format(body: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(body).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("a=").unwrap_or(line);
+        if let Some(value) = line.strip_prefix("x-nv-vqos[0].bitStreamFormat:") {
+            return value.trim().parse().ok();
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1608,6 +1639,7 @@ mod tests {
             client: Arc::new(Mutex::new(None)),
             stop,
             mtu: RTP_MTU,
+            codec: gs_encode::Codec::H264,
             session_start: Duration::ZERO,
         });
         match events.try_recv().unwrap() {
@@ -1717,12 +1749,41 @@ mod tests {
         let (sessions, mut connection) = connection();
         sessions.launch(&params()).unwrap();
         let mut request = gs_rtsp::Request::new(Method::Announce, "rtsp://host");
-        request.body = b"v=0\r\na=x-nv-video[0].packetSize:1392\r\n".to_vec();
+        request.body =
+            b"v=0\r\na=x-nv-video[0].packetSize:1392\r\na=x-nv-vqos[0].bitStreamFormat:1\r\n"
+                .to_vec();
         assert_eq!(handle_request(&mut connection, &request).status, 200);
         // 1392 is within the client's buffer but the packetiser ceiling keeps
         // the RTP packet inside the path MTU.
         assert_eq!(connection.video_mtu, RTP_MTU);
         const { assert!(RTP_MTU + UDP_IP_HEADER_LEN <= PATH_MTU) };
+        // The client picked HEVC, so the encoder must produce it.
+        assert_eq!(connection.video_codec, gs_encode::Codec::Hevc);
+    }
+
+    #[test]
+    fn bit_stream_format_selects_the_codec() {
+        assert_eq!(
+            parse_bit_stream_format(b"a=x-nv-vqos[0].bitStreamFormat:0"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_bit_stream_format(b"x-nv-vqos[0].bitStreamFormat:1\r\n"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_bit_stream_format(b"a=x-nv-video[0].packetSize:1392"),
+            None
+        );
+        assert_eq!(
+            gs_encode::Codec::from_bit_stream_format(1),
+            gs_encode::Codec::Hevc
+        );
+        // AV1 (2) was never advertised; H.264 is the fallback.
+        assert_eq!(
+            gs_encode::Codec::from_bit_stream_format(2),
+            gs_encode::Codec::H264
+        );
     }
 
     #[test]

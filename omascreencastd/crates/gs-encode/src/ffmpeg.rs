@@ -117,9 +117,9 @@ impl FfmpegChild {
             // what swscale produced for HD content, so the SPS VUI is right.
             "hwupload,scale_vaapi=format=nv12:out_color_matrix=bt709:out_range=tv".into(),
             "-c:v".into(),
-            "h264_vaapi".into(),
+            config.codec.encoder().into(),
             "-profile:v".into(),
-            "high".into(),
+            config.codec.profile().into(),
             "-rc_mode".into(),
             config.preset.rc_mode().into(),
             "-b:v".into(),
@@ -139,7 +139,7 @@ impl FfmpegChild {
             "-flags".into(),
             "+low_delay".into(),
             "-f".into(),
-            "h264".into(),
+            config.codec.muxer().into(),
             "pipe:1".into(),
         ]
     }
@@ -297,6 +297,7 @@ mod tests {
             gop_frames: 60,
             vaapi_device: default_vaapi_device(),
             pixel_format: PixelFormat::Bgra,
+            codec: crate::Codec::H264,
             preset: crate::QualityPreset::LowLatency,
         }
     }
@@ -322,6 +323,20 @@ mod tests {
                 "missing {expected:?} in {joined}"
             );
         }
+    }
+
+    #[test]
+    fn hevc_selects_the_hevc_encoder_and_muxer() {
+        let mut hevc = config();
+        hevc.codec = crate::Codec::Hevc;
+        let joined = FfmpegChild::command_args(&hevc).join(" ");
+        for expected in ["-c:v hevc_vaapi", "-profile:v main", "-f hevc"] {
+            assert!(
+                joined.contains(expected),
+                "missing {expected:?} in {joined}"
+            );
+        }
+        assert!(!joined.contains("h264"));
     }
 
     #[test]

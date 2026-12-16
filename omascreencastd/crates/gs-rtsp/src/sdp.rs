@@ -99,6 +99,11 @@ impl VideoSdp {
                 "a=fmtp:{payload} packetization-mode={};profile-level-id={}",
                 self.packetization_mode, self.profile_level_id
             ),
+            // Moonlight recognises HEVC support by this marker (the HEVC VPS
+            // prefix), not by an rtpmap: it searches the SDP text for it and
+            // picks HEVC when its decoder supports it, H.264 otherwise. A bare
+            // line is intentional; clients that only parse `a=` lines ignore it.
+            String::from("sprop-parameter-sets=AAAAAU"),
             format!("a=framerate:{}", self.mode.fps),
             format!("a=x-omascreencast-mode:{mode}"),
             String::from("a=control:streamid=0"),
@@ -142,6 +147,12 @@ mod tests {
         ] {
             assert!(sdp.contains(required), "missing {required:?} in:\n{sdp}");
         }
+    }
+
+    #[test]
+    fn sdp_marks_hevc_support_for_the_client() {
+        let sdp = VideoSdp::new("host", mode()).to_sdp();
+        assert!(sdp.contains("sprop-parameter-sets=AAAAAU\r\n"));
     }
 
     #[test]

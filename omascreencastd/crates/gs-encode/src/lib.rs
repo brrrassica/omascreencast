@@ -20,6 +20,60 @@ pub use ogg::OggOpusDemuxer;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
+/// Video codec the encoder produces.
+///
+/// Both are H.264 4:2:0 8-bit SDR-class codecs; HEVC is preferred by the
+/// client when it can decode it, H.264 is the fallback every client accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Codec {
+    /// H.264/AVC, High profile.
+    #[default]
+    H264,
+    /// HEVC/H.265, Main profile.
+    Hevc,
+}
+
+impl Codec {
+    /// The `ffmpeg` encoder name.
+    #[must_use]
+    pub fn encoder(self) -> &'static str {
+        match self {
+            Self::H264 => "h264_vaapi",
+            Self::Hevc => "hevc_vaapi",
+        }
+    }
+
+    /// The `ffmpeg` raw output muxer (Annex-B byte stream).
+    #[must_use]
+    pub fn muxer(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+        }
+    }
+
+    /// The `ffmpeg` profile name.
+    #[must_use]
+    pub fn profile(self) -> &'static str {
+        match self {
+            Self::H264 => "high",
+            Self::Hevc => "main",
+        }
+    }
+
+    /// Map the client's `x-nv-vqos[0].bitStreamFormat` value.
+    ///
+    /// 0 is H.264 and 1 is HEVC. Anything else (AV1, MPEG-2, H.263) is not a
+    /// codec this host advertised, so H.264, the universal fallback, is used.
+    #[must_use]
+    pub fn from_bit_stream_format(value: u32) -> Self {
+        match value {
+            1 => Self::Hevc,
+            _ => Self::H264,
+        }
+    }
+}
+
 /// The encoder backend selected for a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -185,6 +239,8 @@ pub struct EncoderConfig {
     pub vaapi_device: PathBuf,
     /// Input pixel layout.
     pub pixel_format: PixelFormat,
+    /// Codec the encoder produces.
+    pub codec: Codec,
     /// Rate-control and buffer preset.
     pub preset: QualityPreset,
 }

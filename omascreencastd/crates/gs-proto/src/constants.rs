@@ -72,16 +72,16 @@ pub const DESKTOP_APP_ID: u16 = 1;
 
 /// Capability bitfield reported as `ServerCodecModeSupport`.
 ///
-/// Only H.264 is claimed in 0.2.0 (D14: H.264 4:2:0 8-bit SDR only). The
-/// bitmask still has to be syntactically valid so clients that gate the launch
-/// button on it agree the host supports *something*. An unsupported request is
-/// remapped rather than refused, so claiming H.264 alone is intentional.
-pub const SERVER_CODEC_MODE_SUPPORT: u32 = CODEC_MODE_H264;
+/// H.264 and HEVC Main 8-bit are claimed (D14). The client picks between them
+/// from the SDP and its own decoder support, then announces the choice, so
+/// H.264 stays advertised as the universal fallback. An unsupported request is
+/// remapped rather than refused.
+pub const SERVER_CODEC_MODE_SUPPORT: u32 = CODEC_MODE_H264 | CODEC_MODE_HEVC;
 
-/// `ServerCodecModeSupport` bit for H.264 (the only codec 0.2.0 accepts).
+/// `ServerCodecModeSupport` bit for H.264.
 pub const CODEC_MODE_H264: u32 = 0x0000_0001;
 
-/// `ServerCodecModeSupport` bit for H.265/HEVC. Not advertised in 0.2.0.
+/// `ServerCodecModeSupport` bit for H.265/HEVC Main 8-bit.
 pub const CODEC_MODE_HEVC: u32 = 0x0000_0100;
 
 /// `ServerCodecModeSupport` bit for AV1. Not advertised in 0.2.0.
@@ -226,8 +226,9 @@ mod tests {
             assert_eq!(bit.count_ones(), 1, "{bit:#x} must be a single bit");
         }
         // 0.2.0 advertises H.264 only.
-        assert_eq!(SERVER_CODEC_MODE_SUPPORT, CODEC_MODE_H264);
-        assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_HEVC, 0);
+        assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_H264, CODEC_MODE_H264);
+        assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_HEVC, CODEC_MODE_HEVC);
+        assert_eq!(SERVER_CODEC_MODE_SUPPORT & CODEC_MODE_AV1, 0);
     }
 
     #[test]

@@ -37,6 +37,7 @@ fn capture_encode_packetize_reaches_udp() {
         gop_frames: 30,
         vaapi_device: default_vaapi_device(),
         pixel_format: PixelFormat::Bgra,
+        codec: gs_encode::Codec::H264,
         preset: gs_encode::QualityPreset::LowLatency,
     };
     let mut encoder = FfmpegChild::new();
