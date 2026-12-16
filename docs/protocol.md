@@ -305,7 +305,10 @@ on `rtspenc` will not complete a session yet (M6-T10).
   without resampling the host delivers slightly less than 48 kHz while the RTP
   timestamps still advance at 48 kHz, so the client's 30 ms audio queue drains
   and underruns. Async resampling corrects the rate with inaudible stretch
-  instead of dropped frames.
+  instead of dropped frames. A loopback capture of a 1080p60 stream delivered
+  every 5 ms frame continuously (one 6 ms gap at session start only), with the
+  source and client tone both measuring 440.0 Hz.
+
   A/V sync has not been verified with a client.
 
 ### RTP packetisation
@@ -426,7 +429,7 @@ Only one client streams at a time.
 | Pairing state machine | yes | no | Byte-level crypto provisional. |
 | RTSP negotiation | yes | no | Exercised by unit and live tests. |
 | H.264/HEVC RTP video | yes | no | GameStream header layout provisional. |
-| Opus RTP audio | yes | no | A/V sync unverified. |
+| Opus RTP audio | yes | yes | Continuous 1080p60 playback verified; A/V sync unverified. |
 | Control channel | yes | no | Opcode values provisional. |
 | Encrypted RTSP | framing only | no | Not honoured by the listener. |
 | FEC / retransmission | no | — | Not part of 0.2.0. |

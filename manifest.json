@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "tech.alatcerdas.omascreencast",
   "name": "Omascreencast",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": "Sam Ralial",
   "license": "MIT",
   "description": "Serve a virtual second monitor to a Moonlight client over the GameStream protocol, or cast it to a Chromecast, plus a monitor arranger for every connected display. Userspace only.",

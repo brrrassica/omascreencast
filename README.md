@@ -11,9 +11,9 @@ resize, scale, rotate, mirror, or disable — alongside your physical monitors.
 
 ![Omascreencast panel: eDP-1 and a virtual HEADLESS-1 output arranged side by side, with one TV casting and another TV available](preview.png)
 
-> **Status:** v0.2.1. GameStream (discovery, pairing, 4K/1080p streaming with HEVC or H.264, Opus
+> **Status:** v0.2.2. GameStream (discovery, pairing, 4K/1080p streaming with HEVC or H.264, Opus
 > audio), the legacy Chromecast pipeline, the virtual-monitor session and the monitor arranger are
-> implemented. Interop is verified against real Moonlight clients only where
+> implemented. Audio was verified continuous on a 1080p60 stream in 0.2.2. Interop is verified against real Moonlight clients only where
 > [`docs/protocol.md`](docs/protocol.md) says so; see [CHANGELOG.md](CHANGELOG.md) for the release
 > history and [`plans/towards-0.2.0.md`](plans/towards-0.2.0.md) for the remaining gaps.
 

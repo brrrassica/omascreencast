@@ -6,6 +6,12 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-17
+
+Audio reliability release: stutter-free Opus on long 1080p60 streams, a
+daemon that the panel can always stop and restart, and lower audio/video
+latency.
+
 ### Fixed
 
 - **Start/stop survives a shell restart.** A daemon that outlived Quickshell is

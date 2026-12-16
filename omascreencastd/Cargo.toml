@@ -16,7 +16,7 @@ members = [
 [workspace.package]
 # The workspace version follows the plugin version in manifest.json once the
 # daemon ships (M7); until then it tracks the 0.2.0 transport work.
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 # MSRV floor is edition 2024. CI pins the exact toolchain in rust-toolchain.toml
 # (1.99.1) rather than testing against this floor, so treat 1.85 as the oldest
