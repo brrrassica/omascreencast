@@ -102,21 +102,42 @@ pub const MAX_WIDTH: u16 = 3840;
 /// Server-side resolution cap height (D14).
 pub const MAX_HEIGHT: u16 = 2160;
 
-/// Server-side framerate cap up to 1080p (D14).
+/// Server-side framerate cap up to 1440p.
+///
+/// The capture-to-encode path was measured at 41.5 fps for 1080p60 on the
+/// reference host, so 60 fps is the request ceiling, not a throughput promise.
+/// A client asking for 60 gets 60 only if the host can actually keep up; the
+/// committed mode is what `/serverinfo` and the session report.
 pub const MAX_FPS: u16 = 60;
 
-/// Server-side framerate cap above 1080p (D14).
+/// Server-side framerate cap above 1440p.
 ///
-/// The capture-to-encode path sustains roughly 35 fps at 4K on a current
-/// integrated GPU, so a 4K60 request would spend half its frames dropped and
-/// look worse than an honest 4K30. Clamping keeps the stream smooth.
+/// 4K is 2.25x the pixels of 1440p and the measured pipeline does not sustain
+/// 60 fps even at 1080p, so a 4K60 request would spend half its frames dropped
+/// and look worse than an honest 4K30. Clamping keeps the stream smooth.
 pub const MAX_FPS_HIGH_RES: u16 = 30;
 
-/// Pixel count above which [`MAX_FPS_HIGH_RES`] applies (1080p).
-const HIGH_RES_PIXELS: u32 = 1920 * 1080;
+/// Pixel count above which [`MAX_FPS_HIGH_RES`] applies (2560x1440).
+const HIGH_RES_PIXELS: u32 = 2560 * 1440;
 
-/// Server-side bitrate cap in kbit/s (D14: 25 Mbps).
-pub const MAX_BITRATE_KBPS: u32 = 25_000;
+/// Pixel count above which the 1080p bitrate tier no longer applies.
+const FULL_HD_PIXELS: u32 = 1920 * 1080;
+
+/// Server-side absolute bitrate cap in kbit/s (40 Mbps CBR).
+pub const MAX_BITRATE_KBPS: u32 = 40_000;
+
+/// Bitrate tier for modes up to 1080p, in kbit/s.
+///
+/// 1080p60 does not need the 1440p budget, and staying at 20 Mbps leaves
+/// headroom on a heavily used 5 GHz link and the weak TV Wi-Fi chipsets.
+pub const BITRATE_1080P_KBPS: u32 = 20_000;
+
+/// Bitrate tier for modes above 1080p, in kbit/s.
+///
+/// Both 1440p60 and 4K30 use the 40 Mbps ceiling. 1440p60 is a higher bitrate
+/// per second and 4K30 is more pixels per frame; the host encodes CBR, so one
+/// tier is enough and the client can still ask lower through its settings.
+pub const BITRATE_HIGH_RES_KBPS: u32 = MAX_BITRATE_KBPS;
 
 /// How long a pending pairing session waits for operator approval before it is
 /// discarded (M1-T7).
@@ -185,6 +206,21 @@ impl StreamMode {
     #[must_use]
     pub fn to_wire(self) -> String {
         format!("{}x{}x{}", self.width, self.height, self.fps)
+    }
+
+    /// The CBR bitrate tier for this mode, in kbit/s.
+    ///
+    /// The host encoder is CBR, so the tier is a property of the mode rather
+    /// than of the client request. The previous fixed 25 Mbps made 4K soft and
+    /// wasted headroom at 720p; this keeps 1080p at 20 Mbps and gives 1440p and
+    /// 4K the 40 Mbps ceiling from the 0.1.0 decision.
+    #[must_use]
+    pub fn bitrate_kbps(self) -> u32 {
+        if u32::from(self.width) * u32::from(self.height) > FULL_HD_PIXELS {
+            BITRATE_HIGH_RES_KBPS
+        } else {
+            BITRATE_1080P_KBPS
+        }
     }
 }
 
@@ -285,9 +321,11 @@ mod tests {
                 fps: MAX_FPS_HIGH_RES
             }
         );
-        // 1080p keeps the full framerate, and a 4K60 request drops to 30.
+        // 1080p and 1440p keep the full framerate; only 4K drops to 30.
         let full_hd = StreamMode::parse("1920x1080x60").unwrap();
         assert_eq!(full_hd.clamp(), full_hd);
+        let qhd = StreamMode::parse("2560x1440x60").unwrap();
+        assert_eq!(qhd.clamp(), qhd);
         assert_eq!(
             StreamMode::parse("3840x2160x60").unwrap().clamp().fps,
             MAX_FPS_HIGH_RES
@@ -295,6 +333,26 @@ mod tests {
         // A mode under the caps is untouched.
         let small = StreamMode::parse("1280x720x30").unwrap();
         assert_eq!(small.clamp(), small);
+    }
+
+    #[test]
+    fn bitrate_tiers_follow_the_mode() {
+        assert_eq!(
+            StreamMode::parse("1280x720x60").unwrap().bitrate_kbps(),
+            BITRATE_1080P_KBPS
+        );
+        assert_eq!(
+            StreamMode::parse("1920x1080x60").unwrap().bitrate_kbps(),
+            BITRATE_1080P_KBPS
+        );
+        assert_eq!(
+            StreamMode::parse("2560x1440x60").unwrap().bitrate_kbps(),
+            MAX_BITRATE_KBPS
+        );
+        assert_eq!(
+            StreamMode::parse("3840x2160x30").unwrap().bitrate_kbps(),
+            MAX_BITRATE_KBPS
+        );
     }
 
     #[test]

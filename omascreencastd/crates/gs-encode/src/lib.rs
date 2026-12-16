@@ -100,8 +100,10 @@ pub struct EncodeProfile {
 }
 
 impl EncodeProfile {
-    /// The D14 default profile: the `ffmpeg` child at 25 Mbps with a short GOP
-    /// for low latency.
+    /// The D14 default profile: the `ffmpeg` child at the 40 Mbps ceiling with
+    /// a short GOP for low latency. Per-session encoding uses the mode's tier
+    /// from [`gs_proto::StreamMode::bitrate_kbps`]; this value is the fallback
+    /// for callers that have no mode.
     #[must_use]
     pub const fn default_gamestream() -> Self {
         Self {
@@ -354,7 +356,7 @@ mod tests {
     fn default_profile_is_the_d14_ceiling() {
         let profile = EncodeProfile::default_gamestream();
         assert_eq!(profile.backend, Backend::FfmpegChild);
-        assert_eq!(profile.bitrate_kbps, 25_000);
+        assert_eq!(profile.bitrate_kbps, gs_proto::MAX_BITRATE_KBPS);
     }
 
     #[test]
