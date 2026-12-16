@@ -35,7 +35,7 @@ Omascreencast extends your desktop onto a **real Hyprland headless output** and
 serves that output to your TV over the LAN. The 0.2.0 transport is
 **GameStream/Moonlight**, hosted by the `omascreencastd` Rust daemon: the TV
 discovers the host over mDNS, pairs with a PIN approved in the panel, and
-launches a stream the host clamps to 1080p60 · 25 Mbps · H.264 4:2:0 SDR. The
+launches a stream the host clamps to 1080p60 or 4K30 · 25 Mbps · H.264 4:2:0 SDR. The
 legacy **Chromecast** transport remains selectable until 0.3.0. The TV becomes a
 second display you can position, resize, scale, rotate, mirror, or disable
 alongside your physical monitors.
@@ -66,5 +66,5 @@ fully rootless runtime. Input from the TV is discarded in 0.2.0.
 **Honest limitations**
 - No input from the TV in 0.2.0 (the control channel is answered, input is discarded).
 - GameStream targets sub-frame transport latency; the legacy Chromecast path is ~2 s glass-to-glass.
-- The client chooses the mode; the host clamps it to 1080p60 · 25 Mbps.
+- The client chooses the mode; the host clamps it to 1080p60 or 4K30 · 25 Mbps.
 - The GameStream inbound port set (TCP 47984/47989/48010, UDP 47999/47998/48000) must be reachable from the TV.

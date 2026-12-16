@@ -88,13 +88,23 @@ pub const CODEC_MODE_HEVC: u32 = 0x0000_0100;
 pub const CODEC_MODE_AV1: u32 = 0x0000_1000;
 
 /// Server-side resolution cap width (D14).
-pub const MAX_WIDTH: u16 = 1920;
+pub const MAX_WIDTH: u16 = 3840;
 
 /// Server-side resolution cap height (D14).
-pub const MAX_HEIGHT: u16 = 1080;
+pub const MAX_HEIGHT: u16 = 2160;
 
-/// Server-side framerate cap (D14).
+/// Server-side framerate cap up to 1080p (D14).
 pub const MAX_FPS: u16 = 60;
+
+/// Server-side framerate cap above 1080p (D14).
+///
+/// The capture-to-encode path sustains roughly 35 fps at 4K on a current
+/// integrated GPU, so a 4K60 request would spend half its frames dropped and
+/// look worse than an honest 4K30. Clamping keeps the stream smooth.
+pub const MAX_FPS_HIGH_RES: u16 = 30;
+
+/// Pixel count above which [`MAX_FPS_HIGH_RES`] applies (1080p).
+const HIGH_RES_PIXELS: u32 = 1920 * 1080;
 
 /// Server-side bitrate cap in kbit/s (D14: 25 Mbps).
 pub const MAX_BITRATE_KBPS: u32 = 25_000;
@@ -147,10 +157,18 @@ impl StreamMode {
     /// actual mode it got through `SessionUrl0`/`/launch` parameters.
     #[must_use]
     pub fn clamp(self) -> Self {
+        let width = self.width.min(MAX_WIDTH);
+        let height = self.height.min(MAX_HEIGHT);
+        // Wider than `u16` can hold at 4K, so compare in `u32`.
+        let max_fps = if u32::from(width) * u32::from(height) > HIGH_RES_PIXELS {
+            MAX_FPS_HIGH_RES
+        } else {
+            MAX_FPS
+        };
         Self {
-            width: self.width.min(MAX_WIDTH),
-            height: self.height.min(MAX_HEIGHT),
-            fps: self.fps.min(MAX_FPS),
+            width,
+            height,
+            fps: self.fps.min(max_fps),
         }
     }
 
@@ -255,8 +273,15 @@ mod tests {
             StreamMode {
                 width: MAX_WIDTH,
                 height: MAX_HEIGHT,
-                fps: MAX_FPS
+                fps: MAX_FPS_HIGH_RES
             }
+        );
+        // 1080p keeps the full framerate, and a 4K60 request drops to 30.
+        let full_hd = StreamMode::parse("1920x1080x60").unwrap();
+        assert_eq!(full_hd.clamp(), full_hd);
+        assert_eq!(
+            StreamMode::parse("3840x2160x60").unwrap().clamp().fps,
+            MAX_FPS_HIGH_RES
         );
         // A mode under the caps is untouched.
         let small = StreamMode::parse("1280x720x30").unwrap();

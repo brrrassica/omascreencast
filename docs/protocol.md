@@ -165,7 +165,8 @@ endpoint exists yet.
 `/launch` reads `appid`, `mode=WIDTHxHEIGHTxFPS`, `hdr`, `rikey`, `rikeyid`,
 `localAudio`, and `surroundAudioInfo` from the query string. Unknown parameters
 are preserved for trace replay. The requested mode is **clamped**, not rejected:
-the host caps at 1920x1080x60 (D14). The output (`HEADLESS-*`) is created before
+the host caps at 3840x2160, with 60 fps up to 1080p and 30 fps above it (D14).
+The output (`HEADLESS-*`) is created before
 the response is sent, and a second concurrent launch is refused with `409`.
 
 The response is:

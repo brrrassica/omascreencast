@@ -110,7 +110,12 @@ impl FfmpegChild {
             "-vaapi_device".into(),
             config.vaapi_device.display().to_string(),
             "-vf".into(),
-            "format=nv12,hwupload".into(),
+            // Convert BGRA to NV12 in the GPU's video processor (VPP) rather
+            // than in swscale. The CPU conversion costs ~5x the user time at
+            // 4K and saturates the machine while streaming; VPP does the same
+            // colour conversion on the GPU. Explicit bt709/limited matches
+            // what swscale produced for HD content, so the SPS VUI is right.
+            "hwupload,scale_vaapi=format=nv12:out_color_matrix=bt709:out_range=tv".into(),
             "-c:v".into(),
             "h264_vaapi".into(),
             "-profile:v".into(),

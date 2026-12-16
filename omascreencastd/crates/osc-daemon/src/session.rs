@@ -425,7 +425,7 @@ mod tests {
     fn a_launch_creates_one_output_at_the_clamped_mode() {
         let (outputs, manager) = manager(false);
         let outcome = manager.launch(&params("3840x2160x120")).unwrap();
-        assert_eq!(outcome.mode.to_wire(), "1920x1080x60");
+        assert_eq!(outcome.mode.to_wire(), "3840x2160x30");
         assert_eq!(outputs.created.load(Ordering::SeqCst), 1);
         let active = manager.active().unwrap();
         assert_eq!(active.output, "HEADLESS-1");

@@ -372,7 +372,7 @@ mod tests {
         let params: LaunchParams = serde_json::from_str(r#"{"mode":"3840x2160x120"}"#).unwrap();
         let mode = params.stream_mode().unwrap().clamp();
         assert_eq!(mode.width, crate::MAX_WIDTH);
-        assert_eq!(mode.fps, crate::MAX_FPS);
+        assert_eq!(mode.fps, crate::MAX_FPS_HIGH_RES);
     }
 
     #[test]
