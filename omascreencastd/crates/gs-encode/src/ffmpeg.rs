@@ -142,10 +142,11 @@ impl FfmpegChild {
             format!("{buffer}k"),
             "-g".into(),
             gop.to_string(),
-            // A few slices let a weak TV decoder spread the frame across its
-            // cores; 4 is the sweet spot reported by the reference decoders.
-            "-slices".into(),
-            "4".into(),
+            // One slice per frame: the access-unit assembler groups NALs by
+            // assuming every VCL NAL starts a new picture, so multiple slices
+            // would each hit the wire as a separate frame with a shared RTP
+            // timestamp, and the client would drop them all (black screen).
+            // Revisit together with slice-aware AU grouping.
             "-bf".into(),
             "0".into(),
             // VAAPI queues `async_depth` frames inside the encoder before it
@@ -356,7 +357,6 @@ mod tests {
             "-b:v 25000k",
             "-g 60",
             "-bf 0",
-            "-slices 4",
             "-async_depth 1",
             "-qmin 24",
             "-flags +low_delay",
@@ -369,6 +369,10 @@ mod tests {
                 "missing {expected:?} in {joined}"
             );
         }
+        assert!(
+            !joined.contains("-slices"),
+            "multi-slice output breaks the access-unit assembler: {joined}"
+        );
     }
 
     #[test]
