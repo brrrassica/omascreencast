@@ -1103,7 +1103,7 @@ impl EncoderOutput<'_> {
         // IDR access unit, and Moonlight treats a leading filler NAL as picture
         // data: the decode unit then starts without SPS/PPS and the client
         // asks for a new IDR. Sunshine never sends filler data either.
-        let stripped = strip_filler_nals(nal);
+        let stripped = strip_filler_nals(nal, self.pipeline.codec);
         let nal = stripped.as_slice();
         let captured_at = match self.pending.pop_front() {
             Some(captured_at) => {

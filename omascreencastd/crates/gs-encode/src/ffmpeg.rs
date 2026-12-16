@@ -31,10 +31,14 @@ pub struct FfmpegChild {
 }
 
 /// Read Annex-B access units from `stdout` until EOF, forwarding them.
-fn read_access_units(stdout: ChildStdout, sender: &Sender<Result<Vec<u8>, std::io::Error>>) {
+fn read_access_units(
+    stdout: ChildStdout,
+    sender: &Sender<Result<Vec<u8>, std::io::Error>>,
+    codec: crate::Codec,
+) {
     let mut stdout = BufReader::new(stdout);
     let mut splitter = AnnexBSplitter::new();
-    let mut assembler = AccessUnitAssembler::new();
+    let mut assembler = AccessUnitAssembler::new(codec);
     loop {
         while let Some(nal) = splitter.next_nal() {
             if let Some(access_unit) = assembler.push(&nal)
@@ -163,10 +167,11 @@ impl Encoder for FfmpegChild {
         self.config = Some(config.clone());
         if let Some(stdout) = stdout {
             let (sender, receiver) = channel();
+            let codec = config.codec;
             self.reader = Some(
                 thread::Builder::new()
                     .name(String::from("osc-encode-read"))
-                    .spawn(move || read_access_units(stdout, &sender))
+                    .spawn(move || read_access_units(stdout, &sender, codec))
                     .map_err(EncodeError::Io)?,
             );
             self.access_units = Some(receiver);
