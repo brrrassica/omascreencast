@@ -239,7 +239,7 @@ mod tests {
     use super::*;
     use crate::state::{NullEventSink, ServerConfig};
 
-    fn harness() -> (tempfile::TempDir, DiscoveryServer) {
+    fn harness() -> (tempfile::TempDir, DiscoveryServer, DaemonState) {
         let dir = tempfile::tempdir().unwrap();
         let paths = gs_crypto::paths_under(dir.path());
         let identity = Identity::generate("discovery-host").unwrap();
@@ -259,8 +259,8 @@ mod tests {
             Arc::new(NullEventSink),
             TrustStore::empty(),
         );
-        let server = DiscoveryServer::bind(Ipv4Addr::LOCALHOST, 0, state).unwrap();
-        (dir, server)
+        let server = DiscoveryServer::bind(Ipv4Addr::LOCALHOST, 0, state.clone()).unwrap();
+        (dir, server, state)
     }
 
     fn get(server: &DiscoveryServer, path: &str) -> String {
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn serverinfo_is_plaintext_xml_without_a_certificate() {
-        let (_dir, server) = harness();
+        let (_dir, server, _state) = harness();
         let response = get(&server, "/serverinfo");
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("<hostname>discovery-host</hostname>"));
@@ -289,10 +289,30 @@ mod tests {
         // `/pair?…&phrase=getservercert`. The earlier version of this test
         // asserted `/pair` was a 404 here, which encoded the wrong belief that
         // came from `curl` and blocked every real client at the first request.
-        let (_dir, server) = harness();
-        let pairing = get(&server, "/pair?phrase=getservercert&salt=0011");
-        assert!(pairing.starts_with("HTTP/1.1 200 OK"));
-        let body = pairing.split_once("\r\n\r\n").unwrap().1;
+        let (_dir, server, state) = harness();
+        // A real client sends this first request with an infinite read
+        // timeout and waits out the host-side approval, so drive it from a
+        // scoped thread and approve while it holds.
+        let response = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| get(&server, "/pair?phrase=getservercert&salt=0011"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let id = loop {
+                if let Some(id) = state.session_for_address("127.0.0.1") {
+                    break id;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the pairing session was never created"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            state
+                .approve_pairing(&id, &gs_crypto::Pin::parse("1234").unwrap())
+                .unwrap();
+            worker.join().unwrap()
+        });
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        let body = response.split_once("\r\n\r\n").unwrap().1;
         let doc = gs_proto::xml::Element::parse(body).unwrap();
         assert_eq!(doc.child_text("paired"), Some("1"));
         let cert = crate::xml::hex_decode(doc.child_text("plaincert").unwrap()).unwrap();

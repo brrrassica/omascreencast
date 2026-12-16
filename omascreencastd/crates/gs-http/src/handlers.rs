@@ -230,6 +230,44 @@ fn pair(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Respon
                         .map(str::to_owned),
                 )?;
             }
+            // The approval must happen on this request. moonlight-common sends
+            // it with an infinite read timeout and expects a GFE-style host
+            // that blocks on user PIN entry before responding, while the later
+            // `clientchallenge` leg is sent with a five-second read timeout —
+            // far shorter than the operator needs to read the PIN the TV
+            // displays and approve it in the panel, so waiting there always
+            // ends in the client's "timeout" error. Hold until the approval
+            // lands; the challenge leg then answers immediately from the
+            // approved PIN key.
+            if let Some(id) = state.session_for_address(peer.address) {
+                if matches!(
+                    state.phase_of(&id),
+                    Some(PairingPhase::AwaitingClientChallenge)
+                ) {
+                    tracing::debug!(
+                        address = %peer.address,
+                        "pairing: holding getservercert until the operator approves"
+                    );
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                    // The phase stays `AwaitingClientChallenge` when the
+                    // operator approves before the challenge arrives, so poll
+                    // the approval itself rather than the phase. A cancelled
+                    // or expired session also ends the wait.
+                    while !state.pairing_approved(&id)
+                        && state.phase_of(&id).is_some()
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    // An approved session falls through with the certificate.
+                    // A cancel, an expiry, or a deadline reached without
+                    // approval answers paired=0, which the client reads as a
+                    // pairing failure instead of hanging forever.
+                    if !state.pairing_approved(&id) {
+                        return Ok(xml_response(xml::status(false)));
+                    }
+                }
+            }
             Ok(xml_response(xml::server_certificate(pem)))
         }
         // A discovery keep-alive: acknowledge it, but do not disturb the
@@ -658,6 +696,22 @@ mod tests {
         }
     }
 
+    /// Wait until a pairing thread has created the session for `address` and
+    /// return its id, so the test can approve from outside the held request.
+    fn wait_for_session(state: &DaemonState, address: &str) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(id) = state.session_for_address(address) {
+                return id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pairing session was never created"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn serverinfo_is_xml_with_the_wire_fields() {
         let (_dir, state) = state();
@@ -732,8 +786,15 @@ mod tests {
         let (_dir, state) = state();
         let mut request = request("GET", "/pair", "");
         request.query = String::from("devicename=Living%20Room%20TV");
-        let response = handle(&state, &request, peer("10.0.0.2"));
-        assert_eq!(response.status, 200);
+        // The start holds until the operator approves; drive it from a
+        // thread and approve once the session exists.
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || handle(&worker_state, &request, peer("10.0.0.2")));
+        let id = wait_for_session(&state, "10.0.0.2");
+        state
+            .approve_pairing(&id, &Pin::parse("1234").unwrap())
+            .unwrap();
+        assert_eq!(worker.join().unwrap().status, 200);
         let pending = state.pending_pairings();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].name, "Living Room TV");
@@ -750,13 +811,70 @@ mod tests {
             "devicename=TV&clientcert={}",
             xml::hex_encode(identity.certificate_pem())
         );
-        assert_eq!(handle(&state, &request, peer("10.0.0.2")).status, 200);
-
+        // The request blocks until the operator approves, so drive it from a
+        // thread and approve once the session exists.
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || handle(&worker_state, &request, peer("10.0.0.2")));
+        wait_for_session(&state, "10.0.0.2");
         let id = state.session_for_address("10.0.0.2").unwrap();
+        state
+            .approve_pairing(&id, &Pin::parse("1234").unwrap())
+            .unwrap();
+        assert_eq!(worker.join().unwrap().status, 200);
+
         assert_eq!(
             state.client_certificate_der(&id),
             Some(identity.certificate_der().unwrap())
         );
+    }
+
+    #[test]
+    fn getservercert_holds_until_the_operator_approves() {
+        let (_dir, state) = state();
+        let mut start = request("GET", "/pair", "");
+        start.query = "devicename=TV&phrase=getservercert&salt=0011".to_owned();
+        let worker_state = state.clone();
+        let (done, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(handle(&worker_state, &start, peer("10.0.0.2")));
+        });
+        let id = wait_for_session(&state, "10.0.0.2");
+        // The client sends this leg with an infinite read timeout and waits
+        // for the host-side approval, so nothing may come back before the
+        // operator enters the PIN the TV displays.
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the certificate was sent before the operator approved"
+        );
+        state
+            .approve_pairing(&id, &Pin::parse("1234").unwrap())
+            .unwrap();
+        let reply = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        let doc = Element::parse(&String::from_utf8(reply.body).unwrap()).unwrap();
+        assert_eq!(doc.child_text("paired"), Some("1"));
+        assert!(doc.child_text("plaincert").is_some());
+    }
+
+    #[test]
+    fn getservercert_reports_failure_when_the_request_is_cancelled() {
+        let (_dir, state) = state();
+        let mut start = request("GET", "/pair", "");
+        start.query = "devicename=TV&phrase=getservercert&salt=0011".to_owned();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || handle(&worker_state, &start, peer("10.0.0.2")));
+        let id = wait_for_session(&state, "10.0.0.2");
+        // A decline (or an expiry) during the hold must release the client
+        // with paired=0, which its stage machine reads as a pairing failure.
+        state.cancel_pairing(&id);
+        let reply = worker.join().unwrap();
+        assert_eq!(reply.status, 200);
+        let doc = Element::parse(&String::from_utf8(reply.body).unwrap()).unwrap();
+        assert_eq!(doc.child_text("paired"), Some("0"));
     }
 
     #[test]
@@ -775,8 +893,12 @@ mod tests {
             xml::hex_encode(salt),
             xml::hex_encode(&der)
         );
-        assert_eq!(handle(&state, &start, peer("10.0.0.2")).status, 200);
-        let id = state.session_for_address("10.0.0.2").unwrap();
+        // The first request holds until the operator approves, so drive it
+        // from a thread and approve while it waits — the flow a real client
+        // needs, because its later challenge leg only tolerates seconds.
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || handle(&worker_state, &start, peer("10.0.0.2")));
+        let id = wait_for_session(&state, "10.0.0.2");
 
         let crypto = gs_crypto::GameStreamCrypto::new(
             state.identity().certificate(),
@@ -786,6 +908,8 @@ mod tests {
         // The operator approves before the client challenge arrives, so the
         // challenge request is answered at once instead of being held for it.
         assert!(state.approve_pairing(&id, &pin).unwrap().is_none());
+        let reply = worker.join().unwrap();
+        assert_eq!(reply.status, 200);
 
         let client_secret = b"client-secret-01";
         let mut challenge = request("GET", "/pair", "");
@@ -864,11 +988,24 @@ mod tests {
     #[test]
     fn a_retried_pair_does_not_duplicate_the_session() {
         let (_dir, state) = state();
-        let request = request("GET", "/pair", "");
-        let first = handle(&state, &request, peer("10.0.0.2"));
-        let second = handle(&state, &request, peer("10.0.0.2"));
-        assert_eq!(first.status, 200);
-        assert_eq!(second.status, 200);
+        // Each start holds until the operator approves, so drive both
+        // attempts from threads: the retry replaces the held session, the
+        // replaced attempt is released, and approval releases the survivor.
+        let first_request = request("GET", "/pair", "");
+        let first_state = state.clone();
+        let first =
+            std::thread::spawn(move || handle(&first_state, &first_request, peer("10.0.0.2")));
+        let _ = wait_for_session(&state, "10.0.0.2");
+        let retry_request = request("GET", "/pair", "");
+        let retry_state = state.clone();
+        let second =
+            std::thread::spawn(move || handle(&retry_state, &retry_request, peer("10.0.0.2")));
+        assert_eq!(first.join().unwrap().status, 200);
+        let id = wait_for_session(&state, "10.0.0.2");
+        state
+            .approve_pairing(&id, &Pin::parse("1234").unwrap())
+            .unwrap();
+        assert_eq!(second.join().unwrap().status, 200);
         assert_eq!(state.pending_pairings().len(), 1);
     }
 

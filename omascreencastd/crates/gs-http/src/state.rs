@@ -479,6 +479,16 @@ impl DaemonState {
             .map(gs_crypto::PairingSession::phase)
     }
 
+    /// Whether the operator has approved this pairing session.
+    ///
+    /// An approved session can still sit in the `AwaitingClientChallenge`
+    /// phase while the client has not sent its challenge yet, so the phase
+    /// alone does not answer this.
+    #[must_use]
+    pub fn pairing_approved(&self, id: &str) -> bool {
+        self.shared().pairing.is_approved(id, self.now())
+    }
+
     /// The certificate captured from the client's first pairing request.
     #[must_use]
     pub fn client_certificate_der(&self, id: &str) -> Option<Vec<u8>> {

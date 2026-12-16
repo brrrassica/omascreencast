@@ -434,6 +434,18 @@ impl PairingManager {
         Ok(session)
     }
 
+    /// Whether the operator has already approved the session.
+    ///
+    /// Approval stores the PIN key before the client's challenge arrives, so
+    /// an approved session can still sit in
+    /// [`PairingPhase::AwaitingClientChallenge`] — the phase alone does not
+    /// answer this.
+    #[must_use]
+    pub fn is_approved(&self, id: &str, now: SystemTime) -> bool {
+        self.get(id, now)
+            .is_ok_and(|session| session.pin_key.is_some())
+    }
+
     /// Record the client's challenge (`/clientchallenge`).
     ///
     /// Moves `AwaitingClientChallenge` to `AwaitingApproval`, or straight to

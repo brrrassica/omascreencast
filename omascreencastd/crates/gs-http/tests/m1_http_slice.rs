@@ -189,7 +189,27 @@ fn a_trusted_client_fingerprint_is_enforced_on_paired_routes() {
 #[test]
 fn pairing_request_is_recorded_and_reachable_over_tls() {
     let harness = Harness::start();
-    let (status, _body) = harness.request("GET", "/pair", None);
+    // The pairing start holds until the operator approves; drive it from a
+    // scoped thread and approve once the session is recorded.
+    let (status, _body) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| harness.request("GET", "/pair", None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let id = loop {
+            if let Some(id) = harness.state.session_for_address("127.0.0.1") {
+                break id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no pairing session was recorded"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        harness
+            .state
+            .approve_pairing(&id, &gs_crypto::Pin::parse("1234").unwrap())
+            .unwrap();
+        worker.join().unwrap()
+    });
     assert_eq!(status, 200);
     let pending = harness.state.pending_pairings();
     assert_eq!(pending.len(), 1);
