@@ -102,7 +102,7 @@ impl FfmpegChild {
         let gop = config
             .gop_frames
             .saturating_mul(config.preset.gop_multiplier());
-        vec![
+        let mut args = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
@@ -142,6 +142,10 @@ impl FfmpegChild {
             format!("{buffer}k"),
             "-g".into(),
             gop.to_string(),
+            // A few slices let a weak TV decoder spread the frame across its
+            // cores; 4 is the sweet spot reported by the reference decoders.
+            "-slices".into(),
+            "4".into(),
             "-bf".into(),
             "0".into(),
             // VAAPI queues `async_depth` frames inside the encoder before it
@@ -153,12 +157,22 @@ impl FfmpegChild {
             // QualityPreset::min_qp.
             "-qmin".into(),
             config.preset.min_qp().to_string(),
+        ];
+        // Cheap HEVC decoders hang when the encoder emits a deep reference
+        // picture queue (the Amlogic S905Z errata). One reference is all a
+        // low-latency stream needs; H.264 VAAPI does not take this option.
+        if config.codec == crate::Codec::Hevc {
+            args.push("-refs".into());
+            args.push("1".into());
+        }
+        args.extend([
             "-flags".into(),
             "+low_delay".into(),
             "-f".into(),
             config.codec.muxer().into(),
             "pipe:1".into(),
-        ]
+        ]);
+        args
     }
 }
 
@@ -342,6 +356,7 @@ mod tests {
             "-b:v 25000k",
             "-g 60",
             "-bf 0",
+            "-slices 4",
             "-async_depth 1",
             "-qmin 24",
             "-flags +low_delay",
@@ -361,13 +376,19 @@ mod tests {
         let mut hevc = config();
         hevc.codec = crate::Codec::Hevc;
         let joined = FfmpegChild::command_args(&hevc).join(" ");
-        for expected in ["-c:v hevc_vaapi", "-profile:v main", "-f hevc"] {
+        for expected in ["-c:v hevc_vaapi", "-profile:v main", "-refs 1", "-f hevc"] {
             assert!(
                 joined.contains(expected),
                 "missing {expected:?} in {joined}"
             );
         }
         assert!(!joined.contains("h264"));
+    }
+
+    #[test]
+    fn h264_does_not_get_the_hevc_reference_limit() {
+        let joined = FfmpegChild::command_args(&config()).join(" ");
+        assert!(!joined.contains("-refs"));
     }
 
     #[test]
