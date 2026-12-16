@@ -615,6 +615,7 @@ dependencies = [
  "gs-rtsp",
  "gs-stream",
  "nix",
+ "openssl",
  "rusty_enet",
  "serde",
  "serde_json",

@@ -90,8 +90,12 @@ pub struct ActiveSession {
     /// The committed mode, already clamped (D14).
     pub mode: StreamMode,
     /// The `rikey` the client sent on `/launch`, which keys the control
-    /// channel's AES-GCM messages. `None` when the client sent none.
+    /// channel's AES-GCM messages and, when the client asks for it, the audio
+    /// payloads. `None` when the client sent none.
     pub rikey: Option<gs_rtsp::RtspKey>,
+    /// The `rikeyid` from `/launch`, the big-endian base of the per-packet
+    /// audio IV. `None` when the client sent none.
+    pub rikeyid: Option<u32>,
     /// Whether RTSP `PLAY` started the media pipeline for this session.
     pub played: bool,
 }
@@ -300,6 +304,11 @@ impl SessionController for SessionManager {
                 .rikey
                 .as_deref()
                 .and_then(|hex| gs_rtsp::RtspKey::from_hex(hex).ok()),
+            // Moonlight formats the IV's first four bytes as a signed
+            // decimal, so a key id above 0x7FFF_FFFF arrives negative. Cast
+            // (do not range-check) to recover the same bit pattern Sunshine
+            // reads with `(int)` and reinterprets as big-endian `uint32_t`.
+            rikeyid: params.rikeyid.map(|value| value as u32),
             played: false,
         };
         *slot = Some(active.clone());

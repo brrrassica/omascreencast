@@ -373,11 +373,24 @@ impl AudioPacketizer {
         Self { ssrc, sequence: 0 }
     }
 
+    /// The sequence number the next packet will carry.
+    ///
+    /// Audio encryption derives its IV from this, so it must be read before
+    /// [`Self::packetize`] advances the counter.
+    #[must_use]
+    pub fn sequence(&self) -> u16 {
+        self.sequence
+    }
+
     /// Wrap one Opus frame in an RTP packet.
     pub fn packetize(&mut self, opus: &[u8], timestamp: u32) -> Vec<u8> {
         let mut packet = Vec::with_capacity(RTP_HEADER_LEN + opus.len());
         RtpHeader {
-            marker: true,
+            // Moonlight reads the second header byte as a plain payload type
+            // and rejects anything that is not exactly 97, so the marker bit
+            // must stay clear: 0xE1 is not 97 and the whole audio stream is
+            // discarded. Sunshine sends 0x80/97 here too.
+            marker: false,
             payload_type: AUDIO_PAYLOAD_TYPE,
             sequence: self.sequence,
             timestamp,
@@ -550,7 +563,9 @@ mod tests {
         let packet = packetizer.packetize(&[1, 2, 3], 480);
         let (header, offset) = RtpHeader::parse(&packet).unwrap();
         assert_eq!(header.payload_type, AUDIO_PAYLOAD_TYPE);
-        assert!(header.marker);
+        // Moonlight compares the whole second byte against 97, so no marker.
+        assert!(!header.marker);
+        assert_eq!(packet[1], AUDIO_PAYLOAD_TYPE);
         assert_eq!(&packet[offset..], &[1, 2, 3]);
         assert_eq!(packetizer.sequence, 1);
     }

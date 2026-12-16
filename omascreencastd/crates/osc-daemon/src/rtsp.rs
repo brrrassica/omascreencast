@@ -162,8 +162,19 @@ const VIDEO_SSRC: u32 = 0x4F4D_4153; // "OMAS"
 /// RTP synchronisation source for this host's audio stream.
 const AUDIO_SSRC: u32 = 0x4F4D_4154; // "OMAT"
 
-/// Opus frame duration produced by the audio child, in milliseconds.
-const AUDIO_FRAME_MS: u64 = 20;
+/// Opus frame duration used when the client does not announce one, in
+/// milliseconds.
+///
+/// Moonlight configures its Opus decoder with `samplesPerFrame =
+/// 48 * AudioPacketDuration` and picks 5 ms unless its decoder is slow, so a
+/// packet longer than this cannot be decoded into the client's buffer.
+const DEFAULT_AUDIO_FRAME_MS: u64 = 5;
+
+/// Opus frame durations libopus can encode, in milliseconds.
+///
+/// The client's `x-nv-aqos.packetDuration` must match one of these; anything
+/// else is ignored rather than handed to the encoder.
+const SUPPORTED_AUDIO_FRAME_MS: [u64; 6] = [5, 10, 20, 40, 60, 120];
 
 /// PipeWire node name of the sink the stream captures.
 const AUDIO_SINK_NAME: &str = "omascreencast_sink";
@@ -171,13 +182,58 @@ const AUDIO_SINK_NAME: &str = "omascreencast_sink";
 /// Human-readable name of that sink, as shown by audio applets.
 const AUDIO_SINK_DESCRIPTION: &str = "Omascreencast Audio Sink";
 
-/// One audio run: the socket, the client, and the shared session clock.
+/// `NVFF_AUDIO_ENCRYPTION` in the client's `x-nv-general.featureFlags`.
+///
+/// Moonlight sets this whenever it wants audio payloads encrypted (today it
+/// opts in by default), and then refuses every packet it cannot decrypt.
+const NVFF_AUDIO_ENCRYPTION: u32 = 0x20;
+
+/// AES-128-CBC key material for the audio payloads.
+///
+/// The client sends the key as `rikey` and the IV base as `rikeyid` on
+/// `/launch`. Each packet is encrypted on its own with PKCS#7 padding and an
+/// IV whose first four bytes are `big_endian(rikeyid + sequence)`, exactly as
+/// Sunshine does and as Moonlight's decoder reconstructs it.
+#[derive(Clone)]
+struct AudioEncryption {
+    key: [u8; 16],
+    key_id: u32,
+}
+
+impl std::fmt::Debug for AudioEncryption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AudioEncryption(<redacted>)")
+    }
+}
+
+impl AudioEncryption {
+    fn new(key: &[u8; 16], key_id: u32) -> Self {
+        Self {
+            key: *key,
+            key_id,
+        }
+    }
+
+    /// Encrypt one Opus frame for the given RTP sequence number.
+    fn encrypt(&self, opus: &[u8], sequence: u16) -> Option<Vec<u8>> {
+        let mut iv = [0u8; 16];
+        iv[..4].copy_from_slice(&self.key_id.wrapping_add(u32::from(sequence)).to_be_bytes());
+        openssl::symm::encrypt(openssl::symm::Cipher::aes_128_cbc(), &self.key, Some(&iv), opus).ok()
+    }
+}
+
+/// One audio run: the socket, the client, the shared session clock, and the
+/// Opus frame duration the client's decoder expects.
 #[derive(Debug, Clone)]
 struct AudioPipeline {
     socket: Arc<UdpSocket>,
     client: ClientAddr,
     stop: Arc<AtomicBool>,
     session_start: Duration,
+    /// Opus frame duration, in milliseconds, from the client's ANNOUNCE.
+    packet_ms: u64,
+    /// AES-CBC parameters when the client asked for encrypted audio.
+    encryption: Option<AudioEncryption>,
 }
 
 /// Why the RTSP listener could not start or stop.
@@ -464,6 +520,11 @@ struct Connection {
     video_mtu: usize,
     /// Codec the client negotiated in ANNOUNCE.
     video_codec: gs_encode::Codec,
+    /// Opus frame duration the client's decoder is configured for, from
+    /// `x-nv-aqos.packetDuration` in ANNOUNCE.
+    audio_packet_ms: u64,
+    /// Whether the client asked for AES-CBC encrypted audio in ANNOUNCE.
+    audio_encryption: bool,
     stop_capture: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
 }
@@ -483,6 +544,8 @@ impl Connection {
             control_port: gs_proto::DEFAULT_CONTROL_PORT,
             video_mtu: RTP_MTU,
             video_codec: gs_encode::Codec::H264,
+            audio_packet_ms: DEFAULT_AUDIO_FRAME_MS,
+            audio_encryption: false,
             stop_capture: Arc::new(AtomicBool::new(false)),
             capture_thread: None,
         }
@@ -500,6 +563,8 @@ impl Connection {
         self.client_audio_addr = None;
         self.video_mtu = RTP_MTU;
         self.video_codec = gs_encode::Codec::H264;
+        self.audio_packet_ms = DEFAULT_AUDIO_FRAME_MS;
+        self.audio_encryption = false;
     }
 
     fn stop_capture(&mut self) {
@@ -632,6 +697,23 @@ fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Re
                     bit_stream_format = format,
                     codec = ?connection.video_codec,
                     "client video codec (ANNOUNCE)"
+                );
+            }
+            // Moonlight's Opus decoder is configured for a fixed frame
+            // duration; a longer packet fails to decode and the stream is
+            // silent. It tells us the duration here, so the encoder must match.
+            if let Some(ms) = parse_audio_packet_duration(&request.body) {
+                connection.audio_packet_ms = ms;
+                tracing::debug!(packet_ms = ms, "client audio packet duration (ANNOUNCE)");
+            }
+            // Moonlight enables audio decryption when it sets this bit, and
+            // then drops every packet that is not AES-CBC encrypted.
+            if let Some(flags) = parse_feature_flags(&request.body) {
+                connection.audio_encryption = flags & NVFF_AUDIO_ENCRYPTION != 0;
+                tracing::debug!(
+                    flags,
+                    encrypted = connection.audio_encryption,
+                    "client feature flags (ANNOUNCE)"
                 );
             }
             with_cseq(Response::ok())
@@ -825,11 +907,32 @@ fn play_with(
                     ) {
                         tracing::warn!(%error, "audio ping reader could not be spawned");
                     }
+                    // The client decrypts audio with the key it sent on
+                    // `/launch`, not with a separate audio key. Without both
+                    // halves the packets would be undecryptable, so fall back
+                    // to plaintext and say so rather than send garbage.
+                    let encryption = if connection.audio_encryption {
+                        match (active.rikey.as_ref(), active.rikeyid) {
+                            (Some(key), Some(key_id)) => {
+                                Some(AudioEncryption::new(key.as_bytes(), key_id))
+                            }
+                            _ => {
+                                tracing::warn!(
+                                    "client asked for encrypted audio without a launch key"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let audio = AudioPipeline {
                         socket,
                         client: audio_client,
                         stop: Arc::clone(&connection.stop_capture),
                         session_start,
+                        packet_ms: connection.audio_packet_ms,
+                        encryption,
                     };
                     match spawn_audio(audio) {
                         Ok(thread) => connection.audio_thread = Some(thread),
@@ -1193,7 +1296,7 @@ fn audio_loop(pipeline: AudioPipeline) {
     let sink = AudioSink::create();
     let monitor = sink.monitor();
 
-    let mut child = match spawn_audio_child(&monitor) {
+    let mut child = match spawn_audio_child(&monitor, pipeline.packet_ms) {
         Ok(child) => child,
         Err(error) => {
             tracing::warn!(%error, "audio capture could not start");
@@ -1238,10 +1341,22 @@ fn audio_loop(pipeline: AudioPipeline) {
             let timestamp = *next_timestamp.get_or_insert_with(|| {
                 monotonic_now()
                     .saturating_sub(pipeline.session_start)
-                    .saturating_sub(Duration::from_millis(AUDIO_FRAME_MS))
+                    .saturating_sub(Duration::from_millis(pipeline.packet_ms))
             });
-            next_timestamp = Some(timestamp + Duration::from_millis(AUDIO_FRAME_MS));
-            let rtp = packetizer.packetize(&packet, timestamp_48k(timestamp));
+            next_timestamp = Some(timestamp + Duration::from_millis(pipeline.packet_ms));
+            // The IV is derived from the sequence number, so encrypt before
+            // `packetize` advances it.
+            let payload = match pipeline.encryption.as_ref() {
+                Some(encryption) => match encryption.encrypt(&packet, packetizer.sequence()) {
+                    Some(ciphertext) => ciphertext,
+                    None => {
+                        tracing::warn!("audio packet encryption failed");
+                        continue;
+                    }
+                },
+                None => packet,
+            };
+            let rtp = packetizer.packetize(&payload, timestamp_48k(timestamp));
             if let Some(client) = client_addr(&pipeline.client)
                 && let Err(error) = pipeline.socket.send_to(&rtp, client)
             {
@@ -1271,7 +1386,13 @@ fn default_monitor() -> String {
 }
 
 /// Spawn the PCM-to-Opus-to-Ogg child.
-fn spawn_audio_child(monitor: &str) -> io::Result<std::process::Child> {
+///
+/// `packet_ms` is the Opus frame duration the client's decoder expects (from
+/// `x-nv-aqos.packetDuration`): libopus refuses to decode a packet longer than
+/// the output buffer the client configured, so the encoder must not exceed it.
+fn spawn_audio_child(monitor: &str, packet_ms: u64) -> io::Result<std::process::Child> {
+    let frame_duration = packet_ms.to_string();
+    let page_duration = (packet_ms * 1000).to_string();
     std::process::Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -1291,9 +1412,9 @@ fn spawn_audio_child(monitor: &str) -> io::Result<std::process::Child> {
             "-b:a",
             "128k",
             "-frame_duration",
-            "20",
+            &frame_duration,
             "-page_duration",
-            "20000",
+            &page_duration,
             "-f",
             "ogg",
             "-",
@@ -1460,6 +1581,43 @@ fn parse_bit_stream_format(body: &[u8]) -> Option<u32> {
         let line = line.trim();
         let line = line.strip_prefix("a=").unwrap_or(line);
         if let Some(value) = line.strip_prefix("x-nv-vqos[0].bitStreamFormat:") {
+            return value.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// The client's `x-nv-aqos.packetDuration` from the ANNOUNCE SDP, if it is a
+/// duration libopus can encode.
+///
+/// Moonlight sizes its Opus decoder buffer from this value, so a packet longer
+/// than it is rejected with `OPUS_BUFFER_TOO_SMALL` and the client plays
+/// nothing. Only known-good durations are accepted; a malformed or unsupported
+/// value keeps the default.
+fn parse_audio_packet_duration(body: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(body).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("a=").unwrap_or(line);
+        if let Some(value) = line.strip_prefix("x-nv-aqos.packetDuration:") {
+            let ms = value.trim().parse().ok()?;
+            return SUPPORTED_AUDIO_FRAME_MS.contains(&ms).then_some(ms);
+        }
+    }
+    None
+}
+
+/// The client's `x-nv-general.featureFlags` from the ANNOUNCE SDP.
+///
+/// The value is a decimal bit field; [`NVFF_AUDIO_ENCRYPTION`] says the client
+/// will decrypt audio, so the host must encrypt it. A missing or malformed
+/// value keeps the historical plaintext behaviour.
+fn parse_feature_flags(body: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(body).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("a=").unwrap_or(line);
+        if let Some(value) = line.strip_prefix("x-nv-general.featureFlags:") {
             return value.trim().parse().ok();
         }
     }
@@ -1750,7 +1908,7 @@ mod tests {
         sessions.launch(&params()).unwrap();
         let mut request = gs_rtsp::Request::new(Method::Announce, "rtsp://host");
         request.body =
-            b"v=0\r\na=x-nv-video[0].packetSize:1392\r\na=x-nv-vqos[0].bitStreamFormat:1\r\n"
+            b"v=0\r\na=x-nv-video[0].packetSize:1392\r\na=x-nv-vqos[0].bitStreamFormat:1\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-general.featureFlags:162\r\n"
                 .to_vec();
         assert_eq!(handle_request(&mut connection, &request).status, 200);
         // 1392 is within the client's buffer but the packetiser ceiling keeps
@@ -1759,6 +1917,67 @@ mod tests {
         const { assert!(RTP_MTU + UDP_IP_HEADER_LEN <= PATH_MTU) };
         // The client picked HEVC, so the encoder must produce it.
         assert_eq!(connection.video_codec, gs_encode::Codec::Hevc);
+        // The audio encoder must match the client decoder's frame duration.
+        assert_eq!(connection.audio_packet_ms, 5);
+        // 162 includes NVFF_AUDIO_ENCRYPTION (0x20), so the payloads must be
+        // encrypted or Moonlight discards every one.
+        assert!(connection.audio_encryption);
+    }
+
+    #[test]
+    fn audio_packet_duration_is_read_from_the_announce() {
+        assert_eq!(
+            parse_audio_packet_duration(b"a=x-nv-aqos.packetDuration:5\r\n"),
+            Some(5)
+        );
+        assert_eq!(
+            parse_audio_packet_duration(b"x-nv-aqos.packetDuration:10"),
+            Some(10)
+        );
+        // Durations libopus cannot encode are ignored, not passed through.
+        assert_eq!(parse_audio_packet_duration(b"a=x-nv-aqos.packetDuration:7"), None);
+        assert_eq!(parse_audio_packet_duration(b"a=x-nv-aqos.packetDuration:nope"), None);
+        assert_eq!(
+            parse_audio_packet_duration(b"a=x-nv-video[0].packetSize:1392"),
+            None
+        );
+    }
+
+    #[test]
+    fn feature_flags_are_read_from_the_announce() {
+        assert_eq!(
+            parse_feature_flags(b"a=x-nv-general.featureFlags:162\r\n"),
+            Some(162)
+        );
+        assert_eq!(parse_feature_flags(b"x-nv-general.featureFlags:32"), Some(32));
+        assert_eq!(
+            parse_feature_flags(b"a=x-nv-vqos[0].bitStreamFormat:1"),
+            None
+        );
+        assert_eq!(parse_feature_flags(b"a=x-nv-general.featureFlags:nope"), None);
+    }
+
+    #[test]
+    fn audio_encryption_matches_moonlights_aes_cbc_iv() {
+        let key = [0x11u8; 16];
+        let encryption = AudioEncryption::new(&key, 7);
+        let opus = b"an Opus frame";
+        let ciphertext = encryption.encrypt(opus, 5).expect("encrypt");
+        // Moonlight builds the IV from big_endian(rikeyid + sequence).
+        let mut iv = [0u8; 16];
+        iv[..4].copy_from_slice(&12u32.to_be_bytes());
+        let plaintext = openssl::symm::decrypt(
+            openssl::symm::Cipher::aes_128_cbc(),
+            &key,
+            Some(&iv),
+            &ciphertext,
+        )
+        .expect("decrypt");
+        assert_eq!(plaintext, opus);
+        // PKCS#7 always pads, and every packet has its own IV.
+        assert_eq!(ciphertext.len() % 16, 0);
+        assert!(ciphertext.len() > opus.len());
+        assert_ne!(ciphertext, encryption.encrypt(opus, 6).unwrap());
     }
 
     #[test]
