@@ -6,7 +6,31 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-17
+
+TV capability release: 1440p60 and 4K30 ceilings with per-mode bitrate
+tiers, single-reference HEVC with GPU colour conversion above 1080p, and
+a fix for the black screen the first TV-caps build showed on 1080p60.
+
 ### Fixed
+
+- **Black screen on 1080p60 with the TV-caps build.** The HEVC tuning
+  commit added `-slices 4` to spread a frame across the TV's decoder
+  cores, but the access-unit assembler groups NALs by assuming every VCL
+  NAL starts a new picture, so each frame hit the wire as four access
+  units sharing one RTP timestamp. Moonlight reads the repeats as
+  retransmissions and drops them, leaving the client waiting forever for
+  a frame it can decode. The flag is removed and a regression test keeps
+  the encoder output single-slice.
+
+- **Duplicate RTP timestamps when the encoder outruns the compositor.** A
+  compositor copy that finishes between presents returns the frame that
+  was already sent, stamped with the same present time; encoding it again
+  put two frames on the wire under one timestamp and Moonlight dropped
+  the repeat. Once the capture pipeline got fast enough this happened on
+  most frames. The capture loop now recycles the buffer and waits for the
+  next present instead, sending anyway only after two seconds of
+  unchanged stamps so a quiescent compositor cannot freeze the stream.
 
 - **`/serverinfo` reports `MaxLumaPixelsHEVC`.** Moonlight decides whether the
   host can encode HEVC from this field and drops HEVC from the codecs it offers

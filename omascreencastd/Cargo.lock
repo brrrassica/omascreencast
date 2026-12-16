@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "gs-capture"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gbm",
  "gs-proto",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "gs-crypto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gs-proto",
  "openssl",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "gs-encode"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gs-proto",
  "nix",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "gs-http"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gs-crypto",
  "gs-proto",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "gs-mdns"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gs-proto",
  "mdns-sd",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "gs-proto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "quick-xml 0.37.5",
  "serde",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "gs-rtsp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gs-proto",
  "openssl",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "gs-stream"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gs-proto",
  "openssl",
@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "osc-daemon"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "gs-capture",
@@ -1211,7 +1211,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "xtask"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "zmij"

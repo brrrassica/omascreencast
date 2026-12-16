@@ -9,7 +9,7 @@
 # home. Fill in sha256sums at release time (`updpkgsums`).
 
 pkgname=omascreencast
-pkgver=0.2.2
+pkgver=0.2.3
 pkgrel=1
 pkgdesc="Moonlight/GameStream (and legacy Chromecast) virtual second monitor for Omarchy"
 arch=('x86_64' 'aarch64')
