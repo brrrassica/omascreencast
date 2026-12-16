@@ -1031,6 +1031,17 @@ fn capture_loop(pipeline: Pipeline) {
         .spawn(move || encode_loop(encoder_pipeline, receiver, recycle_sender));
 
     let mut dropped: u64 = 0;
+    // The compositor stamps every completed copy with the present time of the
+    // frame it copied. A copy that finishes between presents returns the frame
+    // we already have; encoding it again would put two frames on the wire with
+    // the same RTP timestamp, and Moonlight's depacketiser reads the repeat as
+    // a retransmission and drops it — with enough duplicates the client waits
+    // forever for a frame it can start on and shows a black screen. When the
+    // encoder got fast enough to outrun the compositor, this is exactly what
+    // happened. Wait for the next present instead of re-encoding.
+    let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(pipeline.fps.max(1)));
+    let mut last_present = Duration::ZERO;
+    let mut stale: u32 = 0;
     while !pipeline.stop.load(Ordering::SeqCst) {
         // Reclaim what the encoder has finished with before capturing again.
         for buffer in recycle_receiver.try_iter() {
@@ -1038,6 +1049,30 @@ fn capture_loop(pipeline: Pipeline) {
         }
         match capture.next_frame() {
             Ok(Some(meta)) => {
+                if meta.captured_at <= last_present {
+                    // Hand the buffer straight back so the next copy reuses it
+                    // rather than growing a fresh one, then sleep until the
+                    // present that should follow the one we already have.
+                    let data = capture.take_frame_data();
+                    capture.recycle_frame_data(data);
+                    // A compositor that never advanced its timestamps would
+                    // freeze the stream here, so after a second of unchanged
+                    // stamps send the frame anyway: a dropped duplicate costs
+                    // nothing, a frozen stream does.
+                    if stale < 2 * pipeline.fps.max(1) {
+                        stale += 1;
+                        let due = last_present + frame_interval;
+                        let nap = due
+                            .saturating_sub(monotonic_now())
+                            .min(frame_interval)
+                            .max(Duration::from_millis(1));
+                        thread::sleep(nap);
+                        continue;
+                    }
+                } else {
+                    stale = 0;
+                }
+                last_present = meta.captured_at;
                 let frame = CapturedFrame {
                     captured_at: meta.captured_at,
                     data: capture.take_frame_data(),
