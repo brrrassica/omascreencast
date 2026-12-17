@@ -46,7 +46,7 @@ jobs:
           flock /ci/cache/locks/pacman.lock \
             pacman -Syu --noconfirm --needed --overwrite "*" git curl openssl mesa
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Cargo resolves `target/` relative to the workspace root, which is
       # omascreencastd/; point it at the persistent cache.
@@ -85,7 +85,7 @@ jobs:
     name: Python + headless smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -105,7 +105,7 @@ jobs:
     name: golden traces (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - uses: dtolnay/rust-toolchain@master
@@ -127,7 +127,7 @@ jobs:
     runs-on: [self-hosted, opencode-sam]
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run the ignored media smoke test
         working-directory: omascreencastd
         env:
