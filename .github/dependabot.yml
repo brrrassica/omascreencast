@@ -1,0 +1,72 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd/crates/gs-capture"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd/crates/gs-crypto"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd/crates/gs-encode"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd/crates/gs-http"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd/crates/gs-mdns"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd/crates/gs-proto"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd/crates/gs-rtsp"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd/crates/gs-stream"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd/crates/osc-daemon"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "omascreencastd/xtask"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "npm"
+    directory: "upstream-sunshine"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "pip"
+    directory: "upstream-sunshine"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
