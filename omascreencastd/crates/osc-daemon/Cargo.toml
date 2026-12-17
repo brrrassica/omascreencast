@@ -26,7 +26,7 @@ gs-mdns = { path = "../gs-mdns" }
 gs-proto = { workspace = true }
 gs-rtsp = { path = "../gs-rtsp" }
 gs-stream = { path = "../gs-stream" }
-nix = { version = "0.31", features = ["time", "poll"] }
+nix = { version = "0.32", features = ["time", "poll"] }
 openssl = { workspace = true }
 rusty_enet = { workspace = true }
 rustix = { version = "1", features = ["process"] }
