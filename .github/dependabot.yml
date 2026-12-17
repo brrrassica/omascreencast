@@ -3,70 +3,70 @@ updates:
   - package-ecosystem: "cargo"
     directory: "omascreencastd"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "cargo"
     directory: "omascreencastd/crates/gs-capture"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "cargo"
     directory: "omascreencastd/crates/gs-crypto"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "cargo"
     directory: "omascreencastd/crates/gs-encode"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "cargo"
     directory: "omascreencastd/crates/gs-http"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "cargo"
     directory: "omascreencastd/crates/gs-mdns"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "cargo"
     directory: "omascreencastd/crates/gs-proto"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "cargo"
     directory: "omascreencastd/crates/gs-rtsp"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "cargo"
     directory: "omascreencastd/crates/gs-stream"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "cargo"
     directory: "omascreencastd/crates/osc-daemon"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "cargo"
     directory: "omascreencastd/xtask"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "npm"
     directory: "upstream-sunshine"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
   - package-ecosystem: "pip"
     directory: "upstream-sunshine"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     open-pull-requests-limit: 5
