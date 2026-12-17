@@ -9,7 +9,7 @@ repository.workspace = true
 description = "GameStream wire constants, endian helpers, packed structs, and DTOs"
 
 [dependencies]
-quick-xml = "0.41"
+quick-xml = "0.42"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
