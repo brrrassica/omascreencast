@@ -269,6 +269,31 @@ class CleanupTest(_TempPaths):
         self.assertTrue(payload["ok"])
         self.assertEqual(stopped, [777])
 
+    def test_cleanup_stops_stream_before_removing_output(self):
+        events = []
+        self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
+        self.session.find_stream_processes = lambda name: [777]
+        self.session.stop_process = (
+            lambda pid, timeout=6.0: events.append(("stop", pid)) or True)
+        self.session.remove_output = (
+            lambda name: events.append(("remove", name)))
+        payload = self.emit_command(
+            self.session.cmd_cleanup, argparse.Namespace(name="HEADLESS-7"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(events, [("stop", 777), ("remove", "HEADLESS-7")])
+
+    def test_cleanup_keeps_output_when_engine_refuses_to_die(self):
+        self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
+        removed = []
+        self.session.remove_output = removed.append
+        self.session.find_stream_processes = lambda name: [777]
+        self.session.stop_process = lambda pid, timeout=6.0: False
+        payload = self.emit_command(
+            self.session.cmd_cleanup, argparse.Namespace(name="HEADLESS-7"))
+        self.assertFalse(payload["ok"])
+        self.assertIn("did not exit", payload["error"])
+        self.assertEqual(removed, [])
+
 
 class StreamCommandTest(_TempPaths):
     def test_device_command(self):
@@ -479,6 +504,36 @@ class ReconcileTest(_TempPaths):
         # Output already missing: nothing left to remove, engine is the blocker.
         self.assertEqual(removed, [])
 
+    def test_stop_failure_keeps_present_output(self):
+        self.session.save({
+            "version": 1,
+            "active": {"name": "HEADLESS-1", "pid": 123, "phase": "stopped"},
+            "ownedOutputs": ["HEADLESS-1"],
+        })
+        stopped, removed = [], []
+
+        def _refuse(_pid):
+            stopped.append(_pid)
+            return False
+
+        result = self.session.reconcile(
+            monitors=[{"name": "eDP-1"}, {"name": "HEADLESS-1"}],
+            alive=lambda _pid: True,
+            engine=lambda _pid: True,
+            stop=_refuse,
+            remove=removed.append,
+        )
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["cleaned"])
+        self.assertIn("cleanup incomplete", result["reasons"])
+        self.assertEqual(stopped, [123])
+        # The engine survived the stop, so the output must survive with it.
+        self.assertEqual(removed, [])
+        kept = self.session.load()["active"]
+        self.assertEqual(kept["pid"], 123)
+        self.assertEqual(kept["phase"], "stopped")
+        self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
+
     def test_retry_after_failed_stop_cleans_when_engine_gone(self):
         self.session.save({"version": 1, "active": {
             "name": "HEADLESS-1", "pid": 123, "phase": "stopped",
@@ -609,6 +664,51 @@ class KeepAndTeardownTest(_TempPaths):
         self.assertEqual(removed, [])
         self.assertTrue(payload["warnings"])
         self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
+
+    def test_teardown_keeps_record_when_monitors_cannot_be_listed(self):
+        self.session.save({
+            "version": 1,
+            "active": {"name": "HEADLESS-1", "pid": 123, "phase": "casting"},
+            "ownedOutputs": ["HEADLESS-1"],
+        })
+
+        def _fail():
+            raise self.session.SessionError("hyprctl failed")
+
+        self.session.list_monitors = _fail
+        self.session.iter_stream_processes = lambda: []
+        removed = []
+        self.session.remove_output = removed.append
+
+        payload = self.session.teardown()
+        self.assertTrue(payload["ok"])
+        self.assertEqual(removed, [])
+        kept = self.session.load()["active"]
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept["name"], "HEADLESS-1")
+        self.assertEqual(kept["phase"], "stopped")
+        self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
+
+    def test_teardown_keeps_record_when_engine_refuses_to_die(self):
+        self.session.save({
+            "version": 1,
+            "active": {"name": "HEADLESS-1", "pid": 123, "phase": "casting"},
+            "ownedOutputs": ["HEADLESS-1"],
+        })
+        self.session.list_monitors = lambda: [{"name": "eDP-1"}]
+        self.session.pid_is_engine = lambda _pid: True
+        self.session.iter_stream_processes = lambda: []
+        self.session.stop_process = lambda pid, timeout=6.0: False
+        removed = []
+        self.session.remove_output = removed.append
+
+        payload = self.session.teardown()
+        self.assertEqual(removed, [])
+        self.assertIn("stream pid 123 did not exit", payload["warnings"])
+        kept = self.session.load()["active"]
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept["name"], "HEADLESS-1")
+        self.assertEqual(kept["phase"], "stopped")
 
 
 class CreateLifecycleTest(_TempPaths):

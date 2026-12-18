@@ -778,14 +778,16 @@ def reconcile(
                 if not stopped:
                     warnings.append(f"stream pid {pid} did not exit")
             output_missing = bool(name) and name not in names
-            removed = True
-            if name and name in names:
+            removed = False
+            # Only remove the output once the engine is gone (or it is already
+            # missing): a live engine keeps its output (mirrors `cmd_remove`).
+            if name and name in names and stopped:
                 try:
                     remove(name)
+                    removed = True
                 except SessionError as exc:
-                    removed = False
                     warnings.append(str(exc))
-            if name and removed:
+            if name and (output_missing or removed):
                 owned = [item for item in owned if item != name]
                 # The output is gone; keep the later orphan scan from treating
                 # the pre-cleanup monitor snapshot as still-existing output.
@@ -1270,14 +1272,18 @@ def teardown() -> dict:
     active = state.get("active")
     names = set(owned_outputs(state))
     stopped: list[int] = []
+    stop_failed: list[int] = []
 
     if isinstance(active, dict) and active:
         name = str(active.get("name") or "")
         if name:
             names.add(name)
         pid = active.get("pid")
-        if pid and pid_is_engine(pid) and stop_process(pid):
-            stopped.append(int(pid))
+        if pid and pid_is_engine(pid):
+            if stop_process(pid):
+                stopped.append(int(pid))
+            else:
+                stop_failed.append(int(pid))
 
     for pid, output in iter_stream_processes():
         if not output.startswith(HEADLESS_PREFIX):
@@ -1285,6 +1291,8 @@ def teardown() -> dict:
         names.add(output)
         if stop_process(pid):
             stopped.append(pid)
+        else:
+            stop_failed.append(pid)
 
     query_error = ""
     try:
@@ -1311,14 +1319,28 @@ def teardown() -> dict:
         remaining = sorted(name for name in names if name in present and name not in removed)
     else:
         remaining = sorted(names)
-    save({"version": STATE_VERSION, "active": None, "ownedOutputs": remaining})
+    # An incomplete teardown must not erase the session record: when the
+    # monitor query failed or an engine survived the stop, keep a reduced
+    # active record so the next reconciliation/cleanup can retry (mirrors
+    # `reconcile`'s keep-on-incomplete-cleanup logic).
+    incomplete = present is None or bool(stop_failed)
+    kept = None
+    if incomplete and isinstance(active, dict) and active:
+        kept = dict(active)
+        kept["phase"] = "stopped"
+    save({"version": STATE_VERSION, "active": kept, "ownedOutputs": remaining})
     payload: dict = {
         "ok": True,
         "removed": removed,
         "stopped": sorted(set(stopped)),
     }
+    warnings: list[str] = []
     if query_error:
-        payload["warnings"] = [f"could not list monitors: {query_error}"]
+        warnings.append(f"could not list monitors: {query_error}")
+    for pid in stop_failed:
+        warnings.append(f"stream pid {pid} did not exit")
+    if warnings:
+        payload["warnings"] = warnings
     return payload
 
 
@@ -1345,17 +1367,21 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     if name not in _monitor_names(monitors):
         _emit({"ok": True, "removed": False, "name": name})
         return 0
+    # Stop any stream process casting exactly this output first: removing the
+    # output underneath a still-running engine would yank it out (same
+    # stop-before-remove ordering as `cmd_remove` and `teardown`).
+    stopped: list[int] = []
+    for pid in find_stream_processes(name):
+        if not stop_process(pid):
+            _emit({"ok": False, "error": f"stream pid {pid} did not exit",
+                   "name": name, "stopped": sorted(set(stopped))})
+            return 1
+        stopped.append(pid)
     try:
         remove_output(name)
     except SessionError as exc:
         _emit({"ok": False, "error": str(exc)})
         return 1
-    # The output is gone, but a lost-state engine may still be running. Stop
-    # any stream process that was casting exactly this output.
-    stopped: list[int] = []
-    for pid in find_stream_processes(name):
-        if stop_process(pid):
-            stopped.append(pid)
     state = load()
     state["ownedOutputs"] = [item for item in owned_outputs(state) if item != name]
     save(state)
