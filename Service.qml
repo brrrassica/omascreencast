@@ -564,6 +564,21 @@ Item {
     displayApplyProc.running = true
   }
 
+  // Apply a single-field change (display power) immediately instead of as an
+  // M6 trial: turning a display off must stick, not silently revert after the
+  // countdown. display_config.py still refuses to hide the last visible one.
+  // A layout trial already owns the display, so fall back to the trial queue
+  // rather than applying underneath it.
+  function applyDisplayNow(payload) {
+    if (!payload || displayBusy) return
+    if (trialLayout || pendingTrial !== null) {
+      beginDisplayTrial(payload)
+      return
+    }
+    displayError = ""
+    applyDisplayRule(payload)
+  }
+
   // M6 trial: apply provisionally, then auto-revert unless kept.
   function startTrial(payload, previous) {
     trialLayout = {
