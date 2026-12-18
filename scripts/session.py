@@ -1348,17 +1348,27 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     if name not in _monitor_names(monitors):
         _emit({"ok": True, "removed": False, "name": name})
         return 0
-    try:
-        remove_output(name)
-    except SessionError as exc:
-        _emit({"ok": False, "error": str(exc)})
-        return 1
-    # The output is gone, but a lost-state engine may still be running. Stop
-    # any stream process that was casting exactly this output.
+    # A lost-state engine may still be casting into this output: stop it
+    # before removing the output it holds (every other teardown path does the
+    # same). If it refuses to die, keep the output so the retry still has
+    # something to target.
     stopped: list[int] = []
     for pid in find_stream_processes(name):
         if stop_process(pid):
             stopped.append(pid)
+        else:
+            _emit({
+                "ok": False,
+                "name": name,
+                "stopped": sorted(set(stopped)),
+                "error": f"stream pid {pid} did not exit",
+            })
+            return 1
+    try:
+        remove_output(name)
+    except SessionError as exc:
+        _emit({"ok": False, "error": str(exc), "name": name})
+        return 1
     state = load()
     state["ownedOutputs"] = [item for item in owned_outputs(state) if item != name]
     save(state)

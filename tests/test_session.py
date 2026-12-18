@@ -269,6 +269,29 @@ class CleanupTest(_TempPaths):
         self.assertTrue(payload["ok"])
         self.assertEqual(stopped, [777])
 
+    def test_cleanup_stops_the_stream_before_removing_the_output(self):
+        order = []
+        self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
+        self.session.find_stream_processes = lambda name: [777]
+        self.session.stop_process = lambda pid, timeout=6.0: order.append(("stop", pid)) or True
+        self.session.remove_output = lambda name: order.append(("remove", name))
+        payload = self.emit_command(
+            self.session.cmd_cleanup, argparse.Namespace(name="HEADLESS-7"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(order, [("stop", 777), ("remove", "HEADLESS-7")])
+
+    def test_cleanup_keeps_the_output_when_the_stream_survives(self):
+        removed = []
+        self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
+        self.session.find_stream_processes = lambda name: [777]
+        self.session.stop_process = lambda pid, timeout=6.0: False
+        self.session.remove_output = removed.append
+        payload = self.emit_command(
+            self.session.cmd_cleanup, argparse.Namespace(name="HEADLESS-7"))
+        self.assertFalse(payload["ok"])
+        self.assertIn("did not exit", payload["error"])
+        self.assertEqual(removed, [])
+
 
 class StreamCommandTest(_TempPaths):
     def test_device_command(self):
