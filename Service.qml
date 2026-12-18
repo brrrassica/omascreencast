@@ -708,6 +708,19 @@ Item {
     return true
   }
 
+  // Shared failure cleanup for a create that produced no usable session:
+  // the parsed ok:false branch and the abnormal-exit fallback must leave the
+  // same state, or eventPhase sticks on "starting" forever.
+  function handleCreateFailed(error) {
+    lastError = error !== "" ? error : "Could not create the virtual monitor"
+    eventPhase = ""
+    notify(Model.tr(uiLanguage, "cast_failed"), lastError, "critical")
+    if (pendingReconnectDevice !== null) scheduleReconnect()
+    else reconnectAttempts = 0
+    refreshMonitors()
+    refreshSession()
+  }
+
   // --- Google TV remote ------------------------------------------------
   // Open the remote against a discovered device (the DeviceRow remote button).
   function openRemote(device) {
@@ -1357,25 +1370,23 @@ Item {
           root.lastError = ""
           root.userInitiatedStop = false
           root.startEvents()
+          root.refreshMonitors()
+          root.refreshSession()
         } else {
-          root.lastError = r.error !== "" ? r.error : "Could not create the virtual monitor"
-          root.eventPhase = ""
-          root.notify(Model.tr(root.uiLanguage, "cast_failed"), root.lastError, "critical")
-          if (root.pendingReconnectDevice !== null) {
-            root.scheduleReconnect()
-          } else {
-            root.reconnectAttempts = 0
-          }
+          root.handleCreateFailed(r.error)
         }
-        root.refreshMonitors()
-        root.refreshSession()
       }
     }
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
-    onExited: if (root.sessionBusy) root.sessionBusy = false
+    onExited: if (root.sessionBusy) {
+      // No parsable result (spawn failure, crash before printing JSON):
+      // run the same cleanup as the ok:false branch.
+      root.sessionBusy = false
+      root.handleCreateFailed("")
+    }
   }
 
   Process {
