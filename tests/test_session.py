@@ -649,6 +649,33 @@ class KeepAndTeardownTest(_TempPaths):
         self.assertEqual(removed, [])
         self.assertTrue(payload["warnings"])
         self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
+        # The active record is the retry context: it must survive the failed query.
+        self.assertEqual(payload["active"]["phase"], "stopped")
+        self.assertEqual(self.session.load()["active"]["name"], "HEADLESS-1")
+
+    def test_teardown_keeps_active_and_output_when_stream_survives(self):
+        self.session.save({
+            "version": 1,
+            "active": {"name": "HEADLESS-1", "pid": 123, "phase": "casting"},
+            "ownedOutputs": ["HEADLESS-1"],
+        })
+        self.session.list_monitors = lambda: [
+            {"name": "eDP-1"}, {"name": "HEADLESS-1"},
+        ]
+        self.session.iter_stream_processes = lambda: []
+        self.session.pid_is_engine = lambda _pid: True
+        self.session.stop_process = lambda pid, timeout=6.0: False
+        removed = []
+        self.session.remove_output = removed.append
+
+        payload = self.session.teardown()
+        self.assertFalse(payload["ok"])
+        self.assertIn("did not exit", payload["error"])
+        # Never remove the display under a live engine.
+        self.assertEqual(removed, [])
+        self.assertEqual(payload["active"]["phase"], "stopped")
+        self.assertEqual(self.session.load()["active"]["pid"], 123)
+        self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
 
 
 class CreateLifecycleTest(_TempPaths):

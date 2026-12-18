@@ -1273,14 +1273,22 @@ def teardown() -> dict:
     active = state.get("active")
     names = set(owned_outputs(state))
     stopped: list[int] = []
+    stop_failed: list[int] = []
+    # Outputs an engine still holds: removing one would strand a live process.
+    blocked: set[str] = set()
 
     if isinstance(active, dict) and active:
         name = str(active.get("name") or "")
         if name:
             names.add(name)
         pid = active.get("pid")
-        if pid and pid_is_engine(pid) and stop_process(pid):
-            stopped.append(int(pid))
+        if pid and pid_is_engine(pid):
+            if stop_process(pid):
+                stopped.append(int(pid))
+            else:
+                stop_failed.append(int(pid))
+                if name:
+                    blocked.add(name)
 
     for pid, output in iter_stream_processes():
         if not output.startswith(HEADLESS_PREFIX):
@@ -1288,6 +1296,9 @@ def teardown() -> dict:
         names.add(output)
         if stop_process(pid):
             stopped.append(pid)
+        else:
+            stop_failed.append(pid)
+            blocked.add(output)
 
     query_error = ""
     try:
@@ -1302,7 +1313,7 @@ def teardown() -> dict:
     removed: list[str] = []
     if present is not None:
         for name in sorted(names):
-            if name not in present:
+            if name not in present or name in blocked:
                 continue
             try:
                 remove_output(name)
@@ -1314,12 +1325,23 @@ def teardown() -> dict:
         remaining = sorted(name for name in names if name in present and name not in removed)
     else:
         remaining = sorted(names)
-    save({"version": STATE_VERSION, "active": None, "ownedOutputs": remaining})
+    # When the monitor query failed or an engine survived, the active record is
+    # the only remaining pointer to that session: keep a reduced copy so
+    # reconcile can retry instead of discarding name/pid/device/phase.
+    kept_active = None
+    if isinstance(active, dict) and active and (query_error or stop_failed):
+        kept_active = dict(active)
+        kept_active["phase"] = "stopped"
+    save({"version": STATE_VERSION, "active": kept_active, "ownedOutputs": remaining})
     payload: dict = {
-        "ok": True,
+        "ok": not stop_failed,
         "removed": removed,
         "stopped": sorted(set(stopped)),
     }
+    if kept_active is not None:
+        payload["active"] = kept_active
+    if stop_failed:
+        payload["error"] = f"stream pid {stop_failed[0]} did not exit"
     if query_error:
         payload["warnings"] = [f"could not list monitors: {query_error}"]
     return payload
