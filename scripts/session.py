@@ -778,12 +778,15 @@ def reconcile(
                 if not stopped:
                     warnings.append(f"stream pid {pid} did not exit")
             output_missing = bool(name) and name not in names
-            removed = True
-            if name and name in names:
+            # Only drop the output once its engine is gone (or it is already
+            # missing): removing it while the stream survives would yank the
+            # display out from under a live process (mirrors `cmd_remove`).
+            removed = output_missing or not name
+            if name and name in names and stopped:
                 try:
                     remove(name)
+                    removed = True
                 except SessionError as exc:
-                    removed = False
                     warnings.append(str(exc))
             if name and removed:
                 owned = [item for item in owned if item != name]

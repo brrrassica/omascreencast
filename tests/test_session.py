@@ -479,6 +479,23 @@ class ReconcileTest(_TempPaths):
         # Output already missing: nothing left to remove, engine is the blocker.
         self.assertEqual(removed, [])
 
+    def test_keeps_output_when_engine_pid_survives_stop(self):
+        self._active(phase="stopped")
+        removed = []
+        result = self.session.reconcile(
+            monitors=[{"name": "eDP-1"}, {"name": "HEADLESS-1"}],
+            alive=lambda _pid: True,
+            engine=lambda _pid: True,
+            stop=lambda _pid: False,
+            remove=removed.append,
+        )
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["cleaned"])
+        # The engine is still casting into HEADLESS-1: its output must survive.
+        self.assertEqual(removed, [])
+        self.assertEqual(result["active"]["phase"], "stopped")
+        self.assertEqual(self.session.load()["active"]["pid"], 123)
+
     def test_retry_after_failed_stop_cleans_when_engine_gone(self):
         self.session.save({"version": 1, "active": {
             "name": "HEADLESS-1", "pid": 123, "phase": "stopped",
