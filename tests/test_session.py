@@ -677,6 +677,51 @@ class KeepAndTeardownTest(_TempPaths):
         self.assertEqual(self.session.load()["active"]["pid"], 123)
         self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
 
+    def test_teardown_keeps_record_when_monitors_cannot_be_listed(self):
+        self.session.save({
+            "version": 1,
+            "active": {"name": "HEADLESS-1", "pid": 123, "phase": "casting"},
+            "ownedOutputs": ["HEADLESS-1"],
+        })
+
+        def _fail():
+            raise self.session.SessionError("hyprctl failed")
+
+        self.session.list_monitors = _fail
+        self.session.iter_stream_processes = lambda: []
+        removed = []
+        self.session.remove_output = removed.append
+
+        payload = self.session.teardown()
+        self.assertTrue(payload["ok"])
+        self.assertEqual(removed, [])
+        kept = self.session.load()["active"]
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept["name"], "HEADLESS-1")
+        self.assertEqual(kept["phase"], "stopped")
+        self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
+
+    def test_teardown_keeps_record_when_engine_refuses_to_die(self):
+        self.session.save({
+            "version": 1,
+            "active": {"name": "HEADLESS-1", "pid": 123, "phase": "casting"},
+            "ownedOutputs": ["HEADLESS-1"],
+        })
+        self.session.list_monitors = lambda: [{"name": "eDP-1"}]
+        self.session.pid_is_engine = lambda _pid: True
+        self.session.iter_stream_processes = lambda: []
+        self.session.stop_process = lambda pid, timeout=6.0: False
+        removed = []
+        self.session.remove_output = removed.append
+
+        payload = self.session.teardown()
+        self.assertEqual(removed, [])
+        self.assertIn("stream pid 123 did not exit", payload["warnings"])
+        kept = self.session.load()["active"]
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept["name"], "HEADLESS-1")
+        self.assertEqual(kept["phase"], "stopped")
+
 
 class CreateLifecycleTest(_TempPaths):
     def _args(self, **overrides) -> argparse.Namespace:

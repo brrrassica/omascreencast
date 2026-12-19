@@ -788,7 +788,7 @@ def reconcile(
                     removed = True
                 except SessionError as exc:
                     warnings.append(str(exc))
-            if name and removed:
+            if name and (output_missing or removed):
                 owned = [item for item in owned if item != name]
                 # The output is gone; keep the later orphan scan from treating
                 # the pre-cleanup monitor snapshot as still-existing output.
@@ -1338,12 +1338,17 @@ def teardown() -> dict:
         "removed": removed,
         "stopped": sorted(set(stopped)),
     }
+    warnings: list[str] = []
     if kept_active is not None:
         payload["active"] = kept_active
     if stop_failed:
         payload["error"] = f"stream pid {stop_failed[0]} did not exit"
     if query_error:
-        payload["warnings"] = [f"could not list monitors: {query_error}"]
+        warnings.append(f"could not list monitors: {query_error}")
+    for pid in stop_failed:
+        warnings.append(f"stream pid {pid} did not exit")
+    if warnings:
+        payload["warnings"] = warnings
     return payload
 
 
