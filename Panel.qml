@@ -418,6 +418,9 @@ Panel {
   property var detailEdits: ({})
 
   onTrialActiveChanged: if (!trialActive) refreshSelectedEdits()
+  // A direct power apply has no trial to end, so resync the card from live
+  // state when it reports an error instead of keeping the optimistic toggle.
+  onDisplayErrorChanged: if (displayError !== "") refreshSelectedEdits()
 
   function monitorByName(name) {
     var target = String(name || "")
@@ -469,13 +472,14 @@ Panel {
     if (display) saveDisplay(display, detailEdits)
   }
 
-  // Power is a single-field action, so it applies immediately as a trial
-  // (guard_visible_layout still refuses to hide the last visible display).
+  // Power is a single-field action and applies immediately: unlike a layout
+  // edit it is not a trial, so turning a display off is not undone by the
+  // countdown (guard_visible_layout still refuses to hide the last display).
   function toggleSelectedPower() {
     var display = selectedMonitor()
-    if (!display) return
+    if (!display || !service) return
     updateSelected("disabled", detailEdits.disabled !== true)
-    applyDisplay(display, detailEdits)
+    service.applyDisplayNow(Model.displayRulePayload(display, detailEdits))
   }
 
   // --- arranger actions (M4) --------------------------------------------
@@ -1035,8 +1039,8 @@ Panel {
                   text: displayDetails.powered ? "Turn off" : "Turn on"
                   iconText: displayDetails.powered ? "󰐥" : "󰐊"
                   tooltipText: displayDetails.powered
-                    ? "Disable this output (trial)"
-                    : "Enable this output (trial)"
+                    ? "Disable this output"
+                    : "Enable this output"
                   bordered: true
                   foreground: root.foreground
                   fontFamily: root.fontFamily

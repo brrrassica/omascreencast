@@ -564,6 +564,21 @@ Item {
     displayApplyProc.running = true
   }
 
+  // Apply a single-field change (display power) immediately instead of as an
+  // M6 trial: turning a display off must stick, not silently revert after the
+  // countdown. display_config.py still refuses to hide the last visible one.
+  // A layout trial already owns the display, so fall back to the trial queue
+  // rather than applying underneath it.
+  function applyDisplayNow(payload) {
+    if (!payload || displayBusy) return
+    if (trialLayout || pendingTrial !== null) {
+      beginDisplayTrial(payload)
+      return
+    }
+    displayError = ""
+    applyDisplayRule(payload)
+  }
+
   // M6 trial: apply provisionally, then auto-revert unless kept.
   function startTrial(payload, previous) {
     trialLayout = {
@@ -708,6 +723,19 @@ Item {
     return true
   }
 
+  // Shared failure cleanup for a create that produced no usable session:
+  // the parsed ok:false branch and the abnormal-exit fallback must leave the
+  // same state, or eventPhase sticks on "starting" forever.
+  function handleCreateFailed(error) {
+    lastError = error !== "" ? error : "Could not create the virtual monitor"
+    eventPhase = ""
+    notify(Model.tr(uiLanguage, "cast_failed"), lastError, "critical")
+    if (pendingReconnectDevice !== null) scheduleReconnect()
+    else reconnectAttempts = 0
+    refreshMonitors()
+    refreshSession()
+  }
+
   // --- Google TV remote ------------------------------------------------
   // Open the remote against a discovered device (the DeviceRow remote button).
   function openRemote(device) {
@@ -754,6 +782,18 @@ Item {
     if (remoteTargetHost === "" || castRemoteProc.running) return
     castRemoteProc.command = [pythonPath, castEngine, "remote", "--host", remoteTargetHost, String(command)]
     castRemoteProc.running = true
+  }
+
+  // Shared failure cleanup for a stop that produced no usable result: the
+  // parsed ok:false branch and the abnormal-exit fallback must both release
+  // the drop/reconnect state instead of stranding the UI.
+  function handleStopFailed(error) {
+    pendingReconnectDevice = null
+    reconnectAttempts = 0
+    lastError = error !== "" ? error : "Could not stop the session"
+    userInitiatedStop = false
+    handlingDrop = false
+    notify(Model.tr(uiLanguage, "cast_failed"), lastError, "critical")
   }
 
   // Returns true when teardown actually started; false when refused because a
@@ -1357,25 +1397,23 @@ Item {
           root.lastError = ""
           root.userInitiatedStop = false
           root.startEvents()
+          root.refreshMonitors()
+          root.refreshSession()
         } else {
-          root.lastError = r.error !== "" ? r.error : "Could not create the virtual monitor"
-          root.eventPhase = ""
-          root.notify(Model.tr(root.uiLanguage, "cast_failed"), root.lastError, "critical")
-          if (root.pendingReconnectDevice !== null) {
-            root.scheduleReconnect()
-          } else {
-            root.reconnectAttempts = 0
-          }
+          root.handleCreateFailed(r.error)
         }
-        root.refreshMonitors()
-        root.refreshSession()
       }
     }
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
-    onExited: if (root.sessionBusy) root.sessionBusy = false
+    onExited: if (root.sessionBusy) {
+      // No parsable result (spawn failure, crash before printing JSON):
+      // run the same cleanup as the ok:false branch.
+      root.sessionBusy = false
+      root.handleCreateFailed("")
+    }
   }
 
   Process {
@@ -1404,13 +1442,9 @@ Item {
           if (r.warnings.length > 0) root.lastError = r.warnings.join("; ")
           if (reconnectDevice !== null) root.scheduleReconnect()
         } else {
-          root.pendingReconnectDevice = null
-          root.reconnectAttempts = 0
-          root.lastError = r.error !== "" ? r.error : "Could not stop the session"
           // The stop did not happen: a later receiver drop is genuine and must
           // still go through the configured drop policy.
-          root.userInitiatedStop = false
-          root.notify(Model.tr(root.uiLanguage, "cast_failed"), root.lastError, "critical")
+          root.handleStopFailed(r.error)
         }
         root.refreshMonitors()
         root.reconcileSession()
@@ -1423,7 +1457,9 @@ Item {
     onExited: if (root.sessionBusy) {
       // No parsable result: treat the stop as failed as well.
       root.sessionBusy = false
-      root.userInitiatedStop = false
+      root.handleStopFailed("")
+      root.refreshMonitors()
+      root.reconcileSession()
     }
   }
 

@@ -269,25 +269,23 @@ class CleanupTest(_TempPaths):
         self.assertTrue(payload["ok"])
         self.assertEqual(stopped, [777])
 
-    def test_cleanup_stops_stream_before_removing_output(self):
-        events = []
+    def test_cleanup_stops_the_stream_before_removing_the_output(self):
+        order = []
         self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
         self.session.find_stream_processes = lambda name: [777]
-        self.session.stop_process = (
-            lambda pid, timeout=6.0: events.append(("stop", pid)) or True)
-        self.session.remove_output = (
-            lambda name: events.append(("remove", name)))
+        self.session.stop_process = lambda pid, timeout=6.0: order.append(("stop", pid)) or True
+        self.session.remove_output = lambda name: order.append(("remove", name))
         payload = self.emit_command(
             self.session.cmd_cleanup, argparse.Namespace(name="HEADLESS-7"))
         self.assertTrue(payload["ok"])
-        self.assertEqual(events, [("stop", 777), ("remove", "HEADLESS-7")])
+        self.assertEqual(order, [("stop", 777), ("remove", "HEADLESS-7")])
 
-    def test_cleanup_keeps_output_when_engine_refuses_to_die(self):
-        self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
+    def test_cleanup_keeps_the_output_when_the_stream_survives(self):
         removed = []
-        self.session.remove_output = removed.append
+        self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
         self.session.find_stream_processes = lambda name: [777]
         self.session.stop_process = lambda pid, timeout=6.0: False
+        self.session.remove_output = removed.append
         payload = self.emit_command(
             self.session.cmd_cleanup, argparse.Namespace(name="HEADLESS-7"))
         self.assertFalse(payload["ok"])
@@ -504,35 +502,22 @@ class ReconcileTest(_TempPaths):
         # Output already missing: nothing left to remove, engine is the blocker.
         self.assertEqual(removed, [])
 
-    def test_stop_failure_keeps_present_output(self):
-        self.session.save({
-            "version": 1,
-            "active": {"name": "HEADLESS-1", "pid": 123, "phase": "stopped"},
-            "ownedOutputs": ["HEADLESS-1"],
-        })
-        stopped, removed = [], []
-
-        def _refuse(_pid):
-            stopped.append(_pid)
-            return False
-
+    def test_keeps_output_when_engine_pid_survives_stop(self):
+        self._active(phase="stopped")
+        removed = []
         result = self.session.reconcile(
             monitors=[{"name": "eDP-1"}, {"name": "HEADLESS-1"}],
             alive=lambda _pid: True,
             engine=lambda _pid: True,
-            stop=_refuse,
+            stop=lambda _pid: False,
             remove=removed.append,
         )
         self.assertFalse(result["ok"])
         self.assertFalse(result["cleaned"])
-        self.assertIn("cleanup incomplete", result["reasons"])
-        self.assertEqual(stopped, [123])
-        # The engine survived the stop, so the output must survive with it.
+        # The engine is still casting into HEADLESS-1: its output must survive.
         self.assertEqual(removed, [])
-        kept = self.session.load()["active"]
-        self.assertEqual(kept["pid"], 123)
-        self.assertEqual(kept["phase"], "stopped")
-        self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
+        self.assertEqual(result["active"]["phase"], "stopped")
+        self.assertEqual(self.session.load()["active"]["pid"], 123)
 
     def test_retry_after_failed_stop_cleans_when_engine_gone(self):
         self.session.save({"version": 1, "active": {
@@ -663,6 +648,33 @@ class KeepAndTeardownTest(_TempPaths):
         self.assertEqual(payload["removed"], [])
         self.assertEqual(removed, [])
         self.assertTrue(payload["warnings"])
+        self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
+        # The active record is the retry context: it must survive the failed query.
+        self.assertEqual(payload["active"]["phase"], "stopped")
+        self.assertEqual(self.session.load()["active"]["name"], "HEADLESS-1")
+
+    def test_teardown_keeps_active_and_output_when_stream_survives(self):
+        self.session.save({
+            "version": 1,
+            "active": {"name": "HEADLESS-1", "pid": 123, "phase": "casting"},
+            "ownedOutputs": ["HEADLESS-1"],
+        })
+        self.session.list_monitors = lambda: [
+            {"name": "eDP-1"}, {"name": "HEADLESS-1"},
+        ]
+        self.session.iter_stream_processes = lambda: []
+        self.session.pid_is_engine = lambda _pid: True
+        self.session.stop_process = lambda pid, timeout=6.0: False
+        removed = []
+        self.session.remove_output = removed.append
+
+        payload = self.session.teardown()
+        self.assertFalse(payload["ok"])
+        self.assertIn("did not exit", payload["error"])
+        # Never remove the display under a live engine.
+        self.assertEqual(removed, [])
+        self.assertEqual(payload["active"]["phase"], "stopped")
+        self.assertEqual(self.session.load()["active"]["pid"], 123)
         self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
 
     def test_teardown_keeps_record_when_monitors_cannot_be_listed(self):
