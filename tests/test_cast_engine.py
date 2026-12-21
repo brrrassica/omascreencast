@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib.util
+import io
 import sys
 import threading
 import time
@@ -484,6 +485,58 @@ class SegmenterDebugDumpTest(unittest.TestCase):
         log.warning.assert_called_once()
         self.cast._debug_dump(path, b"second", log, state)
         path.write_bytes.assert_called_once()
+
+
+class ReadBoxValidationTest(unittest.TestCase):
+    """Invalid ISO-BMFF box sizes must be rejected, not read to EOF (#147)."""
+
+    def setUp(self):
+        self.cast = _load()
+
+    @staticmethod
+    def _box_header(size, typ=b"moov"):
+        return size.to_bytes(4, "big") + typ
+
+    def test_normal_box_accepted(self):
+        stream = io.BytesIO(self._box_header(8) + b"")
+        typ, box = self.cast.read_box(stream)
+        self.assertEqual(typ, b"moov")
+        self.assertEqual(box, self._box_header(8))
+
+    def test_extended_box_accepted(self):
+        payload = b"payload"
+        stream = io.BytesIO(
+            self._box_header(1) + (16 + len(payload)).to_bytes(8, "big") + payload
+        )
+        typ, box = self.cast.read_box(stream)
+        self.assertEqual(typ, b"moov")
+        self.assertEqual(len(box), 16 + len(payload))
+
+    def test_box_to_eof_accepted(self):
+        stream = io.BytesIO(self._box_header(0) + b"rest of data")
+        typ, box = self.cast.read_box(stream)
+        self.assertEqual(typ, b"moov")
+        self.assertEqual(box, self._box_header(0) + b"rest of data")
+
+    def test_undersized_box_rejected(self):
+        for size in range(1, 8):
+            with self.subTest(size=size):
+                stream = io.BytesIO(self._box_header(size) + b"junk")
+                self.assertEqual(self.cast.read_box(stream), (None, None))
+
+    def test_undersized_extended_box_rejected(self):
+        for size in range(1, 16):
+            with self.subTest(size=size):
+                stream = io.BytesIO(self._box_header(1) + size.to_bytes(8, "big"))
+                self.assertEqual(self.cast.read_box(stream), (None, None))
+
+    def test_truncated_extended_header_rejected(self):
+        stream = io.BytesIO(self._box_header(1) + b"\x00")
+        self.assertEqual(self.cast.read_box(stream), (None, None))
+
+    def test_truncated_header_rejected(self):
+        stream = io.BytesIO(b"\x00\x00\x00")
+        self.assertEqual(self.cast.read_box(stream), (None, None))
 
 
 class StreamSetupUnwindTest(unittest.TestCase):
