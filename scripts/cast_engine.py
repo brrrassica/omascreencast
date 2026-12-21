@@ -1470,8 +1470,13 @@ def cmd_stream(args: argparse.Namespace) -> int:
         args.device, args.host, args.output, args.codec, args.fps, args.bitrate, args.port,
     )
     # Register early so the panel sees "starting" and `remove` can always find us.
+    # Write the output under `name`: that is the key every lifecycle consumer
+    # in session.py reads (`reconcile`, `remove`, `status`); `output` is kept
+    # for the frontend's `name || output` fallback.
     session_state.update_active({
         "pid": os.getpid(),
+        "name": args.output,
+        "ownedBy": session_state.OWNER,
         "output": args.output,
         "phase": "starting",
     })
@@ -1711,6 +1716,17 @@ def cmd_stream(args: argparse.Namespace) -> int:
             "type": "phase", "phase": "error",
             "detail": f"could not start capture pipeline: {exc}",
         })
+    except Exception as exc:  # noqa: BLE001
+        # Any other crash in the stream body (e.g. a pychromecast protocol
+        # error, or a runtime failure in the segmenter/HTTP paths) must also
+        # surface as an error phase: falling through to the finally below
+        # would report a clean stop for a crashed cast (#94 agreement).
+        terminal_phase = "error"
+        failed = True
+        emit({
+            "type": "phase", "phase": "error",
+            "detail": f"stream failed: {exc}",
+        })
     finally:
         if mc is not None and 'listener' in locals():
             try:
@@ -1851,6 +1867,12 @@ def main() -> int:
         # ffmpeg spawn failure in cmd_stream) must surface as a machine
         # readable phase event, not a raw traceback: the panel keys on
         # `phase: "error"` and `session.py events` follows this stdout.
+        emit({"type": "phase", "phase": "error",
+              "detail": f"{args.command} failed: {exc}"})
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        # Same contract for every other runtime error: a raw traceback would
+        # break the JSONL stdout the panel and `events` parse.
         emit({"type": "phase", "phase": "error",
               "detail": f"{args.command} failed: {exc}"})
         return 1

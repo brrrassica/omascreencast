@@ -945,10 +945,6 @@ def _create(args: argparse.Namespace) -> int:
             "startedAt": _now(),
             "logOffset": log_offset,
         }
-        owned = owned_outputs()
-        if created_name not in owned:
-            owned.append(created_name)
-        save({"version": STATE_VERSION, "active": active, "ownedOutputs": owned})
 
         command = stream_command(
             created_name,
@@ -966,7 +962,14 @@ def _create(args: argparse.Namespace) -> int:
             raise SessionError(f"could not start the cast engine: {exc}") from exc
         if not pid:
             raise SessionError("could not start the cast engine")
-        active = update_active({"pid": pid}) or active
+        # Persist the pid with the starting record in one atomic save: a
+        # pid-less "starting" record makes a concurrent `reconcile`/`events`
+        # treat the healthy engine as dead and tear it down.
+        active["pid"] = pid
+        owned = owned_outputs()
+        if created_name not in owned:
+            owned.append(created_name)
+        save({"version": STATE_VERSION, "active": active, "ownedOutputs": owned})
 
         # A missing pychromecast / bad port fails within this short window.
         time.sleep(CREATE_HEALTH_DELAY)
