@@ -226,10 +226,20 @@ def cmd_key(args: argparse.Namespace) -> int:
             emit({"type": "error", "reason": "unreachable",
                   "detail": f"cannot connect to {host}: {exc}"})
             return 1
-        remote.send_key_command(key)
-        # Give the message a moment to flush before dropping the connection.
-        await asyncio.sleep(0.1)
-        remote.disconnect()
+        try:
+            remote.send_key_command(key)
+            # Give the message a moment to flush before dropping the connection.
+            await asyncio.sleep(0.1)
+        except Exception as exc:  # noqa: BLE001 - surfaced as one error line
+            emit({"type": "error", "reason": "send_failed",
+                  "detail": f"cannot send {key} to {host}: {exc}"})
+            return 1
+        finally:
+            # The connection must never leak, even when the send fails.
+            try:
+                remote.disconnect()
+            except Exception:  # noqa: BLE001 - best-effort teardown
+                pass
         emit({"type": "key_sent", "host": host, "key": key})
         return 0
 
