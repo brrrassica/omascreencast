@@ -439,9 +439,13 @@ def read_box(stream) -> tuple[bytes | None, bytes | None]:
         if len(ext) < 8:
             return None, None
         size = int.from_bytes(ext, "big")
+        if size < 16:
+            return None, None
         return typ, hdr + ext + stream.read(size - 16)
     if size == 0:
         return typ, hdr + stream.read()
+    if size < 8:
+        return None, None
     return typ, hdr + stream.read(size - 8)
 
 
