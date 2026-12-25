@@ -1003,6 +1003,25 @@ class EventsTest(_TempPaths):
         self.assertEqual(messages[-1]["phase"], "stopped")
         self.assertEqual(messages[-1]["detail"], "stream not started")
 
+    def test_events_without_offset_starts_at_log_end(self):
+        self.session.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        stale = '{"type":"phase","phase":"idle","detail":"previous run"}\n'
+        self.session.STREAM_LOG.write_text(stale, encoding="utf-8")
+        # No logOffset: a legacy record. Replaying the stale terminal line
+        # would make the follower report idle for a live session.
+        self.session.save({"version": 1, "active": {
+            "name": "HEADLESS-1", "pid": 999, "phase": "casting",
+        }})
+        self.session.pid_is_engine = lambda pid: False
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.session.cmd_events(argparse.Namespace(interval=0.01))
+        messages = [json.loads(line) for line in out.getvalue().splitlines() if line]
+        self.assertEqual([m["phase"] for m in messages], ["stopped"])
+        self.assertEqual(messages[0]["detail"], "stream exited")
+        self.assertEqual(
+            self.session.load()["active"]["logOffset"], len(stale))
+
 
 class RearrangeTest(_TempPaths):
     def test_rearrange_places_virtual_right_of_primary(self):

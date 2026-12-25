@@ -1226,10 +1226,28 @@ def cmd_events(args: argparse.Namespace) -> int:
     if not isinstance(active, dict) or not active:
         _emit({"type": "phase", "phase": "idle", "detail": "no active session"})
         return 0
-    try:
-        offset = int(active.get("logOffset") or 0)
-    except (TypeError, ValueError):
-        offset = 0
+    raw_offset = active.get("logOffset")
+    defaulted_offset = False
+    if raw_offset is None:
+        # Legacy/corrupted record: start at the current end so an old terminal
+        # phase from a previous run is never replayed as this session's state.
+        offset = stream_log_offset()
+        defaulted_offset = True
+    else:
+        try:
+            offset = int(raw_offset)
+        except (TypeError, ValueError):
+            offset = stream_log_offset()
+            defaulted_offset = True
+        else:
+            if offset < 0:
+                offset = stream_log_offset()
+                defaulted_offset = True
+    if defaulted_offset:
+        try:
+            update_active({"logOffset": offset})
+        except OSError:
+            pass
     pid = active.get("pid")
     buffer = ""
     while True:
