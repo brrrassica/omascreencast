@@ -1528,8 +1528,18 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
-    onExited: if (root.sessionBusy && root.keepOp === root.sessionOp)
+    onExited: {
+      if (!(root.sessionBusy && root.keepOp === root.sessionOp)) return
+      // Abnormal keep exit (crash/spawn failure, no stdout result): run the
+      // same cleanup as the stdout path so drop state and the op guard cannot
+      // be stranded, and surface the failure instead of failing silently.
+      root.keepOp = -1
       root.sessionBusy = false
+      root.handlingDrop = false
+      root.lastError = "Could not keep the virtual output"
+      root.notify(Model.tr(root.uiLanguage, "cast_failed"), root.lastError, "critical")
+      root.refreshMonitors()
+    }
   }
 
   // M6: idempotent teardown for plugin disable/remove or the IPC surface.
