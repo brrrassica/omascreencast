@@ -1719,8 +1719,20 @@ Item {
     property var device: null
     repeat: false
     onTriggered: {
-      if (device && !root.sessionBusy && !root.casting)
-        root.connectDevice(device, root.connectOptions(), true)
+      if (!device) return
+      if (root.casting) {
+        // Already connected: the pending retry is moot.
+        root.pendingReconnectDevice = null
+        return
+      }
+      if (root.sessionBusy) {
+        // Another operation owns the state file: re-arm with the same attempt
+        // (no extra backoff consumed) instead of silently dropping the retry.
+        reconnectTimer.interval = 3000
+        reconnectTimer.restart()
+        return
+      }
+      root.connectDevice(device, root.connectOptions(), true)
     }
   }
 
