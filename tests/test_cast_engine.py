@@ -512,11 +512,28 @@ class ReadBoxValidationTest(unittest.TestCase):
         self.assertEqual(typ, b"moov")
         self.assertEqual(len(box), 16 + len(payload))
 
-    def test_box_to_eof_accepted(self):
+    def test_box_to_eof_rejected(self):
+        # size == 0 means "extend to EOF"; on the endless ffmpeg pipe that is
+        # an unbounded read, so it is rejected like a malformed size (#152).
         stream = io.BytesIO(self._box_header(0) + b"rest of data")
-        typ, box = self.cast.read_box(stream)
-        self.assertEqual(typ, b"moov")
-        self.assertEqual(box, self._box_header(0) + b"rest of data")
+        self.assertEqual(self.cast.read_box(stream), (None, None))
+
+    def test_box_to_eof_never_reads_unbounded(self):
+        class Pipe:
+            def __init__(self, data):
+                self.data = data
+                self.calls = []
+
+            def read(self, n=-1):
+                self.calls.append(n)
+                if n is None or n < 0:
+                    raise AssertionError("read_box issued an unbounded read")
+                chunk, self.data = self.data[:n], self.data[n:]
+                return chunk
+
+        stream = Pipe(self._box_header(0) + b"rest of data")
+        self.assertEqual(self.cast.read_box(stream), (None, None))
+        self.assertNotIn(-1, stream.calls)
 
     def test_undersized_box_rejected(self):
         for size in range(1, 8):

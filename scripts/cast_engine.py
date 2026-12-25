@@ -443,7 +443,10 @@ def read_box(stream) -> tuple[bytes | None, bytes | None]:
             return None, None
         return typ, hdr + ext + stream.read(size - 16)
     if size == 0:
-        return typ, hdr + stream.read()
+        # A box-to-EOF sentinel has no bounded length. On the live ffmpeg
+        # stdout pipe stream.read() would block until EOF and buffer the whole
+        # remaining stream, so treat it as unsupported and stop parsing.
+        return None, None
     if size < 8:
         return None, None
     return typ, hdr + stream.read(size - 8)
