@@ -1291,13 +1291,20 @@ def cmd_events(args: argparse.Namespace) -> int:
                 return 0
             time.sleep(interval)
             continue
+        if current_phase in TERMINAL_PHASES and not current_pid:
+            # A persisted terminal record needs no log line to end the
+            # follower: keep() writes "disconnected" with no pid, and leaving
+            # the process spinning keeps QML's eventsProc from ever restarting.
+            if current_phase == "stopped":
+                _emit({"type": "phase", "phase": "idle", "detail": "stopped"})
+            else:
+                _emit({"type": "phase", "phase": current_phase,
+                       "detail": str(current.get("detail") or current_phase)})
+            return 0
         if current_pid:
             pid = current_pid
         if pid and not pid_is_engine(pid):
             _emit({"type": "phase", "phase": "stopped", "detail": "stream exited"})
-            return 0
-        if str(current.get("phase") or "") == "stopped" and not current.get("pid"):
-            _emit({"type": "phase", "phase": "idle", "detail": "stopped"})
             return 0
         time.sleep(interval)
 
