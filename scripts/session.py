@@ -118,6 +118,32 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _seconds_since(timestamp) -> float | None:
+    """Age in seconds of an ``_now()``-style timestamp, or None if unparseable."""
+    from datetime import datetime, timezone
+
+    try:
+        when = datetime.strptime(str(timestamp), "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return None
+    return (datetime.now(timezone.utc) - when.replace(tzinfo=timezone.utc)).total_seconds()
+
+
+def _same_active(left, right) -> bool:
+    """True when two active records describe the same session incarnation.
+
+    Compares the fields a concurrent writer would change (name and pid): the
+    phase can legitimately move on without that being a different session.
+    """
+    left = left if isinstance(left, dict) and left else None
+    right = right if isinstance(right, dict) and right else None
+    if left is None or right is None:
+        return left is right
+    if str(left.get("name") or "") != str(right.get("name") or ""):
+        return False
+    return left.get("pid") == right.get("pid")
+
+
 def load() -> dict:
     """Return the session state; a missing/corrupt file is an empty state."""
     if not STATE_FILE.exists():
@@ -741,6 +767,9 @@ def reconcile(
     state = load()
     active = state.get("active")
     owned = owned_outputs(state)
+    snapshot_active = active
+    snapshot_owned = set(owned)
+    removed_names: set[str] = set()
     result = {
         "ok": True,
         "cleaned": False,
@@ -790,6 +819,7 @@ def reconcile(
                     warnings.append(str(exc))
             if name and (output_missing or removed):
                 owned = [item for item in owned if item != name]
+                removed_names.add(name)
                 # The output is gone; keep the later orphan scan from treating
                 # the pre-cleanup monitor snapshot as still-existing output.
                 names.discard(name)
@@ -846,6 +876,7 @@ def reconcile(
             orphans.append(name)
             continue
         cleaned_orphans.append(name)
+        removed_names.add(name)
         owned = [item for item in owned if item != name]
 
     owned_changed = state.get("ownedOutputs") != owned
@@ -853,7 +884,36 @@ def reconcile(
     if (result["cleaned"] or active_updated or cleaned_orphans
             or result["active"] is None or owned_changed):
         try:
-            save(state)
+            with _state_lock():
+                # Re-read under the lock: the engine, a second create or the
+                # panel may have written since our snapshot. Merge their record
+                # and registry instead of clobbering them with stale values.
+                fresh = load()
+                fresh_active = fresh.get("active")
+                if _same_active(snapshot_active, fresh_active):
+                    if result["cleaned"]:
+                        fresh["active"] = None
+                    elif active_updated:
+                        fresh["active"] = state.get("active")
+                else:
+                    # A concurrent writer owns the record now: keep its version.
+                    result["active"] = fresh_active
+                    if isinstance(fresh_active, dict) and fresh_active:
+                        result["cleaned"] = False
+                keep_name = str((result["active"] or {}).get("name") or "")
+                fresh_owned = owned_outputs(fresh)
+                # Drop outputs we physically removed even if a concurrent writer
+                # re-added them: the display no longer exists.
+                fresh_owned = [n for n in fresh_owned if n not in removed_names]
+                # Prune names this snapshot proved gone, but only ones we
+                # inspected: a concurrent create's output may not have appeared
+                # in the monitor list yet and must not be forgotten.
+                fresh_owned = [
+                    n for n in fresh_owned
+                    if not (n in snapshot_owned and n not in names and n != keep_name)
+                ]
+                fresh["ownedOutputs"] = fresh_owned
+                _save_unlocked(fresh)
         except OSError as exc:
             result["ok"] = False
             result["error"] = f"failed to persist session state: {exc}"
@@ -887,11 +947,27 @@ def _validate_choice(args: argparse.Namespace) -> None:
         raise SessionError(f"invalid --scale {args.scale!r}")
 
 
+def _rollback_create(created_name: str) -> None:
+    """Undo this create's state without clobbering a concurrent session."""
+    with _state_lock():
+        state = load()
+        current = state.get("active")
+        if (not isinstance(current, dict) or not current
+                or str(current.get("name") or "") == created_name):
+            state["active"] = None
+        state["version"] = STATE_VERSION
+        state["ownedOutputs"] = [
+            name for name in owned_outputs(state) if name != created_name
+        ]
+        _save_unlocked(state)
+
+
 def _create(args: argparse.Namespace) -> int:
     _validate_choice(args)
 
     state = load()
     existing = state.get("active")
+    stale_name = ""
     if isinstance(existing, dict) and existing:
         running = bool(existing.get("pid")) and pid_is_engine(existing.get("pid"))
         if running and existing.get("phase") != "stopped":
@@ -962,14 +1038,29 @@ def _create(args: argparse.Namespace) -> int:
             raise SessionError(f"could not start the cast engine: {exc}") from exc
         if not pid:
             raise SessionError("could not start the cast engine")
-        # Persist the pid with the starting record in one atomic save: a
+        # Persist the pid with the starting record under the state lock: a
         # pid-less "starting" record makes a concurrent `reconcile`/`events`
-        # treat the healthy engine as dead and tear it down.
+        # treat the healthy engine as dead and tear it down, and an unlocked
+        # save could clobber an engine-side pid/phase update.
         active["pid"] = pid
-        owned = owned_outputs()
-        if created_name not in owned:
-            owned.append(created_name)
-        save({"version": STATE_VERSION, "active": active, "ownedOutputs": owned})
+        with _state_lock():
+            fresh = load()
+            fresh_active = fresh.get("active")
+            if (isinstance(fresh_active, dict) and fresh_active
+                    and str(fresh_active.get("name") or "")
+                    not in ("", created_name, stale_name)):
+                # A second create claimed the session while this one spawned:
+                # abort ours instead of overwriting its live record.
+                raise SessionError(
+                    "another session was created concurrently ("
+                    + (str(fresh_active.get("name") or "") or "unknown") + ")"
+                )
+            fresh_owned = owned_outputs(fresh)
+            if created_name not in fresh_owned:
+                fresh_owned.append(created_name)
+            fresh["active"] = active
+            fresh["ownedOutputs"] = fresh_owned
+            _save_unlocked(fresh)
 
         # A missing pychromecast / bad port fails within this short window.
         time.sleep(CREATE_HEALTH_DELAY)
@@ -992,7 +1083,7 @@ def _create(args: argparse.Namespace) -> int:
             except SessionError:
                 pass
         try:
-            clear_active(remove_owned=created_name)
+            _rollback_create(created_name)
         except OSError:
             # Rollback is best effort; surface the original failure below.
             pass
@@ -1045,7 +1136,24 @@ def cmd_remove(args: argparse.Namespace) -> int:
 
     # Keep the name in the owned registry when removal failed so the next
     # reconciliation retries it instead of leaking the output forever.
-    clear_active(remove_owned=name if removed else "")
+    try:
+        with _state_lock():
+            state = load()
+            current = state.get("active")
+            # Only clear the record we handled: a concurrent create may have
+            # replaced it, and must not be dropped by this stale remove.
+            if not isinstance(current, dict) or not current or \
+                    str(current.get("name") or "") == name:
+                state["active"] = None
+            state["version"] = STATE_VERSION
+            owned = owned_outputs(state)
+            if removed:
+                owned = [item for item in owned if item != name]
+            state["ownedOutputs"] = owned
+            _save_unlocked(state)
+    except OSError as exc:
+        warnings.append(str(exc))
+        removed = False
     payload: dict = {"ok": True, "active": None, "removed": removed, "name": name}
     if warnings:
         payload["warnings"] = warnings
@@ -1335,7 +1443,39 @@ def teardown() -> dict:
     if isinstance(active, dict) and active and (query_error or stop_failed):
         kept_active = dict(active)
         kept_active["phase"] = "stopped"
-    save({"version": STATE_VERSION, "active": kept_active, "ownedOutputs": remaining})
+    assessed = set(names)
+    removed_names = set(removed)
+    try:
+        with _state_lock():
+            fresh = load()
+            fresh_active = fresh.get("active")
+            if _same_active(active, fresh_active):
+                fresh["active"] = kept_active
+            elif kept_active is None:
+                # A concurrent create installed a live session: keep it rather
+                # than clearing state this teardown never owned.
+                kept_active = fresh_active
+            elif isinstance(fresh_active, dict) and fresh_active:
+                # Keep the fresher pid/device and layer our reduced phase on it.
+                merged = dict(fresh_active)
+                merged.update(kept_active)
+                fresh["active"] = merged
+                kept_active = merged
+            else:
+                fresh["active"] = kept_active
+            fresh_owned = owned_outputs(fresh)
+            # Drop what we removed and prune names this teardown assessed as
+            # gone, but preserve outputs a concurrent writer added meanwhile.
+            fresh_owned = [
+                name for name in fresh_owned
+                if name not in removed_names
+                and not (name in assessed and name not in remaining)
+            ]
+            fresh["ownedOutputs"] = fresh_owned
+            _save_unlocked(fresh)
+    except OSError as exc:
+        # Rollback is best effort; report it alongside the teardown result.
+        query_error = query_error or str(exc)
     payload: dict = {
         "ok": not stop_failed,
         "removed": removed,
@@ -1399,9 +1539,12 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     except SessionError as exc:
         _emit({"ok": False, "error": str(exc), "name": name})
         return 1
-    state = load()
-    state["ownedOutputs"] = [item for item in owned_outputs(state) if item != name]
-    save(state)
+    with _state_lock():
+        state = load()
+        state["ownedOutputs"] = [
+            item for item in owned_outputs(state) if item != name
+        ]
+        _save_unlocked(state)
     payload: dict = {"ok": True, "removed": True, "name": name}
     if stopped:
         payload["stopped"] = stopped

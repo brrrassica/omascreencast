@@ -333,7 +333,48 @@ class ReconcileTest(_TempPaths):
         self.assertEqual(stopped, [])
         self.assertEqual(result["orphans"], [])
 
-    def test_pruned_owned_outputs_are_persisted_for_active_session(self):
+    def test_concurrent_engine_update_is_not_clobbered(self):
+        self._active()
+        # The output vanished, so reconcile would clear the record. The engine
+        # registers a fresh pid while we stop it: that update must survive.
+        def _stop(_pid):
+            self.session.update_active({"pid": 456, "phase": "casting"})
+            return True
+
+        result = self.session.reconcile(
+            monitors=[{"name": "eDP-1"}],
+            alive=lambda _pid: True,
+            engine=lambda _pid: True,
+            stop=_stop,
+            remove=lambda _name: None,
+        )
+        loaded = self.session.load()
+        self.assertEqual(loaded["active"]["pid"], 456)
+        self.assertEqual(result["active"]["pid"], 456)
+        self.assertFalse(result["cleaned"])
+
+    def test_reconcile_saves_under_the_state_lock(self):
+        self._active(pid=None, phase="stopped")
+        held = []
+        real_lock = self.session._state_lock
+        real_save = self.session._save_unlocked
+
+        @contextlib.contextmanager
+        def _lock():
+            with real_lock():
+                held.append(True)
+                try:
+                    yield
+                finally:
+                    held.pop()
+
+        def _save(state):
+            self.assertTrue(held, "reconcile saved without the state lock")
+            real_save(state)
+
+        with mock.patch.object(self.session, "_state_lock", _lock), \
+             mock.patch.object(self.session, "_save_unlocked", _save):
+            self.session.reconcile(monitors=[{"name": "eDP-1"}])
         self.session.save({
             "version": 1,
             "active": {"name": "HEADLESS-1", "pid": 123, "phase": "casting"},
@@ -762,6 +803,70 @@ class CreateLifecycleTest(_TempPaths):
         self.assertEqual(len(spawned), 1)
         self.assertEqual(self.session.load()["active"]["pid"], 4242)
 
+    def test_create_saves_under_the_state_lock(self):
+        self.session.CREATE_HEALTH_DELAY = 0
+        self.session.list_monitors = lambda: [
+            {"name": "eDP-1", "focused": True, "x": 0, "y": 0,
+             "width": 1920, "height": 1080, "scale": 1},
+            {"name": "HEADLESS-1"},
+        ]
+        self.session.create_headless_output = lambda name: ("HEADLESS-1", [])
+        self.session.apply_arrangement = lambda *a, **k: None
+        self.session.spawn_stream = lambda cmd: 4242
+        self.session.pid_alive = lambda pid: True
+        held = []
+        real_lock = self.session._state_lock
+        real_save = self.session._save_unlocked
+
+        @contextlib.contextmanager
+        def _lock():
+            with real_lock():
+                held.append(True)
+                try:
+                    yield
+                finally:
+                    held.pop()
+
+        def _save(state):
+            self.assertTrue(held, "create saved without the state lock")
+            real_save(state)
+
+        with mock.patch.object(self.session, "_state_lock", _lock), \
+             mock.patch.object(self.session, "_save_unlocked", _save):
+            payload = self.emit_command(self.session.cmd_create, self._args())
+        self.assertTrue(payload["ok"])
+
+    def test_create_refuses_to_clobber_a_concurrent_session(self):
+        self.session.CREATE_HEALTH_DELAY = 0
+        removed, stopped = [], []
+        self.session.list_monitors = lambda: [
+            {"name": "eDP-1", "focused": True, "x": 0, "y": 0,
+             "width": 1920, "height": 1080, "scale": 1},
+            {"name": "HEADLESS-1"},
+        ]
+        self.session.create_headless_output = lambda name: ("HEADLESS-1", [])
+        self.session.apply_arrangement = lambda *a, **k: None
+        self.session.remove_output = removed.append
+        self.session.stop_process = lambda pid, timeout=0: stopped.append(pid) or True
+
+        def _spawn(_cmd):
+            # Another create claims the session while this one is spawning.
+            self.session.save({"version": 1, "active": {
+                "name": "HEADLESS-9", "pid": 999, "phase": "starting",
+            }})
+            return 4242
+
+        self.session.spawn_stream = _spawn
+
+        payload = self.emit_command(self.session.cmd_create, self._args())
+        self.assertFalse(payload["ok"])
+        self.assertIn("concurrently", payload["error"])
+        # Our engine/output are unwound, but the other session's record stays.
+        self.assertEqual(stopped, [4242])
+        self.assertEqual(removed, ["HEADLESS-1"])
+        self.assertEqual(self.session.load()["active"]["name"], "HEADLESS-9")
+        self.assertNotIn("HEADLESS-1", self.session.load()["ownedOutputs"])
+
     def test_create_rolls_back_when_stream_dies(self):
         self.session.CREATE_HEALTH_DELAY = 0
         removed = []
@@ -828,7 +933,7 @@ class CreateLifecycleTest(_TempPaths):
         def fail_save(_state):
             raise OSError("disk full")
 
-        self.session.save = fail_save
+        self.session._save_unlocked = fail_save
 
         payload = self.emit_command(self.session.cmd_create, self._args())
         self.assertFalse(payload["ok"])
@@ -980,6 +1085,52 @@ class RemoveTest(_TempPaths):
         self.assertIsNotNone(active)
         self.assertEqual(active["pid"], 321)
         self.assertEqual(active["phase"], "stopped")
+
+    def test_remove_does_not_clear_a_concurrent_new_session(self):
+        self.session.save({"version": 1, "active": {
+            "name": "HEADLESS-1", "pid": 321, "phase": "casting",
+        }})
+
+        def _remove(_name):
+            # A new session replaces the record while remove is running.
+            self.session.save({"version": 1, "active": {
+                "name": "HEADLESS-2", "pid": 654, "phase": "casting",
+            }})
+
+        self.session.stop_process = lambda pid, timeout=0: True
+        self.session.remove_output = _remove
+        payload = self.emit_command(self.session.cmd_remove, argparse.Namespace())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(self.session.load()["active"]["name"], "HEADLESS-2")
+
+    def test_remove_saves_under_the_state_lock(self):
+        self.session.save({"version": 1, "active": {
+            "name": "HEADLESS-1", "pid": 321, "phase": "casting",
+        }})
+        self.session.stop_process = lambda pid, timeout=0: True
+        self.session.remove_output = lambda _name: None
+        held = []
+        real_lock = self.session._state_lock
+        real_save = self.session._save_unlocked
+
+        @contextlib.contextmanager
+        def _lock():
+            with real_lock():
+                held.append(True)
+                try:
+                    yield
+                finally:
+                    held.pop()
+
+        def _save(state):
+            self.assertTrue(held, "remove saved without the state lock")
+            real_save(state)
+
+        with mock.patch.object(self.session, "_state_lock", _lock), \
+             mock.patch.object(self.session, "_save_unlocked", _save):
+            payload = self.emit_command(
+                self.session.cmd_remove, argparse.Namespace())
+        self.assertTrue(payload["ok"])
 
 
 if __name__ == "__main__":
