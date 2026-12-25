@@ -152,6 +152,20 @@ class StateFileTest(_TempPaths):
         self.session.save({"version": 1, "active": None})
         self.assertFalse(self.session.LEGACY_RUNTIME_FILE.exists())
 
+    def test_tail_since_reads_only_after_the_offset(self):
+        path = self.session.STATE_DIR / "stream.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("old error\nnew error\n", encoding="utf-8")
+        self.assertEqual(self.session._tail_since(path, len("old error\n")), "new error")
+
+    def test_tail_since_recovers_the_tail_after_truncation(self):
+        path = self.session.STATE_DIR / "stream.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("boom: current failure\n", encoding="utf-8")
+        # The recorded offset points past EOF: the log was truncated since.
+        self.assertEqual(
+            self.session._tail_since(path, 4096), "boom: current failure")
+
 
 class NamingAndGeometryTest(_TempPaths):
     def test_next_headless_name_skips_used(self):

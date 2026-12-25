@@ -483,8 +483,15 @@ def stream_log_offset() -> int:
 def _tail_since(path: Path, offset: int, limit: int = 2000) -> str:
     """Read only what this run appended, so old errors are never reported."""
     try:
+        start = max(0, int(offset))
+        size = path.stat().st_size
+        if size < start:
+            # The log was truncated/rotated under us: the recorded offset no
+            # longer marks this run's output, so report the current tail rather
+            # than silently dropping the engine's actual error.
+            start = max(0, size - limit)
         with open(path, "rb") as handle:
-            handle.seek(max(0, int(offset)))
+            handle.seek(start)
             data = handle.read(limit)
         return data.decode("utf-8", "replace").strip()
     except OSError:
