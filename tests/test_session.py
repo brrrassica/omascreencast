@@ -1003,6 +1003,35 @@ class EventsTest(_TempPaths):
         self.assertEqual(messages[-1]["phase"], "stopped")
         self.assertEqual(messages[-1]["detail"], "stream not started")
 
+    def test_events_waits_for_pid_during_startup_grace(self):
+        self.session.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.session.STREAM_LOG.write_text("", encoding="utf-8")
+        started = {"version": 1, "active": {
+            "name": "HEADLESS-1", "pid": None, "phase": "starting",
+            "startedAt": self.session._now(), "logOffset": 0,
+        }}
+        casting = {"version": 1, "active": {
+            "name": "HEADLESS-1", "pid": 321, "phase": "casting",
+            "startedAt": self.session._now(), "logOffset": 0,
+        }}
+        self.session.save(started)
+        calls = {"n": 0}
+
+        def _load():
+            calls["n"] += 1
+            # The first two polls still see the pre-spawn record; the engine
+            # registers its pid before the next one.
+            return started if calls["n"] <= 2 else casting
+
+        self.session.load = _load
+        self.session.pid_is_engine = lambda pid: False
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.session.cmd_events(argparse.Namespace(interval=0.01))
+        messages = [json.loads(line) for line in out.getvalue().splitlines() if line]
+        self.assertEqual(messages[-1]["phase"], "stopped")
+        self.assertEqual(messages[-1]["detail"], "stream exited")
+
     def test_events_without_offset_starts_at_log_end(self):
         self.session.STATE_DIR.mkdir(parents=True, exist_ok=True)
         stale = '{"type":"phase","phase":"idle","detail":"previous run"}\n'

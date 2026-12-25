@@ -72,6 +72,9 @@ DEFAULT_BITRATE = "6M"
 DEFAULT_CODEC = "auto"
 STREAM_STOP_TIMEOUT = 6.0
 CREATE_HEALTH_DELAY = 0.75
+# cmd_create records a pid-less "starting" session before spawn_stream() has
+# returned; the events follower must not call that dead inside this window.
+EVENTS_STARTUP_GRACE = 10.0
 OUTPUT_WAIT_TIMEOUT = 6.0
 OWNER = "tech.alatcerdas.omascreencast"
 
@@ -1276,9 +1279,18 @@ def cmd_events(args: argparse.Namespace) -> int:
             _emit({"type": "phase", "phase": "idle", "detail": "session ended"})
             return 0
         current_pid = current.get("pid")
-        if not current_pid and str(current.get("phase") or "") in ("starting", "casting"):
-            _emit({"type": "phase", "phase": "stopped", "detail": "stream not started"})
-            return 0
+        current_phase = str(current.get("phase") or "")
+        if not current_pid and current_phase in ("starting", "casting"):
+            # The record is written before spawn_stream() returns its pid, so a
+            # follower started in that window must not declare the stream dead
+            # immediately: wait out a short startup grace before giving up.
+            age = _seconds_since(current.get("startedAt"))
+            if age is None or age >= EVENTS_STARTUP_GRACE:
+                _emit({"type": "phase", "phase": "stopped",
+                       "detail": "stream not started"})
+                return 0
+            time.sleep(interval)
+            continue
         if current_pid:
             pid = current_pid
         if pid and not pid_is_engine(pid):
