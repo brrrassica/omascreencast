@@ -796,6 +796,19 @@ Item {
     notify(Model.tr(uiLanguage, "cast_failed"), lastError, "critical")
   }
 
+  // A drop-policy removal failed while an auto-reconnect was promised. Keep the
+  // target and retry instead of clearing the intent as a user stop failure.
+  function handleDropRemoveFailed(error) {
+    var device = pendingReconnectDevice
+    handlingDrop = false
+    userInitiatedStop = false
+    lastError = error !== "" ? error : "Could not remove the virtual output"
+    notify(Model.tr(uiLanguage, "cast_failed"), lastError, "critical")
+    if (device === null) return
+    pendingReconnectDevice = device
+    scheduleReconnect()
+  }
+
   // Returns true when teardown actually started; false when refused because a
   // session is already being created/removed or none is active. The IPC stop
   // handler relies on this so a refused stop does not set userInitiatedStop.
@@ -1441,6 +1454,10 @@ Item {
           }
           if (r.warnings.length > 0) root.lastError = r.warnings.join("; ")
           if (reconnectDevice !== null) root.scheduleReconnect()
+        } else if (wasDrop && reconnectDevice !== null) {
+          // An auto-reconnect drop could not remove the output: keep the
+          // promised retry instead of abandoning it as a generic stop failure.
+          root.handleDropRemoveFailed(r.error)
         } else {
           // The stop did not happen: a later receiver drop is genuine and must
           // still go through the configured drop policy.
@@ -1457,7 +1474,10 @@ Item {
     onExited: if (root.sessionBusy) {
       // No parsable result: treat the stop as failed as well.
       root.sessionBusy = false
-      root.handleStopFailed("")
+      if (root.handlingDrop && root.pendingReconnectDevice !== null)
+        root.handleDropRemoveFailed("")
+      else
+        root.handleStopFailed("")
       root.refreshMonitors()
       root.reconcileSession()
     }
