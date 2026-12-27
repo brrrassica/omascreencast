@@ -85,6 +85,27 @@ class BootstrapTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["venvExists"])
 
+    def test_provision_exit_code_reflects_failure(self):
+        from unittest import mock
+
+        bootstrap = _load("bootstrap")
+        with mock.patch.object(bootstrap, "provision", return_value={
+                "ok": False, "provisioned": False,
+                "reason": "private venv setup failed",
+        }), mock.patch.object(sys, "argv", ["bootstrap.py", "provision"]), \
+                mock.patch("builtins.print"):
+            self.assertEqual(bootstrap.main(), 1)
+
+    def test_provision_exit_code_reflects_success(self):
+        from unittest import mock
+
+        bootstrap = _load("bootstrap")
+        with mock.patch.object(bootstrap, "provision", return_value={
+                "ok": True, "provisioned": True,
+        }), mock.patch.object(sys, "argv", ["bootstrap.py", "provision"]), \
+                mock.patch("builtins.print"):
+            self.assertEqual(bootstrap.main(), 0)
+
     def test_provision_optional_only_installs_into_the_private_venv(self):
         # PEP 668: a managed system python forbids `pip install --user`, so
         # when only the optional remote module is missing, provision builds

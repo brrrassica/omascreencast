@@ -243,8 +243,6 @@ def main() -> int:
     else:
         result = provision()
     print(json.dumps(result, separators=(",", ":")))
-    if args.command == "provision":
-        return 0
     return 0 if result.get("ok") else 1
 
 
