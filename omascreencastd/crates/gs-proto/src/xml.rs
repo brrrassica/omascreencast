@@ -132,27 +132,25 @@ impl Element {
                 }
                 Event::Text(text) => {
                     if let Some(top) = stack.last_mut() {
-                        // quick-xml 0.41 emits entity references as separate
-                        // `GeneralRef` events, so text is already unescaped.
-                        // Append verbatim: the reader must not trim each
-                        // chunk, because that would eat the spaces around a
-                        // reference; the element's text is trimmed once when
-                        // it closes.
-                        let decoded = text.decode().map_err(|_| XmlError::NotUtf8)?;
-                        top.text.push_str(decoded.as_ref());
+                        // quick-xml 0.43 emits entity references as separate
+                        // `GeneralRef` events, so text is already unescaped
+                        // and decoded. Append verbatim: the reader must not
+                        // trim each chunk, because that would eat the spaces
+                        // around a reference; the element's text is trimmed
+                        // once when it closes.
+                        top.text.push_str(text.as_ref());
                     }
                 }
                 Event::GeneralRef(reference) => {
                     if let Some(top) = stack.last_mut() {
-                        let name = reference.decode().map_err(|_| XmlError::NotUtf8)?;
-                        let resolved = resolve_reference(&name).ok_or(XmlError::Malformed)?;
+                        let name = reference.as_ref();
+                        let resolved = resolve_reference(name).ok_or(XmlError::Malformed)?;
                         top.text.push_str(&resolved);
                     }
                 }
                 Event::CData(data) => {
                     if let Some(top) = stack.last_mut() {
-                        let decoded = data.decode().map_err(|_| XmlError::NotUtf8)?;
-                        top.text.push_str(decoded.as_ref());
+                        top.text.push_str(data.as_ref());
                     }
                 }
                 Event::End(_) => {
@@ -185,7 +183,7 @@ impl Element {
 
 /// Resolves a predefined XML entity or a numeric character reference.
 ///
-/// quick-xml 0.41 reports `&name;` as a separate `GeneralRef` event carrying
+/// quick-xml reports `&name;` as a separate `GeneralRef` event carrying
 /// just the name, so the text event no longer unescapes it.
 fn resolve_reference(name: &str) -> Option<String> {
     match name {
@@ -206,12 +204,11 @@ fn resolve_reference(name: &str) -> Option<String> {
 }
 
 fn start_to_element(event: &quick_xml::events::BytesStart<'_>) -> Result<Element, XmlError> {
-    let name = String::from_utf8(event.name().as_ref().to_vec()).map_err(|_| XmlError::NotUtf8)?;
+    let name = event.name().as_ref().to_owned();
     let mut element = Element::new(name);
     for attribute in event.attributes() {
         let attribute = attribute.map_err(|_| XmlError::Malformed)?;
-        let key =
-            String::from_utf8(attribute.key.as_ref().to_vec()).map_err(|_| XmlError::NotUtf8)?;
+        let key = attribute.key.as_ref().to_owned();
         let value = attribute
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map_err(|_| XmlError::Malformed)?
