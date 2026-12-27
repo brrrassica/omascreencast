@@ -1151,9 +1151,10 @@ def cmd_remove(args: argparse.Namespace) -> int:
             state = load()
             current = state.get("active")
             # Only clear the record we handled: a concurrent create may have
-            # replaced it, and must not be dropped by this stale remove.
+            # reused this output name with a fresh pid, and must not be
+            # dropped by this stale remove.
             if not isinstance(current, dict) or not current or \
-                    str(current.get("name") or "") == name:
+                    _same_active(active, current):
                 state["active"] = None
             state["version"] = STATE_VERSION
             owned = owned_outputs(state)
@@ -1566,6 +1567,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     # before removing the output it holds (every other teardown path does the
     # same). If it refuses to die, keep the output so the retry still has
     # something to target.
+    # Snapshot the active record before stopping anything: the tail of this
+    # command must only clear the record that described the session we just
+    # stopped, not a newer one a concurrent create may have installed.
+    active_record = load().get("active")
     stopped: list[int] = []
     for pid in find_stream_processes(name):
         if stop_process(pid):
@@ -1585,6 +1590,13 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         return 1
     with _state_lock():
         state = load()
+        # Drop the active record only when it still describes the session we
+        # just stopped: a concurrent create may have installed a live session
+        # on the same output name, and must not be dropped by this cleanup.
+        current = state.get("active")
+        if not isinstance(current, dict) or not current or \
+                _same_active(active_record, current):
+            state["active"] = None
         state["ownedOutputs"] = [
             item for item in owned_outputs(state) if item != name
         ]
