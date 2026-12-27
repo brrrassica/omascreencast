@@ -557,7 +557,9 @@ Panel {
           remoteOpen: root.remoteOpen,
           device: device || null,
           active: device ? root.isActiveDevice(device) : false,
-          disconnected: root.disconnected
+          disconnected: root.disconnected,
+          sessionActive: root.sessionActive,
+          sessionBusy: root.sessionBusy
         })
         switch (decision.action) {
         case "confirm": root.confirmDisconnectNow(); break

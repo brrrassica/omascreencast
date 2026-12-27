@@ -24,6 +24,8 @@ function decide(overrides = {}) {
     device: { uuid: "tv-1" },
     active: false,
     disconnected: false,
+    sessionActive: false,
+    sessionBusy: false,
     ...overrides,
   });
 }
@@ -73,4 +75,19 @@ test("plain device rows keep their connect/disconnect behaviour", () => {
   assert.equal(decide({ active: true }).action, "requestDisconnect");
   assert.equal(decide({ device: null }).action, "none");
   assert.equal(decide({ hasService: false }).action, "none");
+});
+
+test("#167: non-active rows are inert while a session is active or busy", () => {
+  assert.equal(decide({ sessionActive: true }).action, "none");
+  assert.equal(decide({ sessionBusy: true }).action, "none");
+  // The active row may still disconnect or reconnect.
+  assert.equal(
+    decide({ active: true, sessionActive: true }).action, "requestDisconnect");
+  assert.equal(
+    decide({ active: true, disconnected: true, sessionActive: true }).action,
+    "reconnect");
+});
+
+test("#167: a busy session blocks even the active row", () => {
+  assert.equal(decide({ active: true, sessionBusy: true }).action, "none");
 });

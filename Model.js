@@ -225,10 +225,14 @@ function keyboardActivation(state) {
   if (section !== "devices" || !service || !device) return { action: "none" }
 
   var active = input.active === true
+  // Mirror the mouse path: no row can act while a session operation is in
+  // flight, and non-active rows are disabled while another session is active.
+  if (input.sessionBusy === true) return { action: "none" }
   if (active && input.disconnected === true)
     return { action: "reconnect", device: device }
   if (active && confirm) return { action: "confirm" }
   if (active) return { action: "requestDisconnect", device: device }
+  if (input.sessionActive === true) return { action: "none" }
   return { action: "connect", device: device }
 }
 
