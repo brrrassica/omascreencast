@@ -101,6 +101,8 @@ Item {
   // Manually entered receivers survive every watcher snapshot; the engine
   // cannot discover them over mDNS, so they live beside the discovery list.
   property var manualDevices: ({})
+  // Hosts waiting for the single discovery-probe slot.
+  property var manualQueue: []
   property real lastDiscoveryAt: 0
   property int discoveryFailures: 0
   property bool provisioning: false
@@ -515,8 +517,28 @@ Item {
     copy[h] = placeholder
     manualDevices = copy
     devices = mergeManualHosts(devices)
-    manualProc.command = [pythonPath, castEngine, "discovery", "--host", h]
-    if (!manualProc.running) manualProc.running = true
+    // There is one probe process at a time; assigning command while running
+    // does not restart it, so queue the host and drain it when the probe exits.
+    var queued = []
+    var already = false
+    for (var i = 0; i < manualQueue.length; i++) {
+      var item = String(manualQueue[i])
+      if (item === h) { already = true; continue }
+      queued.push(item)
+    }
+    if (!already) queued.push(h)
+    manualQueue = queued
+    startNextManualProbe()
+  }
+
+  // Start the next queued manual probe when the process slot is free.
+  function startNextManualProbe() {
+    if (manualProc.running) return
+    if (manualQueue.length === 0) return
+    var host = String(manualQueue[0])
+    manualQueue = manualQueue.slice(1)
+    manualProc.command = [pythonPath, castEngine, "discovery", "--host", host]
+    manualProc.running = true
   }
 
   // Rootless first-run dependency setup (bootstrap.py provision).
@@ -1331,6 +1353,7 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
+    onExited: root.startNextManualProbe()
   }
 
   // --- session processes (M2) -------------------------------------------
