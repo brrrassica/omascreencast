@@ -1179,6 +1179,26 @@ class RemoveTest(_TempPaths):
         self.assertTrue(payload["ok"])
         self.assertEqual(self.session.load()["active"]["name"], "HEADLESS-2")
 
+    def test_remove_does_not_clear_a_reused_output_name(self):
+        self.session.save({"version": 1, "active": {
+            "name": "HEADLESS-1", "pid": 321, "phase": "casting",
+        }})
+
+        def _remove(_name):
+            # The freed name is reused by a fresh session (different pid)
+            # before this stale remove takes the state lock.
+            self.session.save({"version": 1, "active": {
+                "name": "HEADLESS-1", "pid": 654, "phase": "casting",
+            }})
+
+        self.session.stop_process = lambda pid, timeout=0: True
+        self.session.remove_output = _remove
+        payload = self.emit_command(self.session.cmd_remove, argparse.Namespace())
+        self.assertTrue(payload["ok"])
+        active = self.session.load()["active"]
+        self.assertIsNotNone(active)
+        self.assertEqual(active["pid"], 654)
+
     def test_remove_saves_under_the_state_lock(self):
         self.session.save({"version": 1, "active": {
             "name": "HEADLESS-1", "pid": 321, "phase": "casting",

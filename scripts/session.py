@@ -1150,10 +1150,11 @@ def cmd_remove(args: argparse.Namespace) -> int:
         with _state_lock():
             state = load()
             current = state.get("active")
-            # Only clear the record we handled: a concurrent create may have
-            # replaced it, and must not be dropped by this stale remove.
+            # Only clear the record we handled: output names are reused, so a
+            # concurrent create may have installed a new session under the same
+            # name with a different pid. Compare session identity, not the name.
             if not isinstance(current, dict) or not current or \
-                    str(current.get("name") or "") == name:
+                    _same_active(active, current):
                 state["active"] = None
             state["version"] = STATE_VERSION
             owned = owned_outputs(state)
