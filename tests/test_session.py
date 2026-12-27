@@ -306,6 +306,48 @@ class CleanupTest(_TempPaths):
         self.assertIn("did not exit", payload["error"])
         self.assertEqual(removed, [])
 
+    def test_cleanup_clears_the_matching_active_record(self):
+        self.session.save({"version": 1, "active": {
+            "name": "HEADLESS-7", "pid": 777, "phase": "stopped",
+        }, "ownedOutputs": ["HEADLESS-7"]})
+        self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
+        self.session.find_stream_processes = lambda name: []
+        self.session.remove_output = lambda name: None
+        payload = self.emit_command(
+            self.session.cmd_cleanup, argparse.Namespace(name="HEADLESS-7"))
+        self.assertTrue(payload["ok"])
+        self.assertIsNone(self.session.load()["active"])
+
+    def test_cleanup_keeps_a_newer_session_that_reused_the_name(self):
+        self.session.save({"version": 1, "active": {
+            "name": "HEADLESS-7", "pid": 111, "phase": "stopped",
+        }})
+        self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
+        self.session.find_stream_processes = lambda name: []
+
+        def _remove(_name):
+            self.session.save({"version": 1, "active": {
+                "name": "HEADLESS-7", "pid": 222, "phase": "casting",
+            }})
+
+        self.session.remove_output = _remove
+        payload = self.emit_command(
+            self.session.cmd_cleanup, argparse.Namespace(name="HEADLESS-7"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(self.session.load()["active"]["pid"], 222)
+
+    def test_cleanup_keeps_an_active_record_for_another_output(self):
+        self.session.save({"version": 1, "active": {
+            "name": "HEADLESS-1", "pid": 123, "phase": "casting",
+        }})
+        self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
+        self.session.find_stream_processes = lambda name: []
+        self.session.remove_output = lambda name: None
+        payload = self.emit_command(
+            self.session.cmd_cleanup, argparse.Namespace(name="HEADLESS-7"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(self.session.load()["active"]["name"], "HEADLESS-1")
+
 
 class StreamCommandTest(_TempPaths):
     def test_device_command(self):

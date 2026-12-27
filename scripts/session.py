@@ -1563,6 +1563,9 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     if name not in _monitor_names(monitors):
         _emit({"ok": True, "removed": False, "name": name})
         return 0
+    # Snapshot the record before the slow stop/remove so the final save can
+    # tell whether it is still the session this cleanup owns.
+    active_before = load().get("active")
     # A lost-state engine may still be casting into this output: stop it
     # before removing the output it holds (every other teardown path does the
     # same). If it refuses to die, keep the output so the retry still has
@@ -1586,6 +1589,14 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         return 1
     with _state_lock():
         state = load()
+        current = state.get("active")
+        # cleanup owns the output it just removed: drop the record that pointed
+        # at it, but never a newer session that reused the name (same identity
+        # check as remove/reconcile), nor an active record for another output.
+        if (isinstance(current, dict) and current
+                and str(current.get("name") or "") == name
+                and _same_active(active_before, current)):
+            state["active"] = None
         state["ownedOutputs"] = [
             item for item in owned_outputs(state) if item != name
         ]
