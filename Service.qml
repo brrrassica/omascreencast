@@ -975,6 +975,9 @@ Item {
     var previous = activeSession || {}
     var prevPhase = String(previous.phase || "")
     if (ev.phase !== "") {
+      // A healthy cast clears the error bar: a single recoverable stderr line
+      // or one error-phase event must not pin it until the next connect.
+      if (ev.phase === "casting") lastError = ""
       eventPhase = ev.phase
       if (ev.detail !== "") eventDetail = ev.detail
       var updated = {}
@@ -1337,10 +1340,13 @@ Item {
       if (restartDiscovery.pending) {
         restartDiscovery.pending = false
         restartDiscovery.restart()
-      } else if (root.ready && root.pythonOk && root.discoveryFailures < 5
-                 && root.discoveryFailures > 0) {
+      } else if (root.legacyTransport && root.ready && root.pythonOk
+                 && root.discoveryFailures < 5) {
+        // A browser that dies without ever emitting phase:error would leave
+        // the device list frozen and stale forever, so retry any exit (not
+        // only reported failures), bounded by the same cap and backoff.
         root.discoveryRetry.interval = Math.min(
-          60000, 5000 * Math.pow(2, root.discoveryFailures - 1))
+          60000, 5000 * Math.pow(2, Math.max(0, root.discoveryFailures - 1)))
         root.discoveryRetry.restart()
       }
     }
@@ -1778,10 +1784,18 @@ Item {
     onExited: {
       // The follower ends on a terminal phase; if the engine is still alive
       // (e.g. the follower was restarted) retry a bounded number of times.
-      if (root.activeSession !== null && !root.userInitiatedStop
-          && root.casting && root.eventsRetries < 3) {
-        root.eventsRetries = root.eventsRetries + 1
-        eventsRetry.restart()
+      if (root.activeSession !== null && !root.userInitiatedStop && root.casting) {
+        if (root.eventsRetries < 3) {
+          root.eventsRetries = root.eventsRetries + 1
+          eventsRetry.restart()
+        } else {
+          // Retries exhausted: the engine is gone, so surface it and
+          // reconcile instead of stranding the bar on "casting" forever.
+          // (The outer guard keeps clean stops and post-drop terminal exits
+          // out of this failure path.)
+          root.lastError = Model.tr(root.uiLanguage, "cast_failed")
+          root.reconcileSession()
+        }
       }
     }
   }
