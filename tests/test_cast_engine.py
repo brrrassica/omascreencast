@@ -18,6 +18,7 @@ import io
 import json
 import logging
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -224,8 +225,12 @@ class LanIpTest(unittest.TestCase):
 
     def test_lan_ip_uses_default_route_interface(self):
         with mock.patch.object(self.cast, "_default_route_iface", return_value="wlan0"), \
-             mock.patch.object(self.cast, "_iface_ipv4", return_value="192.168.1.20"):
+             mock.patch.object(self.cast, "_iface_ipv4", return_value="192.168.1.20"), \
+             mock.patch.object(self.cast.socket, "socket") as sock:
+            # The connect(("8.8.8.8", 80)) fallback is mocked too: the suite
+            # performs no network I/O.
             self.assertEqual(self.cast.lan_ip(), "192.168.1.20")
+        sock.return_value.connect.assert_called_once()
 
 
 class HlsBufferBlockingTest(unittest.TestCase):
@@ -259,13 +264,21 @@ class HlsBufferBlockingTest(unittest.TestCase):
         self.assertTrue(buf.wait_ready(2.0))
 
     def test_blocking_playlist_waits_for_requested_part(self):
-        _cast, buf = self._buffer()
+        # seg_parts=3 keeps the segment in progress after the first part: the
+        # old seg_parts=2 completed the segment on that first add_part, so the
+        # in-progress branch (msn == _seg_seq, part >= len(current_parts))
+        # never actually blocked.
+        _cast, buf = self._buffer(seg_parts=3)
         buf.set_init(b"INIT")
         buf.add_part(b"P0")
-        # Requested msn 0 part 1 is not available yet.
+        # Requested msn 0 part 1 is not available yet: only part0 is
+        # advertised as a part (the PRELOAD-HINT names the *next* part).
+        self.assertEqual(buf.get("stream.m3u8")[0].count(b"#EXT-X-PART:"), 1)
 
         def feed():
             time.sleep(0.05)
+            # The part arrives only via this second add_part: with one part in
+            # a 3-part segment the requested part is genuinely not ready.
             buf.add_part(b"P1")
 
         threading.Thread(target=feed, daemon=True).start()
@@ -950,6 +963,41 @@ class CaptureDiagnosticsTest(unittest.TestCase):
         self.assertEqual(self.cast._wayland_ready(env), "")
 
 
+    def test_blocking_reload_query_parsing_and_empty_playlist_404(self):
+        buf = self.cast.HlsBuffer(
+            part_dur=0.5, seg_parts=2, list_parts=4, keep_segments=2)
+        handler = self.cast.make_handler(buf, logging.getLogger("test"))
+        server = self.cast._HlsServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(conn.close)
+
+        # Malformed _HLS_msn/_HLS_part fall back to msn=0/part=0 instead of a
+        # 500, and an empty playlist has nothing to hold the request for: the
+        # blocking reload 404s immediately -- with CORS headers intact.
+        for query in ("?_HLS_msn=abc&_HLS_part=x", "?_HLS_msn=0&_HLS_part=0"):
+            conn.request("GET", "/stream.m3u8" + query)
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 404)
+            self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), "*")
+            resp.read()
+
+        # A resolved msn returns the current playlist.
+        buf.set_init(b"INIT")
+        p0 = buf.add_part(b"P0")
+        p1 = buf.add_part(b"P1")
+        buf.add_segment(b"P0P1", [p0, p1])
+        conn.request("GET", "/stream.m3u8?_HLS_msn=0&_HLS_part=0")
+        resp = conn.getresponse()
+        body = resp.read()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), "*")
+        self.assertIn(b"seg0.m4s", body)
+
+
 class StreamSetupUnwindTest(unittest.TestCase):
     """Setup failures inside cmd_stream must unwind the server and state (#80)."""
 
@@ -1002,7 +1050,7 @@ class StreamTerminalPhaseTest(unittest.TestCase):
         self.cast = _load()
 
     def _run(self, *, ready=True, playback="PLAYING", select_cast="default",
-             cap_exit=False, stop_on_signal=False, state=None):
+             cap_exit=False, stop_on_signal=False, wait_raises=False, state=None):
         emitted = []
         server = mock.Mock()
         cap = mock.Mock()
@@ -1026,6 +1074,9 @@ class StreamTerminalPhaseTest(unittest.TestCase):
                 # engine must abort the startup into its finally path.
                 fn(sig, None)
 
+        rmtree = None
+        if wait_raises:
+            ff.wait.side_effect = subprocess.TimeoutExpired("ffmpeg", 5)
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(self.cast, "setup_logging",
                                                   return_value=mock.Mock()))
@@ -1067,9 +1118,13 @@ class StreamTerminalPhaseTest(unittest.TestCase):
                                                   return_value=playback))
             stack.enter_context(mock.patch.object(self.cast.time, "sleep"))
             stack.enter_context(mock.patch.object(self.cast, "emit", side_effect=emitted.append))
+            if state is not None:
+                rmtree = stack.enter_context(
+                    mock.patch.object(self.cast.shutil, "rmtree"))
             code = self.cast.cmd_stream(args)
         if state is not None:
-            state.update(cap=cap, ff=ff, server=server, receiver=receiver, buf=buf)
+            state.update(cap=cap, ff=ff, server=server, receiver=receiver,
+                         buf=buf, rmtree=rmtree)
         return code, mark_stopped, emitted
 
     def _assert_error_exit(self, code, mark_stopped, emitted):
@@ -1108,6 +1163,23 @@ class StreamTerminalPhaseTest(unittest.TestCase):
         receiver = state["receiver"]
         media_listener = receiver.media_controller.register_status_listener.call_args[0][0]
         receiver.register_connection_listener.assert_called_once_with(media_listener)
+
+    def test_teardown_interrupts_pipeline_and_removes_run_dir(self):
+        state = {}
+        self._run(cap_exit=True, state=state)
+        for proc in (state["cap"], state["ff"]):
+            proc.send_signal.assert_called_once_with(signal.SIGINT)
+            proc.wait.assert_called_once_with(timeout=5)
+        state["rmtree"].assert_called_once_with(
+            Path("/tmp/omascreencast-test"), ignore_errors=True)
+
+    def test_teardown_kills_a_process_that_ignores_the_interrupt(self):
+        state = {}
+        self._run(cap_exit=True, state=state, wait_raises=True)
+        ff = state["ff"]
+        ff.send_signal.assert_called_once_with(signal.SIGINT)
+        ff.wait.assert_called_once_with(timeout=5)
+        ff.kill.assert_called_once()
 
     def test_missing_capture_backend_fails_before_binding(self):
         args = argparse.Namespace(

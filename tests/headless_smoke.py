@@ -182,8 +182,24 @@ def main() -> int:
                 if part_resp.getheader("Content-Type") != "video/mp4":
                     return fail(f"{part_name} has the wrong Content-Type")
             conn.request("GET", "/missing.m4s")
-            if conn.getresponse().status != 404:
+            missing = conn.getresponse()
+            if missing.status != 404:
                 return fail("unknown path did not return 404")
+            # The response must be drained before the keep-alive connection
+            # can carry the next request.
+            missing.read()
+
+            # The LL-HLS blocking reload path: msn 0 is long since available
+            # once segments exist, so this returns immediately with CORS.
+            conn.request("GET", "/stream.m3u8?_HLS_msn=0&_HLS_part=0")
+            blocking = conn.getresponse()
+            blocking_body = blocking.read()
+            if blocking.status != 200:
+                return fail(f"blocking reload returned HTTP {blocking.status}")
+            if blocking.getheader("Access-Control-Allow-Origin") != "*":
+                return fail("blocking reload is missing the required CORS header")
+            if b"#EXTM3U" not in blocking_body:
+                return fail("blocking reload did not return a playlist")
             conn.close()
         finally:
             server.shutdown()
