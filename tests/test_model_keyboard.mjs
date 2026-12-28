@@ -91,3 +91,40 @@ test("#167: non-active rows are inert while a session is active or busy", () => 
 test("#167: a busy session blocks even the active row", () => {
   assert.equal(decide({ active: true, sessionBusy: true }).action, "none");
 });
+
+test("#audit: confirm is gated on a busy session", () => {
+  assert.equal(
+    decide({
+      focusSection: "confirm", selectedIndex: 0, confirmDisconnect: true,
+      sessionBusy: true,
+    }).action,
+    "none",
+  );
+  assert.equal(
+    decide({
+      focusSection: "confirm", selectedIndex: 1, confirmDisconnect: true,
+      sessionBusy: true,
+    }).action,
+    "none",
+  );
+  // Without a busy session the dialog answers as before.
+  assert.equal(
+    decide({
+      focusSection: "confirm", selectedIndex: 0, confirmDisconnect: true,
+    }).action,
+    "confirm",
+  );
+  assert.equal(
+    decide({
+      focusSection: "confirm", selectedIndex: 1, confirmDisconnect: true,
+    }).action,
+    "cancel",
+  );
+});
+
+test("#audit: ctrl+enter opens the remote", () => {
+  const result = decide({ openRemote: true });
+  assert.equal(result.action, "openRemote");
+  assert.deepEqual(result.device, { uuid: "tv-1" });
+  assert.equal(decide({ openRemote: true, hasService: false }).action, "none");
+});

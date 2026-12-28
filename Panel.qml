@@ -551,7 +551,7 @@ Panel {
         if (!root.cursorActive) { root.cursorActive = true; return }
         if (dy !== 0) root.moveCursor(dy)
       }
-      onActivateRequested: {
+      onActivateRequested: function(modifiers) {
         if (!root.cursorActive) return
         var device = root.devices[root.selectedIndex]
         var decision = Model.keyboardActivation({
@@ -565,7 +565,9 @@ Panel {
           active: device ? root.isActiveDevice(device) : false,
           disconnected: root.disconnected,
           sessionActive: root.sessionActive,
-          sessionBusy: root.sessionBusy
+          sessionBusy: root.sessionBusy,
+          // Ctrl+Return on a device row opens the remote, like the row button.
+          openRemote: (modifiers & Qt.ControlModifier) !== 0
         })
         switch (decision.action) {
         case "confirm": root.confirmDisconnectNow(); break
@@ -575,6 +577,16 @@ Panel {
         case "reconnect": root.reconnectActive(); break
         case "requestDisconnect": root.requestDisconnect(decision.device); break
         case "connect": root.service.connectDevice(decision.device, root.connectOptions()); break
+        case "openRemote":
+          // Same as the DeviceRow remote button: open and move the cursor
+          // onto the remote's first key.
+          if (decision.device && root.service) {
+            root.service.openRemote(decision.device)
+            root.cursorActive = true
+            root.focusSection = "remote"
+            root.selectedIndex = 0
+          }
+          break
         case "remoteKey": root.pressRemoteButton(decision.index); break
         }
       }
@@ -760,6 +772,8 @@ Panel {
                 text: Model.tr(root.uiLanguage, "disconnect")
                 iconText: "󰓛"
                 bordered: true
+                enabled: !root.sessionBusy
+                opacity: enabled ? 1 : 0.45
                 foreground: root.confirmDisconnectSelected
                   ? Commons.Color.accent : root.foreground
                 fontFamily: root.fontFamily
@@ -781,6 +795,8 @@ Panel {
 
               Button {
                 text: "Cancel"
+                enabled: !root.sessionBusy
+                opacity: enabled ? 1 : 0.45
                 foreground: root.cancelDisconnectSelected
                   ? Commons.Color.accent : root.foreground
                 fontFamily: root.fontFamily
@@ -1328,7 +1344,7 @@ Panel {
                 fontFamily: root.fontFamily
                 horizontalPadding: Style.space(4)
                 verticalPadding: Style.space(6)
-                onClicked: if (root.service) root.service.refreshDevices()
+                onClicked: if (root.service) root.service.restartDevicesNow()
               }
             }
 

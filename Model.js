@@ -211,6 +211,10 @@ function keyboardActivation(state) {
   var device = input.device || null
 
   if (section === "confirm") {
+    // A refused stop (busy session) must not leave the dialog stranded open
+    // behind an Enter that silently does nothing: ignore activation while
+    // busy, matching the disabled dialog buttons.
+    if (input.sessionBusy === true) return { action: "none" }
     if (!confirm) return { action: "none" }
     return index === 0 ? { action: "confirm" } : { action: "cancel" }
   }
@@ -223,6 +227,11 @@ function keyboardActivation(state) {
     return { action: "remoteKey", index: index }
   }
   if (section !== "devices" || !service || !device) return { action: "none" }
+
+  // Ctrl+Return on a device row opens the TV remote, mirroring the row's
+  // remote button (which is not gated on a busy session either).
+  if (input.openRemote === true && service && device)
+    return { action: "openRemote", device: device }
 
   var active = input.active === true
   // Mirror the mouse path: no row can act while a session operation is in

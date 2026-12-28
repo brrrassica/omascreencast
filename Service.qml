@@ -512,6 +512,19 @@ Item {
     }
   }
 
+  // The panel's "Search again" button is an explicit user action: never
+  // swallow it behind the 15 s rate limit that only softens the automatic
+  // sweeps (panel open, IPC refresh).
+  function restartDevicesNow() {
+    discovering = true
+    if (discoveryProc.running) {
+      restartDiscovery.pending = true
+      discoveryProc.running = false
+    } else {
+      startDiscovery()
+    }
+  }
+
   function addManualHost(host) {
     var h = String(host || "").trim()
     if (h === "") return
