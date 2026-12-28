@@ -300,12 +300,15 @@ Item {
   }
 
   // A reply will never arrive on a dead socket: requeue the in-flight command
-  // and let the next connection drain the queue.
-  function gsResetControl() {
-    if (gsControlInFlight !== null) {
+  // and let the next connection drain the queue. Passing false drops the
+  // in-flight command instead, which the watchdog uses: the daemon may still
+  // answer the original write, and the queued copy would run the command
+  // again.
+  function gsResetControl(requeue) {
+    if (requeue !== false && gsControlInFlight !== null) {
       gsControlQueue.unshift(gsControlInFlight)
-      gsControlInFlight = null
     }
+    gsControlInFlight = null
     gsControlBusy = false
   }
 
@@ -1212,8 +1215,8 @@ Item {
   }
 
   // A daemon that never replies would latch gsControlBusy and stop the whole
-  // command queue from draining. Give an in-flight command 90 s, then requeue
-  // it and tell the operator why nothing moved.
+  // command queue from draining. Give an in-flight command 90 s, then drop it
+  // and tell the operator why nothing moved.
   Timer {
     id: gsControlWatchdog
     interval: 90000
@@ -1221,8 +1224,13 @@ Item {
     running: root.gsControlBusy
     onTriggered: {
       if (!root.gsControlBusy) return
-      root.gsResetControl()
-      root.gsNotice = "daemon did not respond"
+      // The daemon may still answer the original write after the timeout, so
+      // the in-flight command is dropped, not requeued: requeueing it would
+      // execute the command a second time when the late reply (or the retry
+      // a user makes) arrives. The next queued command proceeds immediately.
+      root.gsResetControl(false)
+      root.gsPumpControl()
+      root.gsNotice = "daemon did not respond; try again"
     }
   }
 
@@ -1642,7 +1650,13 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
-    onExited: if (root.sessionBusy) root.sessionBusy = false
+    onExited: {
+      // Abnormal exit (crash/spawn failure, no stdout result): clear the
+      // latch and surface the failure instead of ending silently.
+      if (!root.sessionBusy) return
+      root.sessionBusy = false
+      root.lastError = "Could not remove the output"
+    }
   }
 
   // M6: keep the virtual output after a receiver/network drop.
@@ -1709,7 +1723,13 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
-    onExited: if (root.sessionBusy) root.sessionBusy = false
+    onExited: {
+      // Abnormal exit (crash/spawn failure, no stdout result): clear the
+      // latch and surface the failure instead of ending silently.
+      if (!root.sessionBusy) return
+      root.sessionBusy = false
+      root.lastError = "Could not tear down the session"
+    }
   }
 
   // A helper that hangs would latch sessionBusy forever, disabling every row
@@ -1728,6 +1748,27 @@ Item {
     interval: 90000
     running: root.sessionBusy && removeProc.running
     onTriggered: if (removeProc.running) removeProc.signal("SIGKILL")
+  }
+
+  Timer {
+    id: keepWatchdog
+    interval: 90000
+    running: root.sessionBusy && keepProc.running
+    onTriggered: if (keepProc.running) keepProc.signal("SIGKILL")
+  }
+
+  Timer {
+    id: teardownWatchdog
+    interval: 90000
+    running: root.sessionBusy && teardownProc.running
+    onTriggered: if (teardownProc.running) teardownProc.signal("SIGKILL")
+  }
+
+  Timer {
+    id: cleanupWatchdog
+    interval: 90000
+    running: root.sessionBusy && cleanupProc.running
+    onTriggered: if (cleanupProc.running) cleanupProc.signal("SIGKILL")
   }
 
   // --- monitor arranger (M4) --------------------------------------------
@@ -1834,7 +1875,22 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.displayError = text.trim()
     }
-    onExited: if (root.displayBusy) root.displayBusy = false
+    onExited: {
+      // Abnormal exit (crash/spawn failure, no stdout result): clear the
+      // latch and surface the failure instead of ending silently.
+      if (!root.displayBusy) return
+      root.displayBusy = false
+      root.displayError = "Could not save the display layout"
+    }
+  }
+
+  // Same watchdog as the session ops: a hung save would latch displayBusy
+  // and freeze every layout control.
+  Timer {
+    id: displaySaveWatchdog
+    interval: 90000
+    running: displaySaveProc.running
+    onTriggered: if (displaySaveProc.running) displaySaveProc.signal("SIGKILL")
   }
 
   // --- live phase events (M5) -------------------------------------------
