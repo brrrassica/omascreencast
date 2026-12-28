@@ -114,7 +114,24 @@ Panel {
   // Applied locally first so the panel redraws on the click itself; the
   // shell.json write comes back as the same value (same pattern as the
   // first-party clock panel).
-  function persistSettings(values) {
+  // The first persist of a popup instance can outpace the service's
+  // shell.json read: persisting then would write a lossy entry
+  // ({id, <one key>}) and wipe the tuned settings. The values wait here for
+  // one short retry before falling through to the fresh-install path.
+  property var pendingPersist: null
+
+  Timer {
+    id: persistRetry
+    interval: 250
+    repeat: false
+    onTriggered: {
+      var values = root.pendingPersist
+      root.pendingPersist = null
+      if (values !== null) root.persistSettings(values, true)
+    }
+  }
+
+  function persistSettings(values, delayed) {
     // Merge into the newest known entry, not this instance's copy: settings are
     // delivered asynchronously and a popup instance may still see {}. The
     // service singleton watches shell.json, so it holds the authoritative one.
@@ -122,6 +139,16 @@ Panel {
     if (root.service && root.service.latestEntry
         && Object.keys(root.service.latestEntry).length > 0)
       base = root.service.latestEntry
+    // Both copies empty and a service present means latestEntry has not
+    // loaded yet: wait briefly instead of writing the partial entry. If it
+    // is still empty after the retry, this is a fresh install and today's
+    // path is correct. The bar-widget instance has non-empty settings and
+    // never waits, so its persist stays synchronous.
+    if (Object.keys(base).length === 0 && root.service && delayed !== true) {
+      root.pendingPersist = values
+      persistRetry.restart()
+      return
+    }
     var entry = { id: root.moduleName }
     for (var existing in base) {
       if (existing !== "id"
@@ -196,6 +223,9 @@ Panel {
   readonly property string displayError: service ? service.displayError : ""
   readonly property bool displayBusy: service ? service.displayBusy : false
   readonly property bool provisioning: service ? service.provisioning : false
+  // The last provision attempt failed: the DOCTOR section says so instead
+  // of re-offering the same "press Set up" prompt.
+  readonly property bool provisionFailed: service ? service.provisionFailed : false
   // --- GameStream host state (0.2.0 transport) ---------------------------
   readonly property bool gsDaemonConnected: service ? service.gsDaemonConnected : false
   readonly property bool gsIdentifyActive: service ? service.identifyActive : false
@@ -2212,11 +2242,13 @@ Panel {
               width: parent.width
               text: !root.doctorReady
                 ? "Checking dependencies…"
-                : root.depsOk
-                  ? "All dependencies present."
-                  : (root.doctor.pythonOk === true
-                     ? "Capture tools are missing — see below."
-                     : "Python dependencies are missing — press Set up.")
+                : root.provisionFailed
+                  ? "Setup failed — see the bar error."
+                  : root.depsOk
+                    ? "All dependencies present."
+                    : (root.doctor.pythonOk === true
+                       ? "Capture tools are missing — see below."
+                       : "Python dependencies are missing — press Set up.")
               color: root.depsOk ? Qt.darker(root.foreground, 1.3) : Color.urgent
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall

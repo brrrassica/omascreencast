@@ -130,6 +130,9 @@ Item {
   // counts as a healthy run and resets both failure counters.
   property real discoveryStartedAt: 0
   property bool provisioning: false
+  // The last provision run failed (non-zero exit or stderr): the panel's
+  // DOCTOR section reports it instead of repeating the setup prompt.
+  property bool provisionFailed: false
   // Interpreter the engine should use: system python, or the private venv when
   // the system lacks pychromecast/zeroconf. Resolved by `doctor`.
   property string pythonPath: "python3"
@@ -142,6 +145,12 @@ Item {
   // carry no request id.
   property string transport: "gamestream"
   property bool gsDaemonConnected: false
+  // Bounded respawn budget for the serving process, mirroring the discovery
+  // failure counters: a binary that dies on startup must not be respawned
+  // every second forever.
+  property int daemonStartFailures: 0
+  property real daemonStartedAt: 0
+  property bool daemonUserStop: false
   property var gsPairingRequests: []
   property var gsPairedClients: []
   // Pairings whose approve ack succeeded but whose client has not proved
@@ -320,7 +329,10 @@ Item {
   function gsStartDaemon() {
     // A daemon that outlived a shell restart is not this shell's child, so it
     // must be detected through the socket rather than the process handle.
-    if (!daemonProc.running && !gsDaemonConnected) daemonProc.running = true
+    if (!daemonProc.running && !gsDaemonConnected) {
+      daemonStartedAt = Date.now()
+      daemonProc.running = true
+    }
   }
 
   function gsStopDaemon() {
@@ -328,7 +340,12 @@ Item {
     // shell restart the process is reparented and `running` is false, so ask
     // the daemon that owns the control socket to exit cleanly.
     if (gsDaemonConnected) gsSendCommand({ command: "shutdown" })
-    else if (daemonProc.running) daemonProc.running = false
+    else if (daemonProc.running) {
+      // Mark the exit as user-initiated so it does not burn the respawn
+      // budget below.
+      daemonUserStop = true
+      daemonProc.running = false
+    }
   }
 
   function gsSendCommand(command) {
@@ -522,6 +539,15 @@ Item {
     }
     if (legacyTransport || !legacyActive) return
     legacyActive = false
+    // Leaving the Chromecast transport orphans a live cast: the engine that
+    // owns the session is being stopped, so stop the cast through the
+    // normal disconnect path instead of leaving a frozen fictitious
+    // "CASTING" bar. A busy session (another operation in flight) cannot
+    // stop right now — say so instead of silently abandoning the cast.
+    if (activeSession !== null) {
+      if (!disconnect())
+        lastError = "Transport switched while casting — disconnect the session"
+    }
     if (discoveryProc.running) discoveryProc.running = false
     discovering = false
     discoveryRetry.stop()
@@ -683,6 +709,7 @@ Item {
   function provisionDependencies() {
     if (provisionProc.running) return
     provisioning = true
+    provisionFailed = false
     lastError = ""
     provisionProc.running = true
   }
@@ -1085,6 +1112,11 @@ Item {
     }
     discovering = true
     discoveryHadError = false
+    // A start is a fresh series — above all a manual "Search again" after
+    // the silent cap must be able to retry (the counters only reset
+    // otherwise after a run that survived ten seconds).
+    discoveryFailures = 0
+    discoverySilentFailures = 0
     discoveryStartedAt = Date.now()
     discoveryProc.command = [pythonPath, castEngine, "discovery", "--watch"]
     discoveryProc.running = true
@@ -1242,6 +1274,23 @@ Item {
     running: false
     onExited: (exitCode) => {
       if (exitCode !== 0) root.gsNotice = "host daemon exited (" + exitCode + ")"
+      // A user-initiated stop, or the socket guard exiting because another
+      // daemon already owns the ports, is not a failing binary.
+      if (root.daemonUserStop || root.gsDaemonConnected) {
+        root.daemonUserStop = false
+        return
+      }
+      // A run that survived ten seconds was healthy: clear the budget so a
+      // later crash starts a fresh series (same shape as the discovery
+      // counters).
+      if (root.daemonStartedAt > 0
+          && Date.now() - root.daemonStartedAt > 10000) {
+        root.daemonStartFailures = 0
+        return
+      }
+      root.daemonStartFailures = root.daemonStartFailures + 1
+      if (root.daemonStartFailures >= 5)
+        root.lastError = "host daemon keeps exiting"
     }
   }
 
@@ -1252,6 +1301,9 @@ Item {
     onConnectionStateChanged: {
       root.gsDaemonConnected = connected
       if (connected) {
+        // A working connection proves the binary runs: clear the respawn
+        // budget so a later crash starts a fresh series.
+        root.daemonStartFailures = 0
         // A new daemon connection has its own default policy.
         root.gsSentDropPolicy = ""
         root.gsSyncDropPolicy()
@@ -1376,10 +1428,15 @@ Item {
   // handle. A daemon started before a shell restart is reparented, and one
   // stopped through the control socket may still be exiting: keep starting
   // until the socket answers, so start/stop can no longer strand the host.
+  // The budget bounds a persistently failing binary: after five quick exits
+  // the respawn stops and the surfaced lastError explains why the host is
+  // down (a manual "Start host" still tries again, and a successful
+  // connection clears the budget).
   Timer {
     interval: 1000
     repeat: true
     running: root.gsActive && !root.gsDaemonConnected && !daemonProc.running
+      && root.daemonStartFailures < 5
     onTriggered: root.gsStartDaemon()
   }
 
@@ -1410,6 +1467,23 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
+    onExited: {
+      // Abnormal exit (spawn failure, crash before any stdout): the stdout
+      // handler never ran, so unblock the panel with the same null-safe
+      // fallback instead of leaving "Checking dependencies…" forever.
+      if (root.doctorReady) return
+      root.doctor = {}
+      root.doctorReady = true
+      root.ready = true
+      // The doctor's own stderr is the more specific reason; the generic
+      // one covers a silent death.
+      if (root.lastError === "") root.lastError = "dependency check failed"
+      // Replicate the stdout handler's discovery-start decision on the
+      // fallback report: pythonOk is false here, so startDiscovery refines
+      // the error and keeps discovery gated exactly like a reported
+      // missing-deps result; "Re-run" recovers once the check works.
+      if (root.transport === "chromecast") root.startDiscovery()
+    }
   }
 
   // --- rootless dependency provisioning --------------------------------
@@ -1427,10 +1501,16 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         root.provisioning = false
-        if (text.trim() !== "") root.lastError = text.trim()
+        if (text.trim() !== "") {
+          root.provisionFailed = true
+          root.lastError = text.trim()
+        }
       }
     }
-    onExited: root.provisioning = false
+    onExited: (exitCode) => {
+      root.provisioning = false
+      if (exitCode !== 0) root.provisionFailed = true
+    }
   }
 
   // --- remote pairing (interactive; the code arrives on stdin) -----------
