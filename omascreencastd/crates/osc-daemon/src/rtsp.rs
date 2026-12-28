@@ -45,8 +45,9 @@ use gs_rtsp::message::parse_request;
 use gs_rtsp::sdp::VideoSdp;
 use gs_rtsp::{Method, Response, RtspError as MessageError};
 use gs_stream::{
-    AudioPacketizer, ControlKey, ControlKind, ControlMessage, EncodedFrame, Pacer, TimestampOrder,
-    TimestampTracker, VideoPacketizer, rtp::video_frame_header, timestamp_48k, timestamp_90k,
+    AudioPacketizer, ControlDecoder, ControlKey, ControlKind, ControlMessage, EncodedFrame, Pacer,
+    TimestampOrder, TimestampTracker, VideoPacketizer, rtp::video_frame_header, timestamp_48k,
+    timestamp_90k,
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use rusty_enet::{Event, Host, HostSettings};
@@ -457,10 +458,15 @@ fn control_loop(
             return;
         }
     };
+    // One decoder per launch key: the sequence space restarts with every
+    // session, so the replay window must not survive a new key.
+    let mut decoder: Option<ControlDecoder> = None;
     while !shutdown.load(Ordering::SeqCst) {
         loop {
             match host.service() {
-                Ok(Some(event)) => handle_control_event(event, &sessions, &connection),
+                Ok(Some(event)) => {
+                    handle_control_event(event, &sessions, &connection, &mut decoder)
+                }
                 Ok(None) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => {
@@ -481,6 +487,7 @@ fn handle_control_event(
     event: Event<'_, UdpSocket>,
     sessions: &SessionManager,
     connection: &Mutex<Connection>,
+    decoder: &mut Option<ControlDecoder>,
 ) {
     match event {
         Event::Connect { peer, data } => {
@@ -509,7 +516,19 @@ fn handle_control_event(
                 tracing::warn!("control message arrived without a launch key");
                 return;
             };
-            match key.decrypt(packet.data()) {
+            // A new launch key starts a new sequence space: replace the
+            // decoder so the replay window cannot reject the fresh session's
+            // low sequences.
+            if decoder
+                .as_ref()
+                .is_none_or(|existing| existing.key() != &key)
+            {
+                *decoder = Some(ControlDecoder::new(key));
+            }
+            let Some(decoder) = decoder.as_mut() else {
+                return;
+            };
+            match decoder.decrypt(packet.data()) {
                 Ok(Some(message)) => handle_control_message(&message, sessions, connection),
                 Ok(None) => tracing::debug!("control envelope not supported"),
                 Err(error) => tracing::warn!(%error, "control message rejected"),

@@ -124,6 +124,10 @@ pub enum ControlError {
     /// tampered with.
     #[error("control packet authentication failed")]
     Authentication,
+    /// The packet's sequence is not ahead of the last accepted one within the
+    /// wrap-around window: a replay of a datagram already decrypted.
+    #[error("control packet sequence is a replay")]
+    Replay,
 }
 
 /// One control-channel message.
@@ -157,18 +161,31 @@ impl ControlFrame {
     }
 
     /// Append the wire form (little-endian, as Moonlight sends it) to `out`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError::Oversized`] when the payload is longer than the
+    /// 16-bit length field can carry: writing it anyway would truncate the
+    /// length and the receiver would read a corrupt frame.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ControlError> {
+        let length = u16::try_from(self.payload.len())
+            .map_err(|_| ControlError::Oversized(self.payload.len()))?;
         out.extend_from_slice(&self.opcode.to_le_bytes());
-        out.extend_from_slice(&(self.payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(&length.to_le_bytes());
         out.extend_from_slice(&self.payload);
+        Ok(())
     }
 
     /// The wire form.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError::Oversized`] when the payload cannot be carried by the
+    /// 16-bit length field.
+    pub fn encode(&self) -> Result<Vec<u8>, ControlError> {
         let mut out = Vec::with_capacity(CONTROL_HEADER_LEN + self.payload.len());
-        self.encode_into(&mut out);
-        out
+        self.encode_into(&mut out)?;
+        Ok(out)
     }
 
     /// Parse one frame from the front of `buf`.
@@ -243,6 +260,21 @@ impl ControlKey {
     /// length field, and [`ControlError::Authentication`] when the tag does
     /// not verify.
     pub fn decrypt(&self, packet: &[u8]) -> Result<Option<ControlMessage>, ControlError> {
+        Ok(self
+            .decrypt_with_sequence(packet)?
+            .map(|(_, message)| message))
+    }
+
+    /// Decrypt one ENet payload from the client, also returning the wire
+    /// sequence number, for a decoder that tracks replay.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decrypt`].
+    pub fn decrypt_with_sequence(
+        &self,
+        packet: &[u8],
+    ) -> Result<Option<(u32, ControlMessage)>, ControlError> {
         if packet.len() < ENCRYPTED_HEADER_LEN + CONTROL_TAG_LEN {
             return Err(ControlError::Truncated);
         }
@@ -282,10 +314,89 @@ impl ControlKey {
         let payload = plaintext
             .get(CONTROL_HEADER_LEN..CONTROL_HEADER_LEN + payload_len)
             .ok_or(ControlError::Truncated)?;
-        Ok(Some(ControlMessage {
-            opcode,
-            payload: payload.to_vec(),
-        }))
+        Ok(Some((
+            sequence,
+            ControlMessage {
+                opcode,
+                payload: payload.to_vec(),
+            },
+        )))
+    }
+}
+
+/// How far ahead of the last accepted packet a sequence may jump and still be
+/// accepted.
+///
+/// The channel is ENet and therefore ordered and reliable, so a legitimate
+/// client never leaves a hole: a forward distance past the window is treated
+/// the same as a replay. Anything behind the last accepted sequence —
+/// including the exact same sequence, which is a verbatim retransmission of a
+/// sniffed datagram — is rejected.
+const CONTROL_SEQUENCE_WINDOW: u32 = 1024;
+
+/// One per-connection control-channel decoder.
+///
+/// [`ControlKey::decrypt`] is stateless because the daemon rebuilds the key
+/// from the active session for every packet, so the replay window lives here:
+/// the daemon keeps one decoder for the control channel and replaces it when
+/// the launch key changes, which is exactly when the sequence space restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlDecoder {
+    key: ControlKey,
+    last_accepted: Option<u32>,
+}
+
+impl ControlDecoder {
+    /// Build a decoder for `key` that accepts its first packet.
+    #[must_use]
+    pub fn new(key: ControlKey) -> Self {
+        Self {
+            key,
+            last_accepted: None,
+        }
+    }
+
+    /// The key this decoder accepts packets for.
+    #[must_use]
+    pub fn key(&self) -> &ControlKey {
+        &self.key
+    }
+
+    /// Decrypt one packet, rejecting a replayed sequence.
+    ///
+    /// Returns `Ok(None)` for an envelope this build does not speak.
+    ///
+    /// # Errors
+    ///
+    /// As [`ControlKey::decrypt`], plus [`ControlError::Replay`] when the
+    /// packet's sequence is not ahead of the last accepted one within
+    /// [`CONTROL_SEQUENCE_WINDOW`].
+    pub fn decrypt(&mut self, packet: &[u8]) -> Result<Option<ControlMessage>, ControlError> {
+        let Some((sequence, message)) = self.key.decrypt_with_sequence(packet)? else {
+            return Ok(None);
+        };
+        if !self.accepts(sequence) {
+            return Err(ControlError::Replay);
+        }
+        Ok(Some(message))
+    }
+
+    /// Whether a sequence is ahead of the last accepted one within the
+    /// window, advancing the window when it is.
+    fn accepts(&mut self, sequence: u32) -> bool {
+        let Some(last) = self.last_accepted else {
+            self.last_accepted = Some(sequence);
+            return true;
+        };
+        // Wrapping subtraction: a sequence just past u32::MAX is a small
+        // forward step, not a huge backwards one.
+        let ahead = sequence.wrapping_sub(last);
+        if (1..=CONTROL_SEQUENCE_WINDOW).contains(&ahead) {
+            self.last_accepted = Some(sequence);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -439,7 +550,7 @@ mod tests {
     #[test]
     fn a_frame_round_trips() {
         let frame = ControlFrame::new(ControlKind::Ping, vec![1, 2, 3]);
-        let bytes = frame.encode();
+        let bytes = frame.encode().unwrap();
         assert_eq!(bytes.len(), CONTROL_HEADER_LEN + 3);
         let (parsed, consumed) = ControlFrame::decode(&bytes).unwrap().unwrap();
         assert_eq!(parsed, frame);
@@ -447,9 +558,23 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_payload_is_refused_on_encode() {
+        // A payload longer than the 16-bit length field would otherwise be
+        // written with a truncated length, which the receiver reads as a
+        // corrupt frame.
+        let frame = ControlFrame::new(ControlKind::Ping, vec![0; usize::from(u16::MAX) + 1]);
+        assert_eq!(
+            frame.encode(),
+            Err(ControlError::Oversized(usize::from(u16::MAX) + 1))
+        );
+    }
+
+    #[test]
     fn a_codec_reassembles_frames_split_across_reads() {
         let mut codec = ControlCodec::new();
-        let bytes = ControlFrame::new(ControlKind::RequestIdr, Vec::new()).encode();
+        let bytes = ControlFrame::new(ControlKind::RequestIdr, Vec::new())
+            .encode()
+            .unwrap();
         codec.push(&bytes[..2]);
         assert_eq!(codec.next_frame().unwrap(), None);
         codec.push(&bytes[2..]);
@@ -463,8 +588,14 @@ mod tests {
     #[test]
     fn two_frames_in_one_read_are_both_returned() {
         let mut codec = ControlCodec::new();
-        let mut bytes = ControlFrame::new(ControlKind::Ping, vec![9]).encode();
-        bytes.extend(ControlFrame::new(ControlKind::Termination, Vec::new()).encode());
+        let mut bytes = ControlFrame::new(ControlKind::Ping, vec![9])
+            .encode()
+            .unwrap();
+        bytes.extend(
+            ControlFrame::new(ControlKind::Termination, Vec::new())
+                .encode()
+                .unwrap(),
+        );
         codec.push(&bytes);
         assert_eq!(
             codec.next_frame().unwrap().unwrap().kind(),
@@ -603,5 +734,64 @@ mod tests {
             channel.poll(start + Duration::from_secs(17)),
             ControlAction::None
         );
+    }
+
+    /// A ping plaintext for the `envelope` helper.
+    fn ping_plaintext() -> Vec<u8> {
+        vec![0x00, 0x02, 0x00, 0x00]
+    }
+
+    #[test]
+    fn the_first_control_packet_is_accepted_at_any_sequence() {
+        let key = ControlKey::from_bytes(&[0x42; CONTROL_KEY_LEN]).unwrap();
+        let mut decoder = ControlDecoder::new(key.clone());
+        let message = decoder
+            .decrypt(&envelope(&key, 5, &ping_plaintext()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.kind(), ControlKind::Ping);
+    }
+
+    #[test]
+    fn an_exact_replay_is_rejected_even_though_it_authenticates() {
+        let key = ControlKey::from_bytes(&[0x42; CONTROL_KEY_LEN]).unwrap();
+        let mut decoder = ControlDecoder::new(key.clone());
+        let packet = envelope(&key, 7, &ping_plaintext());
+        assert!(decoder.decrypt(&packet).unwrap().is_some());
+        // The sniffed datagram decrypted verbatim: same bytes, same key, same
+        // low-byte IV. Only the sequence window catches it.
+        assert_eq!(decoder.decrypt(&packet), Err(ControlError::Replay));
+    }
+
+    #[test]
+    fn a_newer_sequence_is_accepted_and_a_stale_one_is_not() {
+        let key = ControlKey::from_bytes(&[0x42; CONTROL_KEY_LEN]).unwrap();
+        let mut decoder = ControlDecoder::new(key.clone());
+        let ping = |sequence: u32| envelope(&key, sequence, &ping_plaintext());
+        assert!(decoder.decrypt(&ping(100)).unwrap().is_some());
+        // Within the forward window: accepted.
+        assert!(decoder.decrypt(&ping(100 + 1024)).unwrap().is_some());
+        // An older packet, even one that would sit "inside" the window if the
+        // distance were read forwards, is a replay.
+        assert_eq!(decoder.decrypt(&ping(100)), Err(ControlError::Replay));
+        assert_eq!(decoder.decrypt(&ping(99)), Err(ControlError::Replay));
+        // A jump past the window is refused too: the channel is reliable, so
+        // a hole that big is not a legitimate client.
+        assert_eq!(
+            decoder.decrypt(&ping(1124 + 1025)),
+            Err(ControlError::Replay)
+        );
+    }
+
+    #[test]
+    fn the_sequence_window_tolerates_wrap_around() {
+        let key = ControlKey::from_bytes(&[0x42; CONTROL_KEY_LEN]).unwrap();
+        let mut decoder = ControlDecoder::new(key.clone());
+        let ping = |sequence: u32| envelope(&key, sequence, &ping_plaintext());
+        assert!(decoder.decrypt(&ping(u32::MAX - 5)).unwrap().is_some());
+        // Wrapping past u32::MAX is a small forward step, not a regression.
+        assert!(decoder.decrypt(&ping(6)).unwrap().is_some());
+        // And the wrapped window still rejects behind-the-last packets.
+        assert_eq!(decoder.decrypt(&ping(5)), Err(ControlError::Replay));
     }
 }

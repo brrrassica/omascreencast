@@ -13,8 +13,8 @@ pub mod pacer;
 pub mod rtp;
 
 pub use control::{
-    ControlAction, ControlChannel, ControlCodec, ControlError, ControlFrame, ControlKey,
-    ControlKind, ControlMessage, opcode,
+    ControlAction, ControlChannel, ControlCodec, ControlDecoder, ControlError, ControlFrame,
+    ControlKey, ControlKind, ControlMessage, opcode,
 };
 pub use pacer::Pacer;
 pub use rtp::{

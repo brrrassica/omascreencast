@@ -142,15 +142,20 @@ impl RtspCipher {
 
     /// Decrypt one message, advancing the sequence number.
     ///
+    /// The counter advances unconditionally, exactly as the sender's does:
+    /// the two ends share one sequence space and a message that fails to
+    /// verify has still consumed its position, so a single bad message must
+    /// not desync the channel permanently.
+    ///
     /// # Errors
     ///
     /// [`RtspCryptoError::Truncated`] when the input is too short, or
     /// [`RtspCryptoError::Authentication`] when the tag does not verify.
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, RtspCryptoError> {
-        let iv = derive_iv(self.next_sequence);
-        let plaintext = aes_gcm_decrypt(self.key.as_bytes(), &iv, ciphertext)?;
+        let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
-        Ok(plaintext)
+        let iv = derive_iv(sequence);
+        aes_gcm_decrypt(self.key.as_bytes(), &iv, ciphertext)
     }
 }
 
@@ -296,6 +301,28 @@ mod tests {
     fn a_short_ciphertext_is_truncated() {
         let mut cipher = RtspCipher::new(key());
         assert_eq!(cipher.decrypt(&[0u8; 4]), Err(RtspCryptoError::Truncated));
+    }
+
+    #[test]
+    fn a_failed_decrypt_does_not_desync_the_counter() {
+        let mut sender = RtspCipher::new(key());
+        let mut receiver = RtspCipher::new(key());
+        let first = sender.encrypt(b"one").unwrap();
+        let second = sender.encrypt(b"two").unwrap();
+        assert_eq!(receiver.decrypt(&first).unwrap(), b"one");
+        // A corrupted message consumes its position on the receiver too: the
+        // sender already advanced past it.
+        let mut corrupted = second;
+        corrupted[0] ^= 0xff;
+        assert_eq!(
+            receiver.decrypt(&corrupted),
+            Err(RtspCryptoError::Authentication)
+        );
+        assert_eq!(receiver.sequence(), 2);
+        // The next message therefore decrypts, instead of the whole channel
+        // being dead after one bad frame.
+        let third = sender.encrypt(b"three").unwrap();
+        assert_eq!(receiver.decrypt(&third).unwrap(), b"three");
     }
 
     #[test]
