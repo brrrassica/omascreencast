@@ -24,7 +24,7 @@
 //! M6-T10 makes `rtspenc` mandatory once the capture pins the derivation.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -79,11 +79,38 @@ fn client_addr(slot: &ClientAddr) -> Option<SocketAddr> {
     *slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether a media datagram or `SETUP` may update the client's address.
+///
+/// The stream's UDP sockets are shared by every RTSP client, so only the
+/// host the session belongs to may point them anywhere: a datagram from any
+/// other IP must be ignored, or a single spoofed ping would redirect the
+/// video and audio to an attacker. A `None` pin (no session peer seen yet)
+/// adopts the first source, and a reconnect from the same host — with any
+/// source port — is always allowed.
+fn media_address_allowed(expected: Option<Ipv4Addr>, source: SocketAddr) -> bool {
+    match expected {
+        None => true,
+        Some(expected) => source.ip() == IpAddr::V4(expected),
+    }
+}
+
+/// The IPv4 address of a peer, or `None` for a non-IPv4 peer.
+fn peer_ipv4(peer: SocketAddr) -> Option<Ipv4Addr> {
+    match peer {
+        SocketAddr::V4(v4) => Some(*v4.ip()),
+        SocketAddr::V6(_) => None,
+    }
+}
+
 /// Drain pings from a media socket and remember where they came from.
+///
+/// Only sources from the session's pinned peer IP are adopted; anything else
+/// is logged and ignored, so another host cannot claim the stream.
 fn spawn_ping_reader(
     socket: Arc<UdpSocket>,
     client: ClientAddr,
     stop: Arc<AtomicBool>,
+    expected: Option<Ipv4Addr>,
 ) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name(String::from("osc-ping"))
@@ -93,6 +120,10 @@ fn spawn_ping_reader(
                 // The socket has a read timeout, so a silent client just loops
                 // back and re-checks the stop flag.
                 if let Ok((_, address)) = socket.recv_from(&mut buffer) {
+                    if !media_address_allowed(expected, address) {
+                        tracing::debug!(%address, "ignoring a ping from a non-client source");
+                        continue;
+                    }
                     let mut slot = client.lock().unwrap_or_else(PoisonError::into_inner);
                     if *slot != Some(address) {
                         tracing::debug!(%address, "client media address");
@@ -227,10 +258,15 @@ impl AudioEncryption {
     }
 }
 
-/// One audio run: the socket, the client, the shared session clock, and the
-/// Opus frame duration the client's decoder expects.
+/// One audio run: the hub, the output name, the socket, the client, the
+/// shared session clock, and the Opus frame duration the client's decoder
+/// expects.
 #[derive(Debug, Clone)]
 struct AudioPipeline {
+    /// Where audio (and video) failures are reported.
+    hub: Arc<IpcHub>,
+    /// The output the session streams, named in failure events.
+    output: String,
     socket: Arc<UdpSocket>,
     client: ClientAddr,
     stop: Arc<AtomicBool>,
@@ -517,6 +553,12 @@ struct Connection {
     audio_thread: Option<JoinHandle<()>>,
     /// The RTSP peer, used to complete the client's RTP address.
     peer: Option<SocketAddr>,
+    /// The host the active session belongs to, pinned from its RTSP peer.
+    client_ip: Option<Ipv4Addr>,
+    /// The output of the session `client_ip` was pinned for, so a new
+    /// session from a different host re-pins instead of inheriting the old
+    /// client's address.
+    pinned_session: Option<String>,
     /// The default-route interface every socket binds to (D16).
     bind: Ipv4Addr,
     /// UDP port of the control channel, reported to `SETUP streamid=2`.
@@ -545,6 +587,8 @@ impl Connection {
             client_audio_addr: None,
             audio_thread: None,
             peer: None,
+            client_ip: None,
+            pinned_session: None,
             bind: Ipv4Addr::UNSPECIFIED,
             control_port: gs_proto::DEFAULT_CONTROL_PORT,
             video_mtu: RTP_MTU,
@@ -670,6 +714,18 @@ fn serve_stream(
                     let mut state = connection.lock().unwrap_or_else(PoisonError::into_inner);
                     state.peer = peer;
                     state.bind = bind;
+                    // Pin the media peer for the session this request belongs
+                    // to. One Connection is shared by every RTSP client, so
+                    // the media address must only ever be learned from the
+                    // host the active session belongs to; a new session (a
+                    // fresh output) may come from a different host and
+                    // re-pins.
+                    if let Some(output) = state.sessions.active().map(|active| active.output) {
+                        if state.pinned_session.as_deref() != Some(output.as_str()) {
+                            state.pinned_session = Some(output);
+                            state.client_ip = peer.and_then(peer_ipv4);
+                        }
+                    }
                     handle_request(&mut state, &request)
                 };
                 let _ = stream.write_all(&response.serialize());
@@ -865,10 +921,17 @@ fn setup(
         && let Some(rtp_port) = parse_rtp_port(client_port)
     {
         let address = SocketAddr::new(peer.ip(), rtp_port);
-        if is_audio {
-            connection.client_audio_addr = Some(address);
+        if media_address_allowed(connection.client_ip, address) {
+            if is_audio {
+                connection.client_audio_addr = Some(address);
+            } else {
+                connection.client_video_addr = Some(address);
+            }
         } else {
-            connection.client_video_addr = Some(address);
+            tracing::warn!(
+                client = %address,
+                "SETUP from a host other than the session's client; ignoring"
+            );
         }
     }
     tracing::debug!(
@@ -928,6 +991,7 @@ fn play_with(
             Arc::clone(&video),
             Arc::clone(&video_client),
             Arc::clone(&stop),
+            connection.client_ip,
         ) {
             tracing::warn!(%error, "video ping reader could not be spawned");
         }
@@ -955,6 +1019,7 @@ fn play_with(
                         Arc::clone(&socket),
                         Arc::clone(&audio_client),
                         Arc::clone(&connection.stop_capture),
+                        connection.client_ip,
                     ) {
                         tracing::warn!(%error, "audio ping reader could not be spawned");
                     }
@@ -978,6 +1043,8 @@ fn play_with(
                         None
                     };
                     let audio = AudioPipeline {
+                        hub: Arc::clone(&hub),
+                        output: output.clone(),
                         socket,
                         client: audio_client,
                         stop: Arc::clone(&connection.stop_capture),
@@ -1085,32 +1152,36 @@ fn capture_loop(pipeline: Pipeline) {
         }
         match capture.next_frame() {
             Ok(Some(meta)) => {
-                if meta.captured_at <= last_present {
+                if meta.captured_at <= last_present && stale < 2 * pipeline.fps.max(1) {
                     // Hand the buffer straight back so the next copy reuses it
                     // rather than growing a fresh one, then sleep until the
                     // present that should follow the one we already have.
+                    stale += 1;
                     let data = capture.take_frame_data();
                     capture.recycle_frame_data(data);
-                    // A compositor that never advanced its timestamps would
-                    // freeze the stream here, so after a second of unchanged
-                    // stamps send the frame anyway: a dropped duplicate costs
-                    // nothing, a frozen stream does.
-                    if stale < 2 * pipeline.fps.max(1) {
-                        stale += 1;
-                        let due = last_present + frame_interval;
-                        let nap = due
-                            .saturating_sub(monotonic_now())
-                            .min(frame_interval)
-                            .max(Duration::from_millis(1));
-                        thread::sleep(nap);
-                        continue;
-                    }
-                } else {
+                    let due = last_present + frame_interval;
+                    let nap = due
+                        .saturating_sub(monotonic_now())
+                        .min(frame_interval)
+                        .max(Duration::from_millis(1));
+                    thread::sleep(nap);
+                    continue;
+                }
+                if meta.captured_at > last_present {
                     stale = 0;
                 }
-                last_present = meta.captured_at;
+                // A compositor that never advanced its timestamps would
+                // freeze the stream here, so after a second of unchanged
+                // stamps send the frame anyway: a dropped duplicate costs
+                // nothing, a frozen stream does. The duplicate is stamped one
+                // frame interval after the last present — reusing its older
+                // capture time would rewind the RTP timestamp, and
+                // Moonlight's depacketiser reads a regression as a
+                // retransmission and drops it.
+                let captured_at = present_stamp(meta.captured_at, last_present, frame_interval);
+                last_present = captured_at;
                 let frame = CapturedFrame {
-                    captured_at: meta.captured_at,
+                    captured_at,
                     data: capture.take_frame_data(),
                 };
                 match sender.try_send(frame) {
@@ -1391,6 +1462,24 @@ impl EncoderOutput<'_> {
     }
 }
 
+/// The capture stamp an outgoing frame is sent with.
+///
+/// A frame the compositor presented again is stamped one frame interval
+/// after the last present instead of with its (older) capture time, so the
+/// escape hatch that sends such a duplicate keeps the 90k RTP timestamps
+/// monotonic.
+fn present_stamp(
+    captured_at: Duration,
+    last_present: Duration,
+    frame_interval: Duration,
+) -> Duration {
+    if captured_at > last_present {
+        captured_at
+    } else {
+        last_present + frame_interval
+    }
+}
+
 /// CLOCK_MONOTONIC, the clock `wlr-screencopy` timestamps frames with.
 fn monotonic_now() -> Duration {
     nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
@@ -1425,6 +1514,7 @@ fn audio_loop(pipeline: AudioPipeline) {
         Ok(child) => child,
         Err(error) => {
             tracing::warn!(%error, "audio capture could not start");
+            emit_audio_failure(&pipeline, format!("audio capture failed to start: {error}"));
             return;
         }
     };
@@ -1492,6 +1582,18 @@ fn audio_loop(pipeline: AudioPipeline) {
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Report an audio failure the way video failures are reported: a terminal
+/// phase event with the reason, so an audio path that never started is
+/// visible in the panel instead of a stream that just has no sound.
+/// Non-fatal: video keeps streaming.
+fn emit_audio_failure(pipeline: &AudioPipeline, detail: String) {
+    pipeline.hub.emit(&IpcEvent::session_phase(
+        &pipeline.output,
+        phase::ERROR,
+        Some(detail),
+    ));
 }
 
 /// The monitor source of the default sink, used when the dedicated sink cannot
@@ -2304,8 +2406,13 @@ mod tests {
             .unwrap();
         let client: ClientAddr = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let reader =
-            spawn_ping_reader(Arc::clone(&socket), Arc::clone(&client), Arc::clone(&stop)).unwrap();
+        let reader = spawn_ping_reader(
+            Arc::clone(&socket),
+            Arc::clone(&client),
+            Arc::clone(&stop),
+            None,
+        )
+        .unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         sender
             .send_to(b"PING", socket.local_addr().unwrap())
@@ -2317,6 +2424,201 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         reader.join().unwrap();
         assert_eq!(client_addr(&client), Some(sender.local_addr().unwrap()));
+    }
+
+    #[test]
+    fn a_ping_from_another_host_does_not_move_the_client_address() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let client: ClientAddr = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        // The session's client is pinned somewhere else entirely.
+        let reader = spawn_ping_reader(
+            Arc::clone(&socket),
+            Arc::clone(&client),
+            Arc::clone(&stop),
+            Some(Ipv4Addr::new(192, 168, 1, 40)),
+        )
+        .unwrap();
+        let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        stranger
+            .send_to(b"PING", socket.local_addr().unwrap())
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::SeqCst);
+        reader.join().unwrap();
+        assert_eq!(
+            client_addr(&client),
+            None,
+            "a spoofed ping must not redirect the stream"
+        );
+    }
+
+    #[test]
+    fn the_media_address_must_come_from_the_pinned_peer() {
+        let client = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 5000));
+        assert!(media_address_allowed(
+            Some(Ipv4Addr::new(192, 168, 1, 40)),
+            client
+        ));
+        // A reconnect from the same host with any source port is allowed.
+        assert!(media_address_allowed(
+            Some(Ipv4Addr::new(192, 168, 1, 40)),
+            SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 5001))
+        ));
+        // Without a pinned peer the first source is adopted.
+        assert!(media_address_allowed(
+            None,
+            SocketAddr::from((Ipv4Addr::new(10, 0, 0, 9), 5000))
+        ));
+        // A different host must never be adopted once a peer is pinned.
+        assert!(!media_address_allowed(
+            Some(Ipv4Addr::new(192, 168, 1, 40)),
+            SocketAddr::from((Ipv4Addr::new(10, 0, 0, 9), 5000))
+        ));
+    }
+
+    #[test]
+    fn a_second_client_cannot_hijack_the_media_address() {
+        let (sessions, connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        let request =
+            b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
+
+        serve_stream(
+            &mut MemoryStream::new(request),
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
+            Ipv4Addr::new(127, 0, 0, 2),
+        );
+        let state = shared.lock().unwrap();
+        assert_eq!(state.client_ip, Some(Ipv4Addr::new(192, 168, 1, 40)));
+        assert_eq!(
+            state.client_video_addr,
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 5000)))
+        );
+        drop(state);
+
+        // Another host sends the same SETUP while the session is live: the
+        // address must stay on the pinned peer.
+        serve_stream(
+            &mut MemoryStream::new(request),
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001))),
+            Ipv4Addr::new(127, 0, 0, 2),
+        );
+        let state = shared.lock().unwrap();
+        assert_eq!(
+            state.client_video_addr,
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 5000))),
+            "a foreign SETUP must not hijack the media address"
+        );
+    }
+
+    #[test]
+    fn a_new_session_from_another_host_repins_the_media_peer() {
+        let (sessions, connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        let request =
+            b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
+        serve_stream(
+            &mut MemoryStream::new(request),
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
+            Ipv4Addr::new(127, 0, 0, 2),
+        );
+        assert_eq!(
+            shared.lock().unwrap().client_ip,
+            Some(Ipv4Addr::new(192, 168, 1, 40))
+        );
+
+        // The first session ends and a new one is launched from a different
+        // host: the fresh session's SETUP must be honoured.
+        sessions.cancel().unwrap();
+        sessions.launch(&params()).unwrap();
+        serve_stream(
+            &mut MemoryStream::new(request),
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001))),
+            Ipv4Addr::new(127, 0, 0, 2),
+        );
+        let state = shared.lock().unwrap();
+        assert_eq!(state.client_ip, Some(Ipv4Addr::new(10, 9, 9, 9)));
+        assert_eq!(
+            state.client_video_addr,
+            Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 5000)))
+        );
+    }
+
+    #[test]
+    fn an_escape_hatch_duplicate_does_not_rewind_the_stamp() {
+        let interval = Duration::from_millis(33);
+        // A fresh present is sent with its own capture time...
+        assert_eq!(
+            present_stamp(
+                Duration::from_millis(100),
+                Duration::from_millis(50),
+                interval
+            ),
+            Duration::from_millis(100)
+        );
+        // ...and a duplicate the escape hatch sends is stamped one interval
+        // after the last present, so the next 90k timestamp never regresses.
+        assert_eq!(
+            present_stamp(
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                interval
+            ),
+            Duration::from_millis(133)
+        );
+        assert_eq!(
+            present_stamp(Duration::ZERO, Duration::ZERO, interval),
+            interval
+        );
+    }
+
+    #[test]
+    fn an_audio_start_failure_is_reported_to_the_panel() {
+        let hub = IpcHub::new();
+        let events = hub.subscribe();
+        let pipeline = AudioPipeline {
+            hub: Arc::new(hub),
+            output: String::from("HEADLESS-1"),
+            socket: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            client: Arc::new(Mutex::new(None)),
+            stop: Arc::new(AtomicBool::new(false)),
+            session_start: Duration::ZERO,
+            packet_ms: 5,
+            encryption: None,
+        };
+        emit_audio_failure(
+            &pipeline,
+            String::from("audio capture failed to start: no such file"),
+        );
+        match events.try_recv().unwrap() {
+            IpcEvent::Phase {
+                phase: event_phase,
+                detail,
+                ..
+            } => {
+                assert_eq!(event_phase, phase::ERROR);
+                assert!(
+                    detail.unwrap().contains("audio capture failed to start"),
+                    "the panel must see why the audio path is silent"
+                );
+            }
+            other => panic!("unexpected IPC event: {other:?}"),
+        }
+        assert!(events.try_recv().is_err());
     }
 
     #[test]
