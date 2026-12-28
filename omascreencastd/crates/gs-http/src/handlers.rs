@@ -117,7 +117,7 @@ pub fn handle(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Respons
         Route::ClientChallenge => client_challenge(state, request, peer),
         Route::ServerChallengeResponse => server_challenge_response(state, peer),
         Route::ClientPairingSecret => client_pairing_secret(state, request, peer),
-        Route::Unpair => unpair(state, request),
+        Route::Unpair => unpair(state, request, peer),
         Route::Launch => launch(state, request),
         Route::Resume => resume(state, request),
         Route::Cancel => cancel(state),
@@ -470,10 +470,23 @@ fn client_pairing_secret(
     Ok(xml_response(xml::status(true)))
 }
 
-fn unpair(state: &DaemonState, request: &Request) -> Result<Response, HttpError> {
+/// `GET /unpair` — forget a paired client (M1-T8).
+///
+/// A paired client may only revoke **itself**: the requested `uniqueid` is
+/// compared against the caller's own trust record (identified by the peer
+/// certificate's fingerprint), and a mismatch is forbidden. Revoking another
+/// client is the operator's job, through the panel or the daemon's control
+/// path, which stays unrestricted.
+fn unpair(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Response, HttpError> {
     let Some(id) = request.query_param("uniqueid") else {
         return Err(HttpError::BadRequest(String::from("missing uniqueid")));
     };
+    let caller = state
+        .paired_client_for(peer.fingerprint)
+        .ok_or(HttpError::Forbidden)?;
+    if caller.id != id {
+        return Err(HttpError::Forbidden);
+    }
     let removed = state.unpair(&id)?;
     Ok(xml_response(xml::status(!removed)))
 }
@@ -570,6 +583,7 @@ fn wire_message(error: &HttpError) -> Option<&str> {
         HttpError::Unauthorized => {
             Some("The client is not authorized. Certificate verification failed.")
         }
+        HttpError::Forbidden => Some("The client is not authorized."),
         HttpError::BadRequest(_) => Some("Invalid request."),
         HttpError::Busy(_) => Some("The host is already streaming."),
         HttpError::Unavailable(_) => Some("The host could not start a session."),
@@ -610,6 +624,10 @@ mod tests {
 
     /// The fingerprint of the client seeded into a trusted trust store.
     const TRUSTED: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    /// The fingerprint of a second paired client, so one-client-permits-
+    /// another-denies rules are testable.
+    const TRUSTED_B: &str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
 
     fn state_with_trust() -> (TempDir, DaemonState, TrustStore) {
         let dir = tempfile::tempdir().unwrap();
@@ -1142,5 +1160,60 @@ mod tests {
         let response = handle(&state, &request("GET", "/nope", ""), peer("10.0.0.2"));
         assert_eq!(response.status, 200);
         assert_eq!(protocol_status(&response), "404");
+    }
+
+    #[test]
+    fn a_client_may_only_unpair_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gs_crypto::paths_under(dir.path());
+        let identity = Identity::generate("host").unwrap();
+        let config = ServerConfig::new(
+            "host",
+            DaemonState::derive_uniqueid(&identity),
+            "aa:bb:cc:dd:ee:ff",
+            Ipv4Addr::new(192, 168, 1, 2),
+            47984,
+            47989,
+            48010,
+        );
+        let mut trust = TrustStore::empty();
+        trust
+            .add(
+                gs_crypto::TrustedClient::new("client-a", "TV A", "10.0.0.2", TRUSTED, 0),
+                &paths,
+            )
+            .unwrap();
+        trust
+            .add(
+                gs_crypto::TrustedClient::new("client-b", "TV B", "10.0.0.3", TRUSTED_B, 1),
+                &paths,
+            )
+            .unwrap();
+        let state = DaemonState::new(identity, paths, config, Arc::new(NullEventSink), trust);
+        let caller_a = Peer {
+            address: "10.0.0.2",
+            fingerprint: Some(TRUSTED),
+            certificate_der: None,
+        };
+
+        // A paired client asking to revoke another one is forbidden, and the
+        // other client survives.
+        let mut revoke_other = request("GET", "/unpair", "");
+        revoke_other.query = String::from("uniqueid=client-b");
+        let response = handle(&state, &revoke_other, caller_a);
+        assert_eq!(protocol_status(&response), "403");
+        assert_eq!(state.paired_count(), 2, "the other client must survive");
+
+        // Unpairing its own id works.
+        let mut revoke_self = request("GET", "/unpair", "");
+        revoke_self.query = String::from("uniqueid=client-a");
+        let response = handle(&state, &revoke_self, caller_a);
+        assert_eq!(protocol_status(&response), "200");
+        assert_eq!(state.paired_count(), 1);
+        assert!(
+            state.is_trusted(Some(TRUSTED_B)),
+            "only the caller was removed"
+        );
+        assert!(!state.is_trusted(Some(TRUSTED)));
     }
 }

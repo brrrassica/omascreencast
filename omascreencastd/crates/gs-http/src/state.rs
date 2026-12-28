@@ -173,6 +173,10 @@ pub enum HttpError {
     /// The client is not paired and the route needs a paired client.
     #[error("unauthorized: pair this client first")]
     Unauthorized,
+    /// The client is trusted, but the action is not allowed for it — for
+    /// example a paired client asking to revoke a different one.
+    #[error("forbidden")]
+    Forbidden,
     /// The route exists but is not implemented in this milestone.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
@@ -197,6 +201,7 @@ impl HttpError {
         match self {
             Self::BadRequest(_) => 400,
             Self::Unauthorized => 401,
+            Self::Forbidden => 403,
             Self::NotFound => 404,
             Self::Busy(_) => 409,
             Self::Unavailable(_) => 503,
@@ -358,6 +363,20 @@ impl DaemonState {
     #[must_use]
     pub fn paired_clients(&self) -> Vec<gs_crypto::TrustedClient> {
         self.shared().trust.clients().to_vec()
+    }
+
+    /// The paired client that owns a certificate fingerprint, if any.
+    ///
+    /// This is how a trusted route answers "which of the paired clients is
+    /// the caller?" — the fingerprint comes from the connection's peer
+    /// certificate.
+    #[must_use]
+    pub fn paired_client_for(&self, fingerprint: Option<&str>) -> Option<gs_crypto::TrustedClient> {
+        let fingerprint = fingerprint?;
+        self.shared()
+            .trust
+            .find_by_fingerprint(fingerprint)
+            .cloned()
     }
 
     /// A `/serverinfo` payload for the current state.
