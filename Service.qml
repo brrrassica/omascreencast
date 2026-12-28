@@ -1112,10 +1112,11 @@ Item {
     }
     discovering = true
     discoveryHadError = false
-    // A start is a fresh series — above all a manual "Search again" after
-    // the silent cap must be able to retry (the counters only reset
-    // otherwise after a run that survived ten seconds).
-    discoveryFailures = 0
+    // A start is a fresh silent series — above all a manual "Search again"
+    // after the silent cap must be able to retry. The reported-failure
+    // counter persists across manual restarts so a browser that keeps
+    // erroring still stops after its five attempts; it resets only after a
+    // run that survived ten seconds.
     discoverySilentFailures = 0
     discoveryStartedAt = Date.now()
     discoveryProc.command = [pythonPath, castEngine, "discovery", "--watch"]
