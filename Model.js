@@ -292,22 +292,72 @@ function parseDaemonEvent(raw) {
   return null
 }
 
+// Panel-visible fields of a daemon reply row, normalized like parseDaemonEvent
+// so an entry missing keys cannot render "undefined" in the panel or send an
+// "undefined" id back to the daemon. Null/non-object entries are dropped.
+function normalizePendingList(entries) {
+  var out = []
+  if (!(entries instanceof Array)) return out
+  for (var i = 0; i < entries.length; i++) {
+    var e = entries[i]
+    if (!e || typeof e !== "object") continue
+    out.push({
+      id: String(e.id || ""),
+      name: String(e.name || ""),
+      address: String(e.address || "")
+    })
+  }
+  return out
+}
+
+// The client rows the panel reads: name, fingerprint and the unpair id.
+function normalizeClientList(entries) {
+  var out = []
+  if (!(entries instanceof Array)) return out
+  for (var i = 0; i < entries.length; i++) {
+    var e = entries[i]
+    if (!e || typeof e !== "object") continue
+    out.push({
+      id: String(e.id || ""),
+      name: String(e.name || ""),
+      fingerprint: String(e.fingerprint || "")
+    })
+  }
+  return out
+}
+
+// The doctor rows the panel reads: ok flag plus the failing check's label.
+function normalizeCheckList(entries) {
+  var out = []
+  if (!(entries instanceof Array)) return out
+  for (var i = 0; i < entries.length; i++) {
+    var e = entries[i]
+    if (!e || typeof e !== "object") continue
+    out.push({
+      ok: e.ok === true,
+      name: String(e.name || ""),
+      detail: String(e.detail || "")
+    })
+  }
+  return out
+}
+
 function parseDaemonReply(raw) {
   try {
     var r = JSON.parse(String(raw || ""))
     if (!r || typeof r !== "object") return { kind: "invalid" }
     var kind = String(r.reply || "")
     if (kind === "pairing_list") {
-      return { kind: kind, pending: r.pending instanceof Array ? r.pending : [] }
+      return { kind: kind, pending: normalizePendingList(r.pending) }
     }
     if (kind === "clients") {
-      return { kind: kind, clients: r.clients instanceof Array ? r.clients : [] }
+      return { kind: kind, clients: normalizeClientList(r.clients) }
     }
     if (kind === "doctor") {
       return {
         kind: kind,
         ok: r.ok === true,
-        checks: r.checks instanceof Array ? r.checks : []
+        checks: normalizeCheckList(r.checks)
       }
     }
     if (kind === "ack") {

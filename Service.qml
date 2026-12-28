@@ -1116,7 +1116,13 @@ Item {
         root.gsRefreshHost()
       }
     }
-    onError: root.gsNotice = "event socket unavailable"
+    onError: {
+      root.gsNotice = "event socket unavailable"
+      // Never close the socket from inside its own error handler (same shell
+      // crash as the control socket, see the comment there): gsEventRetry
+      // does the recovery, including dropping gsDaemonConnected.
+      gsEventRetry.restart()
+    }
     parser: SplitParser {
       onRead: (line) => root.gsHandleEvent(line)
     }
@@ -1186,6 +1192,26 @@ Item {
     repeat: true
     running: root.gsActive && !root.gsDaemonConnected
     onTriggered: root.gsConnect()
+  }
+
+  // A dead event socket keeps `connected` true in Quickshell, so the 3 s
+  // reconnect timer above would no-op forever and no event would ever arrive
+  // again after a daemon restart. Mirror the control retry: force the socket
+  // closed from a timer (never from its own onError), then reconnect once
+  // the disconnect has settled.
+  Timer {
+    id: gsEventRetry
+    interval: 500
+    repeat: false
+    onTriggered: {
+      if (gsEventSocket.connected) {
+        gsEventSocket.connected = false
+        gsEventRetry.restart()
+        return
+      }
+      root.gsDaemonConnected = false
+      root.gsConnect()
+    }
   }
 
   // Supervise the serving process rather than trusting this shell's child
