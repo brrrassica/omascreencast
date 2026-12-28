@@ -77,8 +77,8 @@ Item {
   // finishes, so the new baseline never includes an unconfirmed layout.
   property var pendingTrial: null
   // An apply requested while the previous apply process is still winding
-  // down (its exit can precede its stdout) waits here; displayApplyProc's
-  // onExited drains it so the caller's request is not silently dropped.
+  // down waits here; displayApplyProc's onExited drains it so the caller's
+  // request is not silently dropped.
   property var pendingApply: null
   property int trialSeconds: 15
   readonly property bool trialActive: trialLayout !== null
@@ -114,6 +114,17 @@ Item {
   property var manualQueue: []
   property real lastDiscoveryAt: 0
   property int discoveryFailures: 0
+  // A browser that dies without emitting phase:error (bad environment,
+  // import crash) is counted here: the reported-failure counter only moves
+  // on an error event, so a silent death loop would otherwise respawn the
+  // browser every 5 s forever and flicker the indicator.
+  property int discoverySilentFailures: 0
+  // Set by the phase:error handler for the current run and cleared on each
+  // start, so an exit can tell a reported failure from a silent death.
+  property bool discoveryHadError: false
+  // Start timestamp of the current browser run; an exit after ten seconds
+  // counts as a healthy run and resets both failure counters.
+  property real discoveryStartedAt: 0
   property bool provisioning: false
   // Interpreter the engine should use: system python, or the private venv when
   // the system lacks pychromecast/zeroconf. Resolved by `doctor`.
@@ -626,11 +637,10 @@ Item {
     if (!payload) return
     if (displayApplyProc.running) {
       if (force) pendingRevertPayload = payload
-      // The previous run's stdout may not have been processed yet (its exit
-      // clears `running` first), so a plain apply here could be dropped.
-      // Queue it; the process's onExited applies it once displayBusy
-      // settles. A trial that already owns the display keeps the old
-      // behaviour of dropping the underneath request.
+      // Defense in depth: the previous run may still be winding down, so a
+      // plain apply here could be dropped. Queue it; the process's onExited
+      // applies it once displayBusy settles. A trial that already owns the
+      // display keeps the old behaviour of dropping the underneath request.
       else if (pendingTrial === null && trialLayout === null) pendingApply = payload
       return
     }
@@ -986,6 +996,8 @@ Item {
       return
     }
     discovering = true
+    discoveryHadError = false
+    discoveryStartedAt = Date.now()
     discoveryProc.command = [pythonPath, castEngine, "discovery", "--watch"]
     discoveryProc.running = true
   }
@@ -1399,6 +1411,7 @@ Item {
           root.discovering = ev.browsing
         } else if (ev.type === "phase" && ev.phase === "error") {
           root.lastError = ev.detail
+          root.discoveryHadError = true
           root.discoveryFailures = root.discoveryFailures + 1
           root.discovering = false
         }
@@ -1410,17 +1423,39 @@ Item {
     }
     onExited: {
       root.discovering = false
+      // A run that survived ten seconds was healthy: clear both counters so
+      // the next crash starts its bounded retry series from scratch.
+      if (root.discoveryStartedAt > 0
+          && Date.now() - root.discoveryStartedAt > 10000) {
+        root.discoveryFailures = 0
+        root.discoverySilentFailures = 0
+      }
       if (restartDiscovery.pending) {
         restartDiscovery.pending = false
         restartDiscovery.restart()
-      } else if (root.legacyTransport && root.ready && root.pythonOk
-                 && root.discoveryFailures < 5) {
+      } else if (root.legacyTransport && root.ready && root.pythonOk) {
         // A browser that dies without ever emitting phase:error would leave
         // the device list frozen and stale forever, so retry any exit (not
         // only reported failures), bounded by the same cap and backoff.
-        root.discoveryRetry.interval = Math.min(
-          60000, 5000 * Math.pow(2, Math.max(0, root.discoveryFailures - 1)))
-        root.discoveryRetry.restart()
+        // A silent death (no phase:error) is counted separately, or a
+        // browser that cannot even start would respawn every 5 s forever.
+        if (root.discoveryHadError) {
+          if (root.discoveryFailures < 5) {
+            root.discoveryRetry.interval = Math.min(
+              60000, 5000 * Math.pow(2, Math.max(0, root.discoveryFailures - 1)))
+            root.discoveryRetry.restart()
+          }
+        } else {
+          root.discoverySilentFailures = root.discoverySilentFailures + 1
+          if (root.discoverySilentFailures < 5) {
+            root.discoveryRetry.interval = 5000
+            root.discoveryRetry.restart()
+          } else {
+            // Cap tripped with no error report to show: surface it, or the
+            // device list would just freeze silently.
+            root.lastError = "Discovery keeps exiting without a report"
+          }
+        }
       }
     }
   }
@@ -1564,10 +1599,10 @@ Item {
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
     onExited: {
-      // Exit can fire before the stdout collector finishes, so a result may
-      // already be parsed and handled: only a run without any stdout is a
-      // real failure (spawn failure, crash before printing JSON), and it
-      // runs the same cleanup as the ok:false branch.
+      // Defense in depth: a result already parsed and handled by the stdout
+      // collector must not fire the failure path again, so only a run
+      // without any stdout is a real failure (spawn failure, crash before
+      // printing JSON), and it runs the same cleanup as the ok:false branch.
       if (root.sessionBusy && createStdout.text.trim() === "") {
         root.sessionBusy = false
         root.handleCreateFailed("")
@@ -1619,8 +1654,8 @@ Item {
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
     onExited: {
-      // Same ordering race as createProc: a stop whose result was already
-      // parsed by the stdout collector must not be re-reported as a failure.
+      // Same guard as createProc: a stop whose result was already parsed by
+      // the stdout collector must not be re-reported as a failure.
       if (root.sessionBusy && removeStdout.text.trim() === "") {
         // No parsable result: treat the stop as failed as well.
         root.sessionBusy = false
