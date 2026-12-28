@@ -30,6 +30,15 @@ use crate::session::{NullSessions, SessionController};
 /// Hostname used when `/proc` is unavailable.
 pub const DEFAULT_HOSTNAME: &str = "omascreencast";
 
+/// Longest hex-encoded client-chosen salt accepted on `/pair`, in characters.
+///
+/// The protocol's salt is 16 bytes (`gs_crypto::pairing::crypto::SALT_LEN`)
+/// and a captured Moonlight client sends exactly that. Sixty-four bytes is a
+/// generous ceiling; beyond it the value is attacker input, and the
+/// query string is reachable by anyone — an unbounded salt turns one request
+/// into unbounded key-derivation work.
+const MAX_PAIRING_SALT_HEX: usize = 128;
+
 /// Stable host id used when the identity cannot be hashed, which only happens
 /// if OpenSSL is broken.
 pub const DEFAULT_UNIQUEID: &str = "00000000-0000-4000-8000-000000000000";
@@ -429,6 +438,17 @@ impl DaemonState {
         clientcert_hex: Option<String>,
     ) -> Result<gs_crypto::PendingInfo, HttpError> {
         let now = self.now();
+        // The salt is client-chosen key material straight from the query
+        // string, so it is capped here at the boundary: anything longer than
+        // the protocol's salt cannot be legitimate, and a huge value turns
+        // one request into unbounded key-derivation work.
+        if let Some(salt_hex) = salt_hex.as_deref()
+            && salt_hex.len() > MAX_PAIRING_SALT_HEX
+        {
+            return Err(HttpError::BadRequest(String::from(
+                "the pairing salt is too long",
+            )));
+        }
         let salt = salt_hex
             .as_deref()
             .and_then(|value| crate::xml::hex_decode(value).ok())
@@ -580,9 +600,12 @@ impl DaemonState {
     /// `client_der` is the certificate the client presented on the connection;
     /// when absent, the certificate stored from the first `/pair` request is
     /// used. Without either the host has nothing to remember and the pairing is
-    /// refused. The certificate is validated and the proof is verified before pairing
-    /// session state is mutated, and the session is only completed after the
-    /// trusted client has been persisted successfully.
+    /// refused. When the session already carries a certificate from that first
+    /// request, the presented one must match it: a mismatch is refused without
+    /// touching the stored anchor, so a later request cannot replace the
+    /// certificate the pairing began with. The proof is verified before
+    /// pairing session state is mutated, and the session is only completed
+    /// after the trusted client has been persisted successfully.
     ///
     /// # Errors
     ///
@@ -614,11 +637,33 @@ impl DaemonState {
             };
             let fingerprint = certificate_fingerprint(&der)
                 .map_err(|error| HttpError::BadRequest(error.to_string()))?;
-            // Anchor the certificate the connection presented so the proof
-            // check uses the same one the trust store is about to record.
-            shared
+            // The proof must be checked before any state is anchored: when
+            // the first `/pair` request already pinned a certificate, the one
+            // presented here has to match it, and the session keeps that
+            // anchor. Anchoring the presented certificate first would let a
+            // later request with a different — but parseable — certificate
+            // replace the real client's anchor and brick the pairing.
+            let stored = shared
                 .pairing
-                .set_client_certificate(id, der.clone(), now)?;
+                .get(id, now)
+                .ok()
+                .and_then(|session| session.client_certificate_der().map(<[u8]>::to_vec));
+            match stored {
+                Some(stored) => {
+                    let stored_fingerprint = certificate_fingerprint(&stored)
+                        .map_err(|error| HttpError::BadRequest(error.to_string()))?;
+                    if stored_fingerprint != fingerprint {
+                        return Err(HttpError::BadRequest(String::from(
+                            "the certificate presented does not match the one this pairing began with",
+                        )));
+                    }
+                }
+                None => {
+                    shared
+                        .pairing
+                        .set_client_certificate(id, der.clone(), now)?;
+                }
+            }
             let paired = shared.pairing.verify_client_secret(id, proof, now)?;
             let record = TrustedClient::new(
                 &paired.id,
@@ -975,6 +1020,55 @@ mod tests {
             .accept_client_secret(&driver.id, &driver.blob, None)
             .unwrap();
         assert!(state.is_paired());
+    }
+
+    #[test]
+    fn a_mismatched_certificate_does_not_overwrite_the_stored_anchor() {
+        let (_dir, state) = state();
+        // The session carries the certificate the client pinned on its first
+        // `/pair` request.
+        let driver = state.drive_to_awaiting_client_secret_with_certificate();
+        let stranger = Identity::generate("stranger").unwrap();
+        let stranger_der = stranger.certificate_der().unwrap();
+
+        // A phase-4 request with a different but parseable certificate must
+        // fail without replacing the stored anchor — otherwise one request
+        // could re-anchor the pairing to an attacker's key.
+        let error = state
+            .accept_client_secret(&driver.id, &driver.blob, Some(&stranger_der))
+            .unwrap_err();
+        assert!(matches!(error, HttpError::BadRequest(_)));
+        assert!(!state.is_paired());
+        let stored = state.client_certificate_der(&driver.id).unwrap();
+        assert_eq!(
+            certificate_fingerprint(&stored).unwrap(),
+            certificate_fingerprint(&driver.client_der).unwrap(),
+            "the anchor the pairing began with must survive a mismatched request"
+        );
+
+        // A retry with the original certificate still completes.
+        state
+            .accept_client_secret(&driver.id, &driver.blob, Some(&driver.client_der))
+            .unwrap();
+        assert!(state.is_paired());
+    }
+
+    #[test]
+    fn an_over_long_client_salt_is_rejected() {
+        let (_dir, state) = state();
+        // The query string is attacker-reachable, so the salt is capped at the
+        // boundary instead of being accepted as unbounded key material.
+        let error = state
+            .begin_pairing_with_salt("TV", "10.0.0.2", Some("00".repeat(65)), None)
+            .unwrap_err();
+        assert!(matches!(error, HttpError::BadRequest(_)));
+        assert!(state.pending_pairings().is_empty(), "no session may open");
+        // The 16-byte salt a captured client sends still works.
+        assert!(
+            state
+                .begin_pairing_with_salt("TV", "10.0.0.3", Some("00".repeat(16)), None)
+                .is_ok()
+        );
     }
 
     #[test]
