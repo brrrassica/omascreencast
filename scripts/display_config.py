@@ -44,7 +44,10 @@ MONITOR_KEYS = ("output", "mode", "position", "scale", "transform", "disabled", 
 _ORDER = {key: index for index, key in enumerate(MONITOR_KEYS)}
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
-_MODE_RE = re.compile(r"^(\d{2,5}x\d{2,5}@\d{2,3}(?:\.\d+)?|preferred|highres|highrr|auto)$")
+# `@Hz` is optional (real-world spellings include a bare `WxH`, and a monitor
+# may report a one-digit rate such as `1024x768@5`), so a refreshless live
+# snapshot can still be validated for rollback instead of failing silently.
+_MODE_RE = re.compile(r"^(\d{2,5}x\d{2,5}(?:@\d{1,3}(?:\.\d+)?)?|preferred|highres|highrr|auto)$")
 _POSITION_RE = re.compile(r"^-?\d+x-?\d+$")
 _NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -427,7 +430,8 @@ def validate_field(key: str, value):
     if key == "mode":
         mode = str(value)
         if not _MODE_RE.match(mode):
-            raise ConfigError(f"invalid mode: {mode!r} (expected WxH@Hz or preferred)")
+            raise ConfigError(
+                f"invalid mode: {mode!r} (expected WxH, WxH@Hz or preferred)")
         return mode
     if key == "position":
         position = str(value)
@@ -572,30 +576,58 @@ def _rewrite_call(call: str, updates: dict) -> tuple[str, list[str]]:
 def update_rule(text: str, selector: str, fields: dict,
                 aliases: tuple[str, ...] = (),
                 preserved: list | None = None) -> tuple[str, bool]:
-    """Update the rule for ``selector`` or append one; return (source, changed).
+    """Update every rule for ``selector`` or append one; return (source, changed).
 
-    ``aliases`` lets an existing rule keyed by output *name* be migrated to the
-    stable ``desc:`` selector instead of appending a duplicate rule. When
+    ``aliases`` lets existing rules keyed by output *name* be migrated to the
+    stable ``desc:`` selector instead of appending a duplicate rule. Every
+    matching rule is rewritten in one pass: a stale duplicate (a legacy name
+    rule beside a migrated ``desc:`` rule) must not survive, because Hyprland
+    applies the last matching rule and the stale one would silently win. When
     ``preserved`` is a list, the non-literal fields left untouched by the
     rewrite are appended to it.
     """
     rules = parse_rules(text)
     matches = {selector, *aliases}
+    edits: list[tuple[int, int, str]] = []
+    matched = False
     for rule in rules:
-        if rule["output"] in matches:
-            merged = dict(fields)
-            merged["output"] = selector
-            call = text[rule["start"]:rule["end"]]
-            rewritten, skipped = _rewrite_call(call, merged)
-            if preserved is not None:
-                preserved.extend(skipped)
-            if rewritten == call:
-                # Every requested field was an expression and stays untouched;
-                # there is nothing to write.
-                return text, False
-            return text[:rule["start"]] + rewritten + text[rule["end"]:], True
+        if rule["output"] not in matches:
+            continue
+        matched = True
+        merged = dict(fields)
+        merged["output"] = selector
+        call = text[rule["start"]:rule["end"]]
+        rewritten, skipped = _rewrite_call(call, merged)
+        if preserved is not None:
+            preserved.extend(skipped)
+        if rewritten == call:
+            # Every requested field was an expression and stays untouched;
+            # there is nothing to write for this rule.
+            continue
+        edits.append((rule["start"], rule["end"], rewritten))
+    if matched:
+        if not edits:
+            return text, False
+        out: list[str] = []
+        cursor = 0
+        for start, end, rewritten in edits:  # rules arrive in file order
+            out.append(text[cursor:start])
+            out.append(rewritten)
+            cursor = end
+        out.append(text[cursor:])
+        return "".join(out), True
 
     # No matching rule: append a standalone, fully literal rule.
+    if any("output" in rule["nonLiteral"] for rule in rules):
+        # A rule whose output is an expression (``output = omarchy_output()``,
+        # a comment behind the string, a long-bracket string, ...) parses with
+        # an empty output: no literal selector can ever match it, so a
+        # duplicate appended beside it cannot be re-matched to this selector
+        # after the write. Refuse instead of guessing which monitor the
+        # expression governs.
+        if preserved is not None:
+            preserved.append("output")
+        return text, False
     merged = dict(fields)
     merged["output"] = selector
     addition = render_rule(merged)
@@ -873,6 +905,14 @@ def save_rule(path: Path, monitor: dict, fields: dict) -> dict:
         source, selector, merged, aliases=aliases, preserved=preserved,
     )
     if not changed:
+        if "output" in preserved:
+            # The file drives the output for this monitor through an
+            # expression: a literal rule cannot be written beside it without
+            # guessing, so name the conflict instead of a silent no-op or the
+            # misleading re-parse error.
+            raise ConfigError(
+                "output is set to a non-literal value; edit monitors.lua manually"
+            )
         return {
             "ok": True, "changed": False, "selector": selector,
             "backup": "", "preserved": preserved,

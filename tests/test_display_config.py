@@ -243,6 +243,29 @@ hl.monitor({
         self.assertEqual(len(rules), 3)
         self.assertEqual(rules[-1]["output"], "HEADLESS-1")
 
+    def test_every_matching_rule_is_rewritten(self):
+        # A stale duplicate (legacy name rule + migrated desc rule) must not
+        # survive: Hyprland applies the last matching rule, so the stale one
+        # would silently win after the first is rewritten.
+        source = (
+            'hl.monitor({ output = "HEADLESS-1", mode = "preferred",'
+            ' position = "0x0" })\n'
+            'hl.monitor({ output = "desc:TV", mode = "highres",'
+            ' position = "0x0" })\n'
+        )
+        updated, changed = self.dc.update_rule(
+            source, "desc:TV", {"mode": "1920x1080@60"},
+            aliases=("HEADLESS-1",),
+        )
+        self.assertTrue(changed)
+        self.assertNotIn('output = "HEADLESS-1"', updated)
+        rules = [
+            r for r in self.dc.parse_rules(updated) if r["output"] == "desc:TV"
+        ]
+        self.assertEqual(len(rules), 2)
+        for rule in rules:
+            self.assertEqual(rule["fields"]["mode"], "1920x1080@60")
+
     def test_render_rule_is_literal(self):
         rule = self.dc.render_rule({
             "output": "HEADLESS-1", "mode": "1920x1080@60",
@@ -284,6 +307,19 @@ class ValidationTest(unittest.TestCase):
 
     def test_name_selector_when_no_description(self):
         self.assertEqual(self.dc.selector_for_monitor({"name": "HEADLESS-1"}), "HEADLESS-1")
+
+    def test_mode_without_refresh_is_valid(self):
+        self.assertEqual(self.dc.validate_field("mode", "1920x1080"), "1920x1080")
+
+    def test_single_digit_refresh_is_valid(self):
+        self.assertEqual(self.dc.validate_field("mode", "1024x768@5"), "1024x768@5")
+
+    def test_garbage_mode_is_still_invalid(self):
+        for mode in ("", "1920", "1920x1080@", "1920x1080@Hz",
+                     "1920x1080@12345", "prefered"):
+            with self.subTest(mode=mode):
+                with self.assertRaises(self.dc.ConfigError):
+                    self.dc.validate_field("mode", mode)
 
 
 class GuardVisibleLayoutTest(unittest.TestCase):
@@ -359,6 +395,43 @@ class SaveRuleTest(unittest.TestCase):
         self.assertIn("scale = omarchy_monitor_scale", text)
         self.assertIn('mode = "2560x1440@60"', text)
         self.assertNotIn("scale = 1.25", text)
+
+    def test_save_rewrites_every_matching_rule(self):
+        self.path.write_text(
+            'hl.monitor({ output = "HEADLESS-1", mode = "preferred",'
+            ' position = "0x0" })\n'
+            'hl.monitor({ output = "desc:TV", mode = "highres",'
+            ' position = "0x0" })\n',
+            encoding="utf-8",
+        )
+        result = self.dc.save_rule(
+            self.path,
+            {"name": "HEADLESS-1", "description": "TV"},
+            {"output": "desc:TV", "mode": "1920x1080@60", "position": "0x0"},
+        )
+        self.assertTrue(result["ok"])
+        text = self.path.read_text()
+        # No stale legacy rule may survive the save.
+        self.assertNotIn('output = "HEADLESS-1"', text)
+        for rule in self.dc.parse_rules(text):
+            self.assertEqual(rule["fields"]["mode"], "1920x1080@60")
+
+    def test_expression_output_raises_the_conflict(self):
+        self.path.write_text(
+            'hl.monitor({ output = omarchy_monitor_output(),'
+            ' mode = "preferred", position = "0x0" })\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(self.dc.ConfigError) as ctx:
+            self.dc.save_rule(
+                self.path,
+                {"name": "HEADLESS-1"},
+                {"output": "HEADLESS-1", "mode": "1920x1080@60"},
+            )
+        self.assertIn("non-literal", str(ctx.exception))
+        # Nothing was written.
+        self.assertEqual(
+            self.path.read_text(encoding="utf-8").count("hl.monitor("), 1)
 
     def test_save_uses_desc_selector(self):
         self.path.write_text(SOURCE, encoding="utf-8")
