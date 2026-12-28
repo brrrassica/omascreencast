@@ -29,7 +29,18 @@ def _load(name: str):
 class SessionStateTest(unittest.TestCase):
     def test_load_default_shape(self):
         session = _load("session")
-        state = session.load()
+        # load() reads STATE_FILE: it must never touch the user's real
+        # session state, so point the state paths at a throwaway directory
+        # (missing file → empty state) like the other suites do.
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            with mock.patch.object(session, "STATE_DIR", state_dir), \
+                    mock.patch.object(
+                        session, "STATE_FILE", state_dir / "session.json"):
+                state = session.load()
         self.assertIn("active", state)
 
 
