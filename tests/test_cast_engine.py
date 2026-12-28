@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import logging
 import sys
 import threading
 import time
@@ -487,6 +488,81 @@ class SegmenterDebugDumpTest(unittest.TestCase):
         path.write_bytes.assert_called_once()
 
 
+class SegmenterBoxSequenceTest(unittest.TestCase):
+    """The box following a moof is not always the media: skip to the mdat."""
+
+    def setUp(self):
+        self.cast = _load()
+
+    @staticmethod
+    def _box(typ: bytes, payload: bytes = b"") -> bytes:
+        return (len(payload) + 8).to_bytes(4, "big") + typ + payload
+
+    def test_moof_prft_mdat_publishes_moof_plus_mdat(self):
+        buf = self.cast.HlsBuffer(
+            part_dur=0.5, seg_parts=1, list_parts=4, keep_segments=2)
+        ftyp = self._box(b"ftyp", b"ftyp-data")
+        moov = self._box(b"moov", b"moov-data")
+        moof = self._box(b"moof", b"moof-data")
+        prft = self._box(b"prft", b"prft-data")
+        mdat = self._box(b"mdat", b"mdat-data")
+        proc = mock.Mock(stdout=io.BytesIO(ftyp + moov + moof + prft + mdat))
+        self.cast.segmenter(proc, buf, logging.getLogger("test"))
+        self.assertEqual(buf.init, ftyp + moov)
+        # The interleaved prft is dropped; the part is exactly moof+mdat.
+        self.assertEqual(buf.parts[0], moof + mdat)
+        self.assertEqual(buf.get_parts([0]), moof + mdat)
+
+    def test_moof_without_mdat_stops_the_segmenter(self):
+        buf = self.cast.HlsBuffer(
+            part_dur=0.5, seg_parts=1, list_parts=4, keep_segments=2)
+        ftyp = self._box(b"ftyp", b"ftyp-data")
+        moov = self._box(b"moov", b"moov-data")
+        moof = self._box(b"moof", b"moof-data")
+        proc = mock.Mock(stdout=io.BytesIO(ftyp + moov + moof))
+        self.cast.segmenter(proc, buf, logging.getLogger("test"))
+        self.assertEqual(buf.init, ftyp + moov)
+        self.assertEqual(buf.parts, {})
+
+
+class GuardedSegmenterTest(unittest.TestCase):
+    """A segmenter crash must surface as a terminal error phase, not silence."""
+
+    def setUp(self):
+        self.cast = _load()
+
+    def test_crash_emits_error_phase_and_marks_stopped(self):
+        emitted = []
+
+        class _ExplodingReader:
+            def read(self, _n):
+                raise RuntimeError("pipe exploded")
+
+        proc = mock.Mock(stdout=_ExplodingReader())
+        buf = self.cast.HlsBuffer()
+        with mock.patch.object(self.cast, "emit", side_effect=emitted.append), \
+                mock.patch.object(self.cast.session_state,
+                                  "mark_stopped") as mark_stopped:
+            self.cast.guarded_segmenter(proc, buf, logging.getLogger("test"))
+        self.assertEqual(emitted[0]["type"], "phase")
+        self.assertEqual(emitted[0]["phase"], "error")
+        mark_stopped.assert_called_once_with("error")
+        # Terminate ffmpeg so the monitor loop wakes up and unwinds instead of
+        # waiting on a reader that will never drain the pipe again.
+        proc.terminate.assert_called_once()
+
+    def test_clean_exit_does_not_report(self):
+        buf = self.cast.HlsBuffer()
+        proc = mock.Mock(stdout=io.BytesIO(b""))
+        with mock.patch.object(self.cast, "emit") as emit, \
+                mock.patch.object(self.cast.session_state,
+                                  "mark_stopped") as mark_stopped:
+            self.cast.guarded_segmenter(proc, buf, logging.getLogger("test"))
+        emit.assert_not_called()
+        mark_stopped.assert_not_called()
+        proc.terminate.assert_not_called()
+
+
 class ReadBoxValidationTest(unittest.TestCase):
     """Invalid ISO-BMFF box sizes must be rejected, not read to EOF (#147)."""
 
@@ -553,6 +629,31 @@ class ReadBoxValidationTest(unittest.TestCase):
 
     def test_truncated_header_rejected(self):
         stream = io.BytesIO(b"\x00\x00\x00")
+        self.assertEqual(self.cast.read_box(stream), (None, None))
+
+    def test_truncated_body_rejected(self):
+        # ffmpeg killed mid-write: fewer payload bytes than the header
+        # declared. The partial box must never be published as a segment the
+        # receiver cannot parse (#147 follow-up).
+        stream = io.BytesIO(self._box_header(20) + b"shor")
+        self.assertEqual(self.cast.read_box(stream), (None, None))
+
+    def test_truncated_extended_body_rejected(self):
+        stream = io.BytesIO(
+            self._box_header(1) + (16 + 8).to_bytes(8, "big") + b"short"
+        )
+        self.assertEqual(self.cast.read_box(stream), (None, None))
+
+    def test_oversized_box_rejected(self):
+        # A corrupt size would otherwise block read() until 1 GiB accumulates
+        # or EOF, deadlocking ffmpeg + capture with the phase stuck "casting".
+        stream = io.BytesIO(self._box_header(0x40000000) + b"junk")
+        self.assertEqual(self.cast.read_box(stream), (None, None))
+
+    def test_oversized_extended_box_rejected(self):
+        stream = io.BytesIO(
+            self._box_header(1) + (self.cast.MAX_BOX_SIZE + 1).to_bytes(8, "big")
+        )
         self.assertEqual(self.cast.read_box(stream), (None, None))
 
 

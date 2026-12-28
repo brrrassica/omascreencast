@@ -427,6 +427,14 @@ def make_handler(buf: HlsBuffer, log: logging.Logger):
 # ---------------------------------------------------------------------------
 # fMP4 box parsing + segmenter (ffmpeg stdout -> in-memory ring buffer)
 # ---------------------------------------------------------------------------
+# A corrupt size field (e.g. 0x40000000) would otherwise make read_box buffer
+# up to 1 GiB of the live pipe before failing, stalling ffmpeg's stdout and
+# deadlocking the capture with the phase stuck on "casting". No legitimate
+# moov or moof+mdat chunk this pipeline produces comes near 64 MiB, so anything
+# larger is garbage and parsing stops instead of buffering it.
+MAX_BOX_SIZE = 64 * 1024 * 1024
+
+
 def read_box(stream) -> tuple[bytes | None, bytes | None]:
     """Read one ISO-BMFF box from a binary stream; return (type, bytes)."""
     hdr = stream.read(8)
@@ -439,17 +447,27 @@ def read_box(stream) -> tuple[bytes | None, bytes | None]:
         if len(ext) < 8:
             return None, None
         size = int.from_bytes(ext, "big")
-        if size < 16:
+        if size < 16 or size > MAX_BOX_SIZE:
             return None, None
-        return typ, hdr + ext + stream.read(size - 16)
+        body = stream.read(size - 16)
+        if len(body) < size - 16:
+            # ffmpeg killed mid-write: a partial box is unparsable by the
+            # receiver, so it must never be published as a segment.
+            return None, None
+        return typ, hdr + ext + body
     if size == 0:
         # A box-to-EOF sentinel has no bounded length. On the live ffmpeg
         # stdout pipe stream.read() would block until EOF and buffer the whole
         # remaining stream, so treat it as unsupported and stop parsing.
         return None, None
-    if size < 8:
+    if size < 8 or size > MAX_BOX_SIZE:
         return None, None
-    return typ, hdr + stream.read(size - 8)
+    body = stream.read(size - 8)
+    if len(body) < size - 8:
+        # Truncated payload: publishing the partial box as an init/moof
+        # segment would leave the receiver with data it can never parse.
+        return None, None
+    return typ, hdr + body
 
 
 def _debug_dump(path: Path, data: bytes, log: logging.Logger,
@@ -496,8 +514,18 @@ def segmenter(proc: subprocess.Popen, buf: HlsBuffer, log: logging.Logger,
             return
         if typ != b"moof":
             continue
-        _, mdat = read_box(proc.stdout)
-        if mdat is None:
+        # The media does not have to follow the moof immediately: an
+        # interleaved prft/sidx must be skipped, not published as a part with
+        # the real mdat dropped. The search is bounded so a corrupt stream
+        # cannot spin here forever.
+        for _ in range(8):
+            mtyp, mdat = read_box(proc.stdout)
+            if mdat is None:
+                return
+            if mtyp == b"mdat":
+                break
+        else:
+            log.warning("no mdat following moof; stopping segmenter")
             return
         data = box + mdat
         idx = buf.add_part(data)
@@ -514,6 +542,34 @@ def segmenter(proc: subprocess.Popen, buf: HlsBuffer, log: logging.Logger,
                             debug_state)
             log.debug("segment %d ready (%dB)", seg_idx, len(seg_data))
             cur = []
+
+
+def guarded_segmenter(proc, buf, log: logging.Logger,
+                      debug_dir: Path | None = None) -> None:
+    """Run segmenter(), but never let a crash kill the reader thread silently.
+
+    A dead segmenter stops draining proc.stdout: the pipe fills, the capture
+    blocks on its FIFO, and the phase stays "casting" forever (M3 [#87]
+    pattern). A crash is therefore reported through the same terminal error
+    phase every other engine failure uses, the session record is marked
+    errored (#94 agreement), and ffmpeg is terminated so the monitor loop
+    wakes up and unwinds through its normal teardown.
+    """
+    try:
+        segmenter(proc, buf, log, debug_dir)
+    except Exception:  # noqa: BLE001 - the reader thread must never die silently
+        log.exception("segmenter crashed")
+        try:
+            emit({"type": "phase", "phase": "error",
+                  "detail": "segmenter failed"})
+            session_state.mark_stopped("error")
+        except Exception:  # noqa: BLE001 - reporting is best-effort
+            log.exception("could not report the segmenter failure")
+        finally:
+            try:
+                proc.terminate()
+            except Exception:  # noqa: BLE001 - teardown still handles it
+                log.debug("terminating a dead pipeline failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1610,7 +1666,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         threading.Thread(
-            target=segmenter, args=(ff, buf, log, debug_dir), daemon=True
+            target=guarded_segmenter, args=(ff, buf, log, debug_dir), daemon=True
         ).start()
 
         # Start casting as soon as the init segment and two parts exist
