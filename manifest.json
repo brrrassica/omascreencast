@@ -144,7 +144,7 @@
           "On"
         ],
         "defaultValue": "Off",
-        "description": "Desktop audio arrives in v0.1.x."
+        "description": "Captures the desktop audio for the stream via its own PipeWire sink (shipped in 0.2.1)."
       }
     ]
   },

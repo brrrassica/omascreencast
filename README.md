@@ -87,6 +87,11 @@ means the daemon is already running. If a tool is missing, install the Arch
 packages listed under Requirements (or the optional one-time `pacman` line
 there), then re-run the script.
 
+The two doctors cover different transports: `python3 scripts/bootstrap.py
+doctor` checks the legacy Chromecast path and only its stream port (TCP 7236),
+while the GameStream ports (TCP 47984, 47989, 48010 and UDP 47999, 47998,
+48000) are reported by the Rust `omascreencastd doctor` alone.
+
 For local development against this checkout:
 
 ```sh
@@ -138,14 +143,19 @@ The legacy Chromecast flow is unchanged: switch the transport to **Chromecast**,
 - **"Set up" failed.** The private venv needs network access to install packages. Either retry
   when online or install the optional Arch packages (they take precedence).
 - **Something feels stuck.** Run `python3 scripts/session.py status`, then
-  `python3 scripts/session.py reconcile`. Both are safe and idempotent.
+  `python3 scripts/session.py reconcile`. Both are safe and idempotent. A hung helper or a
+  daemon reply that never arrives also recovers on its own now: the panel gives each session
+  operation and in-flight daemon command 90 seconds, then kills/requeues it and reports the
+  timeout instead of latching busy forever.
 
 ### TV disappears
 
 The `dropPolicy` setting chooses what happens when the receiver drops off the network while
 casting: **keep** the virtual monitor (default; the panel shows a Reconnect action) or
 **remove** it. With auto-reconnect enabled, the old output is torn down and a new session is
-retried automatically.
+retried automatically. A **keep** drop defers the removal by about 30 seconds (the reconnect
+window) so a returning TV can pick the output back up; a **remove** drop tears it down right
+away.
 
 ### Recovery
 
