@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import json
 import logging
 import sys
 import threading
@@ -434,6 +435,26 @@ class CastFromHostTest(unittest.TestCase):
                 self.cast._cast_from_host("10.0.0.9", self.cast.logging.getLogger("t"))
 
 
+class EmitAtomicityTest(unittest.TestCase):
+    """The segmenter thread emits its terminal phase from another thread."""
+
+    def setUp(self):
+        self.cast = _load()
+
+    def test_payload_and_newline_are_one_write(self):
+        # print() writes the payload and the newline separately; a main-thread
+        # emit can then interleave mid-line and corrupt the JSONL contract.
+        writes = []
+        fake_stdout = mock.Mock()
+        fake_stdout.write.side_effect = writes.append
+        with mock.patch.object(self.cast.sys, "stdout", fake_stdout):
+            self.cast.emit({"type": "phase", "phase": "error"})
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(writes[0].endswith("\n"))
+        self.assertEqual(json.loads(writes[0]),
+                         {"type": "phase", "phase": "error"})
+
+
 class MainSpawnFailureTest(unittest.TestCase):
     def setUp(self):
         self.cast = _load()
@@ -524,6 +545,33 @@ class SegmenterBoxSequenceTest(unittest.TestCase):
         self.assertEqual(buf.init, ftyp + moov)
         self.assertEqual(buf.parts, {})
 
+    def test_eof_after_moov_exits_cleanly(self):
+        # A genuine EOF after the init segment is a clean stop, not an error.
+        buf = self.cast.HlsBuffer(
+            part_dur=0.5, seg_parts=1, list_parts=4, keep_segments=2)
+        ftyp = self._box(b"ftyp", b"ftyp-data")
+        moov = self._box(b"moov", b"moov-data")
+        proc = mock.Mock(stdout=io.BytesIO(ftyp + moov))
+        self.cast.segmenter(proc, buf, logging.getLogger("test"))
+        self.assertEqual(buf.init, ftyp + moov)
+
+    def test_moof_before_its_mdat_never_borrows_a_later_moof_media(self):
+        # moof prft moof mdat: the second moof proves the stream is
+        # desynchronised. The later mdat must not be published under the
+        # earlier moof's header, so parsing stops through the error path.
+        buf = self.cast.HlsBuffer(
+            part_dur=0.5, seg_parts=1, list_parts=4, keep_segments=2)
+        ftyp = self._box(b"ftyp", b"ftyp-data")
+        moov = self._box(b"moov", b"moov-data")
+        moof = self._box(b"moof", b"moof-data")
+        prft = self._box(b"prft", b"prft-data")
+        second = self._box(b"moof", b"second-moof")
+        mdat = self._box(b"mdat", b"mdat-data")
+        proc = mock.Mock(stdout=io.BytesIO(ftyp + moov + moof + prft + second + mdat))
+        with self.assertRaises(self.cast.MalformedStream):
+            self.cast.segmenter(proc, buf, logging.getLogger("test"))
+        self.assertEqual(buf.parts, {})
+
 
 class GuardedSegmenterTest(unittest.TestCase):
     """A segmenter crash must surface as a terminal error phase, not silence."""
@@ -562,6 +610,38 @@ class GuardedSegmenterTest(unittest.TestCase):
         mark_stopped.assert_not_called()
         proc.terminate.assert_not_called()
 
+    def _assert_terminal_error(self, stdout):
+        """A rejected box routes into the guarded error path, not a silent stop.
+
+        A silent return here stops draining ffmpeg's stdout: the pipe fills,
+        the capture wedges behind it, and the phase stays "casting" forever.
+        """
+        emitted = []
+        buf = self.cast.HlsBuffer()
+        proc = mock.Mock(stdout=stdout)
+        with mock.patch.object(self.cast, "emit", side_effect=emitted.append), \
+                mock.patch.object(self.cast.session_state,
+                                  "mark_stopped") as mark_stopped:
+            self.cast.guarded_segmenter(proc, buf, logging.getLogger("test"))
+        self.assertEqual(emitted[0]["type"], "phase")
+        self.assertEqual(emitted[0]["phase"], "error")
+        mark_stopped.assert_called_once_with("error")
+        # Terminate ffmpeg so the monitor loop wakes up and unwinds.
+        proc.terminate.assert_called_once()
+
+    def test_truncated_body_is_terminal(self):
+        ftyp = (8 + 9).to_bytes(4, "big") + b"ftyp" + b"ftyp-data"
+        moov = (8 + 9).to_bytes(4, "big") + b"moov" + b"moov-data"
+        # moof header declares 20 bytes but only 4 payload bytes arrive.
+        truncated = (20).to_bytes(4, "big") + b"moof" + b"shor"
+        self._assert_terminal_error(io.BytesIO(ftyp + moov + truncated))
+
+    def test_oversized_size_is_terminal(self):
+        ftyp = (8 + 9).to_bytes(4, "big") + b"ftyp" + b"ftyp-data"
+        moov = (8 + 9).to_bytes(4, "big") + b"moov" + b"moov-data"
+        oversized = (0x40000000).to_bytes(4, "big") + b"moof" + b"junk"
+        self._assert_terminal_error(io.BytesIO(ftyp + moov + oversized))
+
 
 class ReadBoxValidationTest(unittest.TestCase):
     """Invalid ISO-BMFF box sizes must be rejected, not read to EOF (#147)."""
@@ -592,7 +672,8 @@ class ReadBoxValidationTest(unittest.TestCase):
         # size == 0 means "extend to EOF"; on the endless ffmpeg pipe that is
         # an unbounded read, so it is rejected like a malformed size (#152).
         stream = io.BytesIO(self._box_header(0) + b"rest of data")
-        self.assertEqual(self.cast.read_box(stream), (None, None))
+        with self.assertRaises(self.cast.MalformedStream):
+            self.cast.read_box(stream)
 
     def test_box_to_eof_never_reads_unbounded(self):
         class Pipe:
@@ -608,53 +689,67 @@ class ReadBoxValidationTest(unittest.TestCase):
                 return chunk
 
         stream = Pipe(self._box_header(0) + b"rest of data")
-        self.assertEqual(self.cast.read_box(stream), (None, None))
+        with self.assertRaises(self.cast.MalformedStream):
+            self.cast.read_box(stream)
         self.assertNotIn(-1, stream.calls)
 
     def test_undersized_box_rejected(self):
         for size in range(1, 8):
             with self.subTest(size=size):
                 stream = io.BytesIO(self._box_header(size) + b"junk")
-                self.assertEqual(self.cast.read_box(stream), (None, None))
+                with self.assertRaises(self.cast.MalformedStream):
+                    self.cast.read_box(stream)
 
     def test_undersized_extended_box_rejected(self):
         for size in range(1, 16):
             with self.subTest(size=size):
                 stream = io.BytesIO(self._box_header(1) + size.to_bytes(8, "big"))
-                self.assertEqual(self.cast.read_box(stream), (None, None))
+                with self.assertRaises(self.cast.MalformedStream):
+                    self.cast.read_box(stream)
 
     def test_truncated_extended_header_rejected(self):
         stream = io.BytesIO(self._box_header(1) + b"\x00")
-        self.assertEqual(self.cast.read_box(stream), (None, None))
+        with self.assertRaises(self.cast.MalformedStream):
+            self.cast.read_box(stream)
 
     def test_truncated_header_rejected(self):
         stream = io.BytesIO(b"\x00\x00\x00")
-        self.assertEqual(self.cast.read_box(stream), (None, None))
+        with self.assertRaises(self.cast.MalformedStream):
+            self.cast.read_box(stream)
 
     def test_truncated_body_rejected(self):
         # ffmpeg killed mid-write: fewer payload bytes than the header
         # declared. The partial box must never be published as a segment the
         # receiver cannot parse (#147 follow-up).
         stream = io.BytesIO(self._box_header(20) + b"shor")
-        self.assertEqual(self.cast.read_box(stream), (None, None))
+        with self.assertRaises(self.cast.MalformedStream):
+            self.cast.read_box(stream)
 
     def test_truncated_extended_body_rejected(self):
         stream = io.BytesIO(
             self._box_header(1) + (16 + 8).to_bytes(8, "big") + b"short"
         )
-        self.assertEqual(self.cast.read_box(stream), (None, None))
+        with self.assertRaises(self.cast.MalformedStream):
+            self.cast.read_box(stream)
 
     def test_oversized_box_rejected(self):
         # A corrupt size would otherwise block read() until 1 GiB accumulates
         # or EOF, deadlocking ffmpeg + capture with the phase stuck "casting".
         stream = io.BytesIO(self._box_header(0x40000000) + b"junk")
-        self.assertEqual(self.cast.read_box(stream), (None, None))
+        with self.assertRaises(self.cast.MalformedStream):
+            self.cast.read_box(stream)
 
     def test_oversized_extended_box_rejected(self):
         stream = io.BytesIO(
             self._box_header(1) + (self.cast.MAX_BOX_SIZE + 1).to_bytes(8, "big")
         )
-        self.assertEqual(self.cast.read_box(stream), (None, None))
+        with self.assertRaises(self.cast.MalformedStream):
+            self.cast.read_box(stream)
+
+    def test_empty_stream_is_clean_eof_not_an_error(self):
+        # A genuine EOF is a clean stop (ffmpeg finished), not a malformed
+        # stream: the segmenter relies on the distinction to exit quietly.
+        self.assertEqual(self.cast.read_box(io.BytesIO(b"")), (None, None))
 
 
 class StreamSetupUnwindTest(unittest.TestCase):

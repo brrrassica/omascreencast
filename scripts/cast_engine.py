@@ -104,8 +104,15 @@ PLAYBACK_START_TIMEOUT = 20.0
 # Output + logging
 # ---------------------------------------------------------------------------
 def emit(payload: dict) -> None:
-    """Emit one JSON object per line on stdout (the QML-facing contract)."""
-    print(json.dumps(payload, separators=(",", ":")), flush=True)
+    """Emit one JSON object per line on stdout (the QML-facing contract).
+
+    The payload and the newline are written in a single ``write()``: this is
+    also called from the segmenter thread for its terminal error phase, and
+    ``print()``'s two writes could interleave mid-line with a main-thread emit
+    and corrupt the JSONL the panel parses.
+    """
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
 
 
 def setup_logging(debug: bool = False) -> logging.Logger:
@@ -435,38 +442,57 @@ def make_handler(buf: HlsBuffer, log: logging.Logger):
 MAX_BOX_SIZE = 64 * 1024 * 1024
 
 
+class MalformedStream(Exception):
+    """The fMP4 stream is malformed or truncated and parsing cannot continue.
+
+    ``read_box`` raises this for every rejected box (bad size field, truncated
+    header or body, oversized size). Such a box must never be published as a
+    segment, and the segmenter must stop through the *error* path instead of
+    the clean-EOF return: a rejected box is not a finished stream, and a silent
+    stop leaves ffmpeg writing into a full pipe, wedges the capture behind it,
+    and freezes the phase on "casting" forever.
+    """
+
+
 def read_box(stream) -> tuple[bytes | None, bytes | None]:
-    """Read one ISO-BMFF box from a binary stream; return (type, bytes)."""
+    """Read one ISO-BMFF box from a binary stream; return (type, bytes).
+
+    A clean EOF (nothing left on the size-field read) returns ``(None, None)``;
+    every malformed or truncated box raises :class:`MalformedStream` so the
+    caller can distinguish a finished stream from a broken one.
+    """
     hdr = stream.read(8)
-    if len(hdr) < 8:
+    if not hdr:
         return None, None
+    if len(hdr) < 8:
+        raise MalformedStream("stream ended inside a box header")
     size = int.from_bytes(hdr[:4], "big")
     typ = hdr[4:8]
     if size == 1:
         ext = stream.read(8)
         if len(ext) < 8:
-            return None, None
+            raise MalformedStream("stream ended inside an extended box header")
         size = int.from_bytes(ext, "big")
         if size < 16 or size > MAX_BOX_SIZE:
-            return None, None
+            raise MalformedStream(f"invalid extended box size {size}")
         body = stream.read(size - 16)
         if len(body) < size - 16:
             # ffmpeg killed mid-write: a partial box is unparsable by the
             # receiver, so it must never be published as a segment.
-            return None, None
+            raise MalformedStream("stream ended inside a box body")
         return typ, hdr + ext + body
     if size == 0:
         # A box-to-EOF sentinel has no bounded length. On the live ffmpeg
         # stdout pipe stream.read() would block until EOF and buffer the whole
         # remaining stream, so treat it as unsupported and stop parsing.
-        return None, None
+        raise MalformedStream("unbounded box-to-EOF size is not supported")
     if size < 8 or size > MAX_BOX_SIZE:
-        return None, None
+        raise MalformedStream(f"invalid box size {size}")
     body = stream.read(size - 8)
     if len(body) < size - 8:
         # Truncated payload: publishing the partial box as an init/moof
         # segment would leave the receiver with data it can never parse.
-        return None, None
+        raise MalformedStream("stream ended inside a box body")
     return typ, hdr + body
 
 
@@ -524,6 +550,12 @@ def segmenter(proc: subprocess.Popen, buf: HlsBuffer, log: logging.Logger,
                 return
             if mtyp == b"mdat":
                 break
+            if mtyp == b"moof":
+                # A second moof before this one's mdat means the stream is
+                # desynchronised: publishing the later moof's media under the
+                # earlier moof's header would hand the receiver a part it can
+                # never parse, so stop through the malformed-stream path.
+                raise MalformedStream("moof followed by moof with no mdat")
         else:
             log.warning("no mdat following moof; stopping segmenter")
             return

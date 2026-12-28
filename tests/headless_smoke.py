@@ -78,6 +78,17 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     buf = cast.HlsBuffer(part_dur=0.5, seg_parts=2, list_parts=6, keep_segments=3)
+
+    def run_segmenter() -> None:
+        try:
+            cast.segmenter(proc, buf, log)
+        except cast.MalformedStream as exc:
+            # read_box now signals truncated/malformed boxes by raising. At
+            # teardown the harness SIGTERMs ffmpeg after the checks are done,
+            # and a box cut off mid-body cannot be parsed: that tail is
+            # expected, not a failure of the run above.
+            log.info("segmenter stopped on a truncated stream tail: %s", exc)
+
     ffmpeg = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-f", "lavfi", "-i", "testsrc=size=320x180:rate=30",
@@ -93,7 +104,7 @@ def main() -> int:
     except FileNotFoundError:
         return fail("ffmpeg not found on PATH")
 
-    worker = threading.Thread(target=cast.segmenter, args=(proc, buf, log), daemon=True)
+    worker = threading.Thread(target=run_segmenter, daemon=True)
     worker.start()
 
     deadline = time.monotonic() + 20
