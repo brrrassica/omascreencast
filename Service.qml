@@ -515,9 +515,12 @@ Item {
   function addManualHost(host) {
     var h = String(host || "").trim()
     if (h === "") return
+    // The probe never contacts the host first: this placeholder must not
+    // invent an online state or codecs. The real probed entry, if the probe
+    // answers, replaces it below.
     var placeholder = {
       uuid: "", name: h, host: h, port: 8009, model: "",
-      online: true, codecs: ["h264"]
+      online: false, codecs: []
     }
     var copy = {}
     for (var key in manualDevices) {
@@ -538,6 +541,29 @@ Item {
     if (!already) queued.push(h)
     manualQueue = queued
     startNextManualProbe()
+  }
+
+  // Forget a manually added receiver: without this a typo'd or dead host
+  // stays pinned in the list until the plugin is reloaded.
+  function removeManualHost(host) {
+    var h = String(host || "").trim()
+    if (h === "" || !Object.prototype.hasOwnProperty.call(manualDevices, h)) return
+    var copy = {}
+    for (var key in manualDevices) {
+      if (Object.prototype.hasOwnProperty.call(manualDevices, key) && key !== h)
+        copy[key] = manualDevices[key]
+    }
+    manualDevices = copy
+    // Drop the queued probe too, or its result would re-register the host
+    // the user just deleted (the stdout merge only refreshes known hosts).
+    var queued = []
+    for (var i = 0; i < manualQueue.length; i++) {
+      if (String(manualQueue[i]) !== h) queued.push(manualQueue[i])
+    }
+    manualQueue = queued
+    devices = mergeManualHosts(devices.filter(function(d) {
+      return String(d.host || "") !== h
+    }))
   }
 
   // Start the next queued manual probe when the process slot is free.
@@ -1407,7 +1433,10 @@ Item {
         }
         for (var i = 0; i < ev.devices.length; i++) {
           var host = String(ev.devices[i].host || "").trim()
-          if (host !== "") copy[host] = ev.devices[i]
+          // Only refresh hosts that are still manually registered: a host
+          // removed while its probe was running must not reappear.
+          if (host !== "" && Object.prototype.hasOwnProperty.call(copy, host))
+            copy[host] = ev.devices[i]
         }
         root.manualDevices = copy
         root.devices = root.mergeManualHosts(root.devices)

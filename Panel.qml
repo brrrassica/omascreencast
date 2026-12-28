@@ -63,6 +63,12 @@ Panel {
 
   // Tunables handed to session.py create (M3).
   function connectOptions() {
+    // The popup instance receives no inline entry (settings === {}) and its
+    // defaults would silently override the user's saved cast settings, so
+    // borrow the service singleton's live copy instead.
+    if (root.service && Object.keys(root.settings || {}).length === 0
+        && typeof root.service.connectOptions === "function")
+      return root.service.connectOptions()
     return {
       res: root.resolution,
       fps: root.fps,
@@ -2426,7 +2432,8 @@ Panel {
 
       Column {
         width: parent.width - Style.space(22) - Style.space(8) - codecText.width
-          - Style.space(8) - connectButton.width - remoteOpenButton.width - Style.space(16)
+          - Style.space(8) - connectButton.width - remoteOpenButton.width
+          - (removeManualButton.visible ? removeManualButton.width : 0) - Style.space(16)
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.space(1)
 
@@ -2508,6 +2515,28 @@ Panel {
           root.cursorActive = true
           root.focusSection = "remote"
           root.selectedIndex = 0
+        }
+      }
+
+      // Manual placeholders carry no uuid; only they can be removed, or a
+      // typo'd IP would stay pinned until the plugin was reloaded.
+      Button {
+        id: removeManualButton
+        visible: deviceRow.device.uuid === ""
+        text: ""
+        iconText: "󰅚"
+        tooltipText: "Remove this manually added host"
+        bordered: true
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        horizontalPadding: Style.space(4)
+        verticalPadding: Style.space(6)
+        enabled: !root.sessionBusy
+        opacity: enabled ? 1 : 0.45
+        anchors.verticalCenter: parent.verticalCenter
+        onClicked: {
+          if (!root.service) return
+          root.service.removeManualHost(deviceRow.device.host)
         }
       }
     }
