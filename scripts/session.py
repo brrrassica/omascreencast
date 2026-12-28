@@ -519,7 +519,11 @@ def stream_log_offset() -> int:
 
 
 def _tail_since(path: Path, offset: int, limit: int = 2000) -> str:
-    """Read only what this run appended, so old errors are never reported."""
+    """Read only what this run appended, so old errors are never reported.
+
+    A traceback can be longer than ``limit``: the tail of the appended region
+    is read so the final error line is never cut off.
+    """
     try:
         start = max(0, int(offset))
         size = path.stat().st_size
@@ -528,6 +532,10 @@ def _tail_since(path: Path, offset: int, limit: int = 2000) -> str:
             # longer marks this run's output, so report the current tail rather
             # than silently dropping the engine's actual error.
             start = max(0, size - limit)
+        else:
+            # Keep the end of this run's own output: its last line carries
+            # the actual failure.
+            start = max(start, size - limit)
         with open(path, "rb") as handle:
             handle.seek(start)
             data = handle.read(limit)
@@ -1020,8 +1028,21 @@ def _validate_choice(args: argparse.Namespace) -> None:
         scale = float(args.scale)
     except (TypeError, ValueError) as exc:
         raise SessionError(f"invalid --scale {args.scale!r}") from exc
-    if scale <= 0:
-        raise SessionError(f"invalid --scale {args.scale!r}")
+    if not 0 < scale <= 4:
+        # Same cap as display_config.py's scale field.
+        raise SessionError(f"invalid --scale {args.scale!r} (expected 0 < scale <= 4)")
+    try:
+        fps = int(args.fps)
+    except (TypeError, ValueError) as exc:
+        raise SessionError(f"invalid --fps {args.fps!r}") from exc
+    if not 1 <= fps <= 240:
+        raise SessionError(f"invalid --fps {args.fps!r} (expected 1..240)")
+    try:
+        port = int(args.port)
+    except (TypeError, ValueError) as exc:
+        raise SessionError(f"invalid --port {args.port!r}") from exc
+    if not 1 <= port <= 65535:
+        raise SessionError(f"invalid --port {args.port!r} (expected 1..65535)")
 
 
 def _rollback_create(created_name: str, mine: dict | None = None) -> None:
@@ -1270,7 +1291,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
     except OSError as exc:
         warnings.append(str(exc))
         removed = False
-    payload: dict = {"ok": True, "active": None, "removed": removed, "name": name}
+    payload: dict = {"ok": removed, "active": None, "removed": removed, "name": name}
     if warnings:
         payload["warnings"] = warnings
     _emit(payload)
@@ -1572,6 +1593,7 @@ def teardown() -> dict:
         query_error = str(exc)
 
     removed: list[str] = []
+    warnings: list[str] = []
     if present is not None:
         for name in sorted(names):
             if name not in present or name in blocked:
@@ -1579,7 +1601,11 @@ def teardown() -> dict:
             try:
                 remove_output(name)
                 removed.append(name)
-            except SessionError:
+            except SessionError as exc:
+                # Silently skipping a failed removal made the teardown look
+                # clean while the output leaked: report it (the name stays in
+                # `remaining`, so the registry keeps it for the next retry).
+                warnings.append(str(exc))
                 continue
 
         # Keep the names whose removal failed so the next reconciliation retries.
@@ -1631,7 +1657,6 @@ def teardown() -> dict:
         "removed": removed,
         "stopped": sorted(set(stopped)),
     }
-    warnings: list[str] = []
     if kept_active is not None:
         payload["active"] = kept_active
     if stop_failed:

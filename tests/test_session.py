@@ -166,6 +166,18 @@ class StateFileTest(_TempPaths):
         self.assertEqual(
             self.session._tail_since(path, 4096), "boom: current failure")
 
+    def test_tail_since_keeps_the_final_error_of_a_long_region(self):
+        path = self.session.STATE_DIR / "stream.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        traceback = "".join(f"frame {i}\n" for i in range(200))
+        final = "RuntimeError: the actual failure\n"
+        path.write_text(traceback + final, encoding="utf-8")
+        reported = self.session._tail_since(path, 0, limit=256)
+        # The appended region exceeds the limit: its END must win, so the
+        # last line (the actual error) is never cut off.
+        self.assertTrue(reported.endswith("the actual failure"))
+        self.assertLessEqual(len(reported), 256)
+
 
 class SameActiveTest(_TempPaths):
     """Identity comparison for active records (concurrent-writer guard)."""
@@ -937,16 +949,71 @@ class KeepAndTeardownTest(_TempPaths):
         self.assertEqual(kept["name"], "HEADLESS-1")
         self.assertEqual(kept["phase"], "stopped")
 
+    def test_teardown_reports_outputs_it_could_not_remove(self):
+        self.session.save({
+            "version": 1,
+            "active": {"name": "HEADLESS-1", "pid": None, "phase": "casting"},
+            "ownedOutputs": ["HEADLESS-1"],
+        })
+        self.session.list_monitors = lambda: [
+            {"name": "eDP-1"}, {"name": "HEADLESS-1"},
+        ]
+        self.session.iter_stream_processes = lambda: []
+
+        def _fail(name):
+            raise self.session.SessionError(f"could not remove {name}")
+
+        self.session.remove_output = _fail
+        payload = self.session.teardown()
+        # The stop side is clean, so ok keeps its semantics — but the failed
+        # removal must be visible, not silently skipped.
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["removed"], [])
+        self.assertIn("could not remove HEADLESS-1", payload["warnings"])
+        # The failed name stays registered for the next reconciliation.
+        self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
+
+
+def _create_args(**overrides) -> argparse.Namespace:
+    """A valid ``create`` argparse.Namespace; overrides replace any field."""
+    values = dict(
+        device="uuid-1", host="", device_name="", name="",
+        res="1920x1080@60", scale="1", position="", port=7236,
+        fps=30, bitrate="6M", codec="auto",
+    )
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+class ValidateChoiceTest(_TempPaths):
+    """Bounds for create options (mirroring display_config.py and sanity)."""
+
+    def _args(self, **overrides) -> argparse.Namespace:
+        return _create_args(**overrides)
+
+    def test_accepts_the_documented_bounds(self):
+        self.session._validate_choice(self._args(scale="4", fps=240, port=65535))
+        self.session._validate_choice(self._args(scale="0.5", fps=1, port=1))
+
+    def test_rejects_out_of_range_scale(self):
+        for scale in ("5", "0", "-1", "nan", "inf"):
+            with self.assertRaises(self.session.SessionError):
+                self.session._validate_choice(self._args(scale=scale))
+
+    def test_rejects_out_of_range_fps(self):
+        for fps in (0, 241, "abc"):
+            with self.assertRaises(self.session.SessionError):
+                self.session._validate_choice(self._args(fps=fps))
+
+    def test_rejects_out_of_range_port(self):
+        for port in (0, 65536, "abc"):
+            with self.assertRaises(self.session.SessionError):
+                self.session._validate_choice(self._args(port=port))
+
 
 class CreateLifecycleTest(_TempPaths):
     def _args(self, **overrides) -> argparse.Namespace:
-        values = dict(
-            device="uuid-1", host="", device_name="", name="",
-            res="1920x1080@60", scale="1", position="", port=7236,
-            fps=30, bitrate="6M", codec="auto",
-        )
-        values.update(overrides)
-        return argparse.Namespace(**values)
+        return _create_args(**overrides)
 
     def test_create_records_state_and_spawns_stream(self):
         self.session.CREATE_HEALTH_DELAY = 0
@@ -1353,7 +1420,8 @@ class RemoveTest(_TempPaths):
 
         self.session.remove_output = _fail
         payload = self.emit_command(self.session.cmd_remove, argparse.Namespace())
-        self.assertTrue(payload["ok"])
+        # A failed output removal is reported as a failed remove.
+        self.assertFalse(payload["ok"])
         self.assertFalse(payload["removed"])
         self.assertTrue(payload["warnings"])
         self.assertIsNone(self.session.load()["active"])
@@ -1431,8 +1499,10 @@ class RemoveTest(_TempPaths):
         self.session.stop_process = _stop
         self.session.remove_output = removed.append
         payload = self.emit_command(self.session.cmd_remove, argparse.Namespace())
-        # The display belongs to the new incarnation now: leave it in place.
+        # The display belongs to the new incarnation now: leave it in place,
+        # and report that this remove did not remove anything.
         self.assertEqual(removed, [])
+        self.assertFalse(payload["ok"])
         self.assertFalse(payload["removed"])
         self.assertTrue(payload["warnings"])
         self.assertEqual(self.session.load()["active"]["pid"], 654)
