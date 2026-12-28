@@ -106,6 +106,13 @@ pub fn handle(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Respons
         user_agent = request.header("user-agent").unwrap_or("-"),
         "gamestream request"
     );
+    // `read_request` upper-cases any method, so dispatch cannot be on the
+    // path alone: a `POST /cancel` or `DELETE /launch` is not a request this
+    // route answers, and treating it as the route's method would let a
+    // mismatched request drive the handler.
+    if request.method != route.method() {
+        return Response::error(route, &HttpError::MethodNotAllowed);
+    }
     if !state.authorize(route, peer.fingerprint) {
         return Response::error(route, &HttpError::Unauthorized);
     }
@@ -584,6 +591,7 @@ fn wire_message(error: &HttpError) -> Option<&str> {
             Some("The client is not authorized. Certificate verification failed.")
         }
         HttpError::Forbidden => Some("The client is not authorized."),
+        HttpError::MethodNotAllowed => Some("The request method is not allowed."),
         HttpError::BadRequest(_) => Some("Invalid request."),
         HttpError::Busy(_) => Some("The host is already streaming."),
         HttpError::Unavailable(_) => Some("The host could not start a session."),
@@ -1152,6 +1160,44 @@ mod tests {
         fn is_streaming(&self) -> bool {
             self.outcome.is_ok()
         }
+    }
+
+    #[test]
+    fn a_wrong_method_is_rejected_before_the_route_runs() {
+        // `read_request` upper-cases any method, so dispatch cannot be on
+        // the path alone: POST /cancel must not tear a session down, and
+        // DELETE /launch must not start one.
+        let (_dir, state) = state();
+        let response = handle(&state, &request("POST", "/cancel", ""), peer("10.0.0.2"));
+        assert_eq!(protocol_status(&response), "405");
+        let text = String::from_utf8(response.body).unwrap();
+        let doc = Element::parse(&text).unwrap();
+        assert_eq!(
+            doc.attributes,
+            vec![
+                (String::from("status_code"), String::from("405")),
+                (
+                    String::from("status_message"),
+                    String::from("The request method is not allowed."),
+                ),
+            ]
+        );
+
+        let response = handle(&state, &request("DELETE", "/launch", ""), peer("10.0.0.2"));
+        assert_eq!(protocol_status(&response), "405");
+
+        // The dedicated pairing routes are POST-only.
+        let response = handle(
+            &state,
+            &request("GET", "/clientchallenge", ""),
+            peer("10.0.0.2"),
+        );
+        assert_eq!(protocol_status(&response), "405");
+
+        // Correct methods are untouched: an unauthorized GET /launch still
+        // answers with the 401 protocol envelope, not a 405.
+        let response = handle(&state, &request("GET", "/launch", ""), peer("10.0.0.2"));
+        assert_eq!(protocol_status(&response), "401");
     }
 
     #[test]

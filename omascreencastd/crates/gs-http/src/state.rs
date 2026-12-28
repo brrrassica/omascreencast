@@ -186,6 +186,9 @@ pub enum HttpError {
     /// A session could not be created for an operational reason.
     #[error("unavailable: {0}")]
     Unavailable(String),
+    /// The route exists, but not for the method the request used.
+    #[error("method not allowed")]
+    MethodNotAllowed,
     /// No route matched.
     #[error("not found")]
     NotFound,
@@ -202,6 +205,7 @@ impl HttpError {
             Self::BadRequest(_) => 400,
             Self::Unauthorized => 401,
             Self::Forbidden => 403,
+            Self::MethodNotAllowed => 405,
             Self::NotFound => 404,
             Self::Busy(_) => 409,
             Self::Unavailable(_) => 503,

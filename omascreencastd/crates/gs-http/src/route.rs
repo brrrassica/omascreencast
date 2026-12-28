@@ -77,6 +77,19 @@ impl Route {
         )
     }
 
+    /// The HTTP method the route answers, as the captured host and Moonlight
+    /// use them: `GET` for discovery and session routes, `POST` for the
+    /// dedicated pairing-phase routes.
+    #[must_use]
+    pub const fn method(self) -> &'static str {
+        match self {
+            Self::ClientChallenge | Self::ServerChallengeResponse | Self::ClientPairingSecret => {
+                "POST"
+            }
+            _ => "GET",
+        }
+    }
+
     /// Look up a route by its request path.
     #[must_use]
     pub fn from_path(path: &str) -> Option<Self> {
@@ -111,5 +124,28 @@ mod tests {
         assert!(!Route::Launch.allows_unpaired());
         assert!(!Route::Unpair.allows_unpaired());
         assert!(!Route::Cancel.allows_unpaired());
+    }
+
+    #[test]
+    fn every_route_declares_the_method_the_client_uses() {
+        for route in [
+            Route::ServerInfo,
+            Route::AppList,
+            Route::Pair,
+            Route::Unpair,
+            Route::ServerCertificate,
+            Route::Launch,
+            Route::Resume,
+            Route::Cancel,
+        ] {
+            assert_eq!(route.method(), "GET", "{} must answer GET", route.path());
+        }
+        for route in [
+            Route::ClientChallenge,
+            Route::ServerChallengeResponse,
+            Route::ClientPairingSecret,
+        ] {
+            assert_eq!(route.method(), "POST", "{} must answer POST", route.path());
+        }
     }
 }

@@ -65,11 +65,14 @@ pub const SUBSCRIBER_QUEUE: usize = 64;
 /// How many connection attempts a bind makes before declaring a socket stale.
 ///
 /// One refused connect is not proof a socket is dead: a live daemon can
-/// briefly refuse while its backlog is full.
-const STALE_PROBE_ATTEMPTS: usize = 3;
+/// briefly refuse while its backlog is full. A stalled-but-live daemon needs
+/// the whole window — about one second — because a backlog overflow surfaces
+/// as the same `ECONNREFUSED` a dead socket does, and deleting the file of a
+/// live daemon would orphan its panel subscribers.
+const STALE_PROBE_ATTEMPTS: usize = 10;
 
 /// How long to wait between those connection attempts.
-const STALE_PROBE_RETRY: Duration = Duration::from_millis(50);
+const STALE_PROBE_RETRY: Duration = Duration::from_millis(100);
 
 /// How long a subscriber write may block before the subscriber is treated as
 /// disconnected.
@@ -535,6 +538,17 @@ mod tests {
         // The refusal must not touch the live daemon's socket file.
         assert!(path.exists());
         drop(server);
+    }
+
+    #[test]
+    fn the_stale_probe_window_covers_a_backlog_stall() {
+        // A backlog overflow on a live daemon surfaces as `ECONNREFUSED`
+        // exactly like a dead socket, so the probe must not declare a socket
+        // stale inside the window a stalled-but-live daemon can occupy: ten
+        // attempts at 100 ms is a full second of patience.
+        const { assert!(STALE_PROBE_ATTEMPTS >= 10) };
+        let window = STALE_PROBE_RETRY * u32::try_from(STALE_PROBE_ATTEMPTS).unwrap_or(0);
+        assert!(window >= Duration::from_secs(1));
     }
 
     #[test]
