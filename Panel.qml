@@ -181,6 +181,9 @@ Panel {
   readonly property string lastError: service ? service.lastError : ""
   readonly property bool depsOk: doctor.ok === true
   readonly property var activeSession: service ? service.activeSession : null
+  // The session the service reports on the bar: the legacy engine's, or the
+  // daemon's HEADLESS output under GameStream.
+  readonly property var barSession: service ? service.barSession : null
   readonly property var sessionOrphans: service ? service.sessionOrphans : []
   readonly property bool sessionBusy: service ? service.sessionBusy : false
   readonly property bool sessionActive: activeSession !== null
@@ -1004,7 +1007,7 @@ Panel {
               }
               readonly property bool powered: edits.disabled !== true
               readonly property string castSuffix:
-                Model.monitorSessionLabel(monitor, root.activeSession, root.devices)
+                Model.monitorSessionLabel(monitor, root.barSession, root.devices)
 
               PanelSeparator { foreground: root.foreground }
 

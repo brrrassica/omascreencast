@@ -145,6 +145,9 @@ Item {
   property string gsPhase: ""
   property string gsSession: ""
   property string gsDetail: ""
+  // Elapsed anchor for the daemon session: the phase event carries no
+  // timestamp, so the first event naming the output is recorded here.
+  property real gsSessionStartedAt: 0
   property var gsSessionRequest: null
   property string gsNotice: ""
   property var gsControlQueue: []
@@ -192,25 +195,49 @@ Item {
   readonly property bool pythonOk: doctor.pythonOk === true
   readonly property bool pipelineOk: doctor.pipelineOk === true
   readonly property string uiLanguage: language === "auto" ? "en" : language
+  // The daemon's HEADLESS session, shaped like a legacy activeSession so the
+  // bar and the monitor labels can read it. A phase event carries only the
+  // HEADLESS-* output name — no device name and no timestamp — so the target
+  // label can only come from the device nickname, and the elapsed time is
+  // anchored at the session's first sighting (gsSessionStartedAt). Null
+  // under the legacy transport, where the daemon is stopped anyway.
+  readonly property var daemonSession: legacyTransport || String(gsSession) === ""
+    ? null
+    : {
+        name: String(gsSession),
+        phase: String(gsPhase || ""),
+        deviceUuid: "",
+        deviceName: "",
+        deviceHost: "",
+        detail: String(gsDetail || ""),
+        startedAt: gsSessionStartedAt > 0
+          ? new Date(gsSessionStartedAt).toISOString() : ""
+      }
+  // The session the bar reports: the legacy engine's, or the daemon's when
+  // the legacy engine is not the one casting.
+  readonly property var barSession: activeSession || daemonSession
   readonly property string activePhase: eventPhase !== ""
-    ? eventPhase : (activeSession ? String(activeSession.phase || "") : "")
+    ? eventPhase
+    : (daemonSession !== null
+       ? String(daemonSession.phase || "")
+       : (activeSession ? String(activeSession.phase || "") : ""))
   readonly property bool casting: activeSession !== null
     && ["", "starting", "casting"].indexOf(String(activePhase)) !== -1
   readonly property int castElapsedSeconds: {
     var tick = elapsedTick
     if (activePhase !== "casting") return 0
-    return Model.sessionElapsedSeconds(activeSession, Date.now())
+    return Model.sessionElapsedSeconds(barSession, Date.now())
   }
   readonly property string barState: Model.barState({
     lastError: lastError,
-    activeSession: activeSession,
+    activeSession: barSession,
     sessionBusy: sessionBusy,
     discovering: discovering
   })
   readonly property string activeTarget: {
-    if (!activeSession) return ""
+    if (!barSession) return ""
     if (deviceNickname !== "") return deviceNickname
-    return Model.sessionTargetLabel(activeSession, devices)
+    return Model.sessionTargetLabel(barSession, devices)
   }
 
   // --- settings / notifications -----------------------------------------
@@ -361,6 +388,12 @@ Item {
     var event = Model.parseDaemonEvent(line)
     if (!event) return
     if (event.kind === "phase") {
+      // Anchor the elapsed ticker when the session first appears (compare
+      // against the previous event before it is overwritten) and clear it
+      // once the session goes away, so a reconnect starts from zero again.
+      if (String(event.session || "") !== "" && String(gsSession) === "")
+        gsSessionStartedAt = Date.now()
+      else if (String(event.session || "") === "") gsSessionStartedAt = 0
       gsPhase = event.phase
       gsSession = event.session
       gsDetail = event.detail
