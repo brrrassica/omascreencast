@@ -275,7 +275,13 @@ pub fn video_header(
     out.push(0); // extraFlags
     out.push(NV_MULTI_FEC_FLAGS);
     out.push(0); // multiFecBlocks: one block, block 0 of block 0
-    let fec_info = (packet_in_frame & 0x3FF) << 12 | (data_packets & 0x3FF) << 22;
+    // The FEC info word carries the packet's index within the frame (bits
+    // 12–21) and the number of data packets in the frame (bits 22–31), ten
+    // bits each. A big 4K IDR can exceed 1023 packets: both fields saturate
+    // at their maximum, because masking (wrapping) the count back to zero
+    // tells the client the block has no packets and its FEC accounting
+    // drops the whole frame.
+    let fec_info = packet_in_frame.min(FEC_FIELD_MAX) << 12 | data_packets.min(FEC_FIELD_MAX) << 22;
     out.extend_from_slice(&fec_info.to_le_bytes());
 }
 
@@ -287,6 +293,14 @@ pub struct VideoPacketizer {
     stream_packet_index: u32,
     max_payload: usize,
 }
+
+/// The largest value the 10-bit FEC fields of the GameStream video header can
+/// carry.
+///
+/// Counts wider than this saturate instead of wrapping: a wrapped count reads
+/// as a tiny (or empty) FEC block on the client, and its accounting drops the
+/// frame — exactly on the huge keyframes where it matters.
+const FEC_FIELD_MAX: u32 = 0x3FF;
 
 impl VideoPacketizer {
     /// Create a packetiser whose RTP packets fit within `mtu` bytes.
@@ -322,7 +336,9 @@ impl VideoPacketizer {
             frame.data.chunks(self.max_payload).collect()
         };
         let last = chunks.len() - 1;
-        let data_packets = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+        // The count feeds a 10-bit FEC field, so it saturates there rather
+        // than at u32::MAX — a value the field could never carry anyway.
+        let data_packets = u32::try_from(chunks.len()).unwrap_or(FEC_FIELD_MAX);
         let mut packets = Vec::with_capacity(chunks.len());
         for (index, chunk) in chunks.into_iter().enumerate() {
             let is_last = index == last;
@@ -347,7 +363,7 @@ impl VideoPacketizer {
                 frame.frame_index,
                 index == 0,
                 is_last,
-                u32::try_from(index).unwrap_or(u32::MAX),
+                u32::try_from(index).unwrap_or(FEC_FIELD_MAX),
                 data_packets,
             );
             packet.extend_from_slice(chunk);
@@ -522,6 +538,42 @@ mod tests {
             packets[0].len(),
             RTP_HEADER_LEN + VIDEO_RTP_RESERVED_LEN + GAMESTREAM_VIDEO_HEADER_LEN
         );
+    }
+
+    #[test]
+    fn fec_fields_saturate_instead_of_wrapping() {
+        let mut out = Vec::new();
+        // 1500 packets in a frame of 2000: both counts exceed the 10-bit
+        // fields a big 4K IDR produces. Masking them (the old behaviour)
+        // wrapped 1500 to 476 and 2000 to 976, and the client's FEC
+        // accounting then dropped the frame as corrupt.
+        video_header(&mut out, 0, 0, true, true, 1500, 2000);
+        let fec_info = u32::from_le_bytes(out[out.len() - 4..].try_into().unwrap());
+        assert_eq!((fec_info & 0x3FF000) >> 12, 0x3FF);
+        assert_eq!((fec_info & 0xFFC00000) >> 22, 0x3FF);
+    }
+
+    #[test]
+    fn a_frame_with_more_packets_than_the_fec_field_carries_saturates() {
+        // 1500 packets of 12 bytes: the shape of a big keyframe burst.
+        let mut packetizer = VideoPacketizer::new(1, 44);
+        let data = vec![0xABu8; 1500 * packetizer.max_payload()];
+        let packets = packetizer.packetize(
+            EncodedFrame {
+                frame_index: 0,
+                data: &data,
+                is_keyframe: true,
+            },
+            0,
+        );
+        assert_eq!(packets.len(), 1500);
+        let nv = RTP_HEADER_LEN + VIDEO_RTP_RESERVED_LEN;
+        let fec_info =
+            |packet: &[u8]| u32::from_le_bytes(packet[nv + 12..nv + 16].try_into().unwrap());
+        // Every packet of the frame reports the saturated totals.
+        assert_eq!((fec_info(&packets[0]) & 0xFFC00000) >> 22, 0x3FF);
+        assert_eq!((fec_info(&packets[1499]) & 0xFFC00000) >> 22, 0x3FF);
+        assert_eq!((fec_info(&packets[1499]) & 0x3FF000) >> 12, 0x3FF);
     }
 
     #[test]
