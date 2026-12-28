@@ -359,17 +359,70 @@ def _int_between(name: str, prefix: str, suffix: str) -> int | None:
 # ---------------------------------------------------------------------------
 # HTTP server (serves the in-memory buffer; CORS required by the receiver)
 # ---------------------------------------------------------------------------
+class _HlsServer(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer tuned for the LL-HLS receiver.
+
+    ``daemon_threads`` (already the ThreadingHTTPServer default, kept explicit)
+    means wedged handler threads cannot block shutdown, and ``handle_error``
+    keeps routine socket errors out of the log: session.py merges stderr into
+    stream.log, and a traceback per dropped receiver would bury the real
+    signal.
+    """
+
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, OSError):
+            # A dropped or stalled receiver connection is routine, not a
+            # fault: reply quietly instead of dumping a traceback into the
+            # merged log. Anything else is a genuine bug and stays visible.
+            logging.getLogger("omascreencast.cast_engine").debug(
+                "connection error from %s: %s", client_address, exc)
+            return
+        super().handle_error(request, client_address)
+
+
 def make_handler(buf: HlsBuffer, log: logging.Logger):
     class _Handler(http.server.BaseHTTPRequestHandler):
         # HTTP/1.1 keep-alive: the receiver fetches a playlist and a new part
         # every few hundred ms; a fresh TCP connection per request adds latency
         # and TIME_WAIT churn (M3 [perf]).
         protocol_version = "HTTP/1.1"
+        # Idle keep-alive connections must not park handler threads forever in
+        # readline: enough stalled receivers exhaust FDs, accept() starts
+        # failing with EMFILE (which socketserver swallows) and the server
+        # silently refuses every future connection while the phase stays
+        # "casting". StreamRequestHandler honours this timeout on the socket.
+        timeout = 30
 
         def _cors(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "*")
+
+        def _error(self, code: int) -> None:
+            """A bare status response that still carries the CORS headers.
+
+            send_error emits none, so an evicted-segment 404 would surface at
+            the receiver as an opaque CORS failure instead of a plain miss.
+            """
+            self.send_response(code)
+            self._cors()
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _write_body(self, body: bytes) -> None:
+            try:
+                self.wfile.write(body)
+            except ConnectionError:
+                # The receiver hung up mid-response (dropped connection,
+                # network flap). Routine: close quietly instead of letting a
+                # traceback escape into stream.log.
+                log.debug("receiver %s hung up mid-response",
+                          self.client_address[0])
+                self.close_connection = True
 
         def _serve(self, body: bytes, ctype: str, name: str) -> None:
             log.debug("http 200 %s (%dB) from %s", name, len(body), self.client_address[0])
@@ -398,24 +451,24 @@ def make_handler(buf: HlsBuffer, log: logging.Logger):
                     body = buf.wait_playlist(msn, part)
                     if body:
                         self._serve(body, HLS_MIME, name)
-                        self.wfile.write(body)
+                        self._write_body(body)
                     else:
-                        self.send_error(404)
+                        self._error(404)
                     return
             result = buf.get(name)
             if result is None:
                 log.debug("http 404 %s from %s", name, self.client_address[0])
-                self.send_error(404)
+                self._error(404)
                 return
             body, ctype = result
             self._serve(body, ctype, name)
-            self.wfile.write(body)
+            self._write_body(body)
 
         def do_HEAD(self) -> None:  # noqa: N802
             name = os.path.basename(self.path.split("?")[0])
             result = buf.get(name)
             if result is None:
-                self.send_error(404)
+                self._error(404)
                 return
             body, ctype = result
             self._serve(body, ctype, name)
@@ -1667,7 +1720,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
     failed = False
     try:
         try:
-            srv = http.server.ThreadingHTTPServer((ip, args.port), handler)
+            srv = _HlsServer((ip, args.port), handler)
         except OSError as exc:
             log.error("cannot bind %s:%s: %s", ip, args.port, exc)
             emit({
@@ -1677,7 +1730,6 @@ def cmd_stream(args: argparse.Namespace) -> int:
             terminal_phase = "error"
             failed = True
             return 1
-        srv.daemon_threads = True
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         log.info("serving %s", url)
 

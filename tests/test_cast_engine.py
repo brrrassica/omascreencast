@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
+import http.server
 import importlib.util
 import io
 import json
@@ -752,6 +754,92 @@ class ReadBoxValidationTest(unittest.TestCase):
         self.assertEqual(self.cast.read_box(io.BytesIO(b"")), (None, None))
 
 
+class HlsHandlerSurfaceTest(unittest.TestCase):
+    """The HTTP surface must survive hostile receivers and dropped sockets."""
+
+    def setUp(self):
+        self.cast = _load()
+        buf = self.cast.HlsBuffer(
+            part_dur=0.5, seg_parts=2, list_parts=4, keep_segments=2)
+        buf.set_init(b"INIT")
+        self.buf = buf
+
+    def _serve(self):
+        handler = self.cast.make_handler(self.buf, logging.getLogger("test"))
+        server = self.cast._HlsServer(("127.0.0.1", 0), handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return port
+
+    def test_stalled_keepalive_connections_cannot_wedge_the_server(self):
+        # BaseHTTPRequestHandler honours `timeout` on the socket for the
+        # keep-alive readline; without it enough stalled receivers park every
+        # handler thread and the server refuses all future connections while
+        # the phase stays "casting".
+        handler = self.cast.make_handler(self.buf, logging.getLogger("test"))
+        self.assertEqual(handler.timeout, 30)
+        self.assertTrue(self.cast._HlsServer.daemon_threads)
+
+    def test_404_still_carries_cors_headers(self):
+        # An evicted-segment 404 used send_error, which emits no CORS headers:
+        # the receiver saw an opaque CORS failure instead of a plain miss.
+        port = self._serve()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/missing.m4s")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 404)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), "*")
+        resp.read()
+
+    def test_head_404_still_carries_cors_headers(self):
+        port = self._serve()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("HEAD", "/missing.m4s")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 404)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), "*")
+        resp.read()
+
+    def test_write_body_swallows_connection_errors(self):
+        # A receiver hanging up mid-response is routine; the handler must
+        # return quietly instead of letting a traceback escape into the log.
+        handler_cls = self.cast.make_handler(self.buf, logging.getLogger("test"))
+        handler = object.__new__(handler_cls)
+
+        class _BrokenWfile:
+            def write(self, _data):
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+        handler.wfile = _BrokenWfile()
+        handler.client_address = ("192.0.2.7", 1234)
+        handler.close_connection = False
+        handler._write_body(b"payload")
+        self.assertTrue(handler.close_connection)
+
+    def test_handle_error_swallows_socket_errors_but_not_bugs(self):
+        handler = self.cast.make_handler(self.buf, logging.getLogger("test"))
+        server = self.cast._HlsServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+
+        try:
+            raise ConnectionResetError(104, "reset")
+        except ConnectionResetError:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                server.handle_error(None, ("192.0.2.7", 1234))
+        self.assertNotIn("Traceback", err.getvalue())
+
+        try:
+            raise RuntimeError("genuine bug")
+        except RuntimeError:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                server.handle_error(None, ("192.0.2.7", 1234))
+        self.assertIn("Traceback", err.getvalue())
+
+
 class StreamSetupUnwindTest(unittest.TestCase):
     """Setup failures inside cmd_stream must unwind the server and state (#80)."""
 
@@ -781,7 +869,7 @@ class StreamSetupUnwindTest(unittest.TestCase):
                 mock.patch.object(self.cast, "detect_capture_backend",
                                   return_value="wf-recorder"), \
                 mock.patch.object(self.cast, "lan_ip", return_value="192.168.0.10"), \
-                mock.patch.object(self.cast.http.server, "ThreadingHTTPServer",
+                mock.patch.object(self.cast, "_HlsServer",
                                   return_value=server), \
                 mock.patch.object(self.cast.threading, "Thread"), \
                 mock.patch.object(self.cast.tempfile, "mkdtemp",
@@ -839,8 +927,8 @@ class StreamTerminalPhaseTest(unittest.TestCase):
                                                   return_value="wf-recorder"))
             stack.enter_context(mock.patch.object(self.cast, "lan_ip",
                                                   return_value="192.168.0.10"))
-            stack.enter_context(mock.patch.object(self.cast.http.server,
-                                                  "ThreadingHTTPServer", return_value=server))
+            stack.enter_context(mock.patch.object(self.cast, "_HlsServer",
+                                                  return_value=server))
             stack.enter_context(mock.patch.object(self.cast.threading, "Thread"))
             stack.enter_context(mock.patch.object(self.cast.tempfile, "mkdtemp",
                                                   return_value="/tmp/omascreencast-test"))
