@@ -100,6 +100,39 @@ pub struct ActiveSession {
     pub played: bool,
 }
 
+/// How long a session may sit played without any control-channel activity
+/// before it is treated as a disconnected client.
+///
+/// Disconnect detection lives on the ENet control channel, so a client that
+/// launched, set up and played and then died *before* connecting ENet would
+/// otherwise keep the capture and the headless output alive until the daemon
+/// restarted. Half a minute after the play without a single control-channel
+/// event, no real client is coming back.
+const PLAYED_WITHOUT_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether a played session has overstayed without control-channel activity.
+///
+/// `played_at` is when RTSP `PLAY` started the pipeline and `control_seen`
+/// the last instant anything arrived on the control channel (a connect or a
+/// message). Activity recorded before the play does not count: the client
+/// must prove it is still there after the stream started. `None` for either
+/// side means the condition cannot be evaluated and the session is left
+/// alone.
+fn play_without_control_expired(
+    played_at: Option<Instant>,
+    control_seen: Option<Instant>,
+    now: Instant,
+    timeout: Duration,
+) -> bool {
+    let Some(played_at) = played_at else {
+        return false;
+    };
+    if now.duration_since(played_at) < timeout {
+        return false;
+    }
+    control_seen.is_none_or(|seen| seen < played_at)
+}
+
 /// Owns the single session slot and the output lifecycle.
 #[derive(Debug)]
 pub struct SessionManager {
@@ -110,6 +143,12 @@ pub struct SessionManager {
     disconnected_since: Mutex<Option<Instant>>,
     /// Whether a drop keeps or removes the output (M6-T2).
     drop_policy: Mutex<DropPolicy>,
+    /// When the active session last reached RTSP `PLAY`, for the
+    /// never-connected detection below.
+    played_at: Mutex<Option<Instant>>,
+    /// The last instant anything arrived on the control channel, for the
+    /// never-connected detection below.
+    control_activity: Mutex<Option<Instant>>,
     /// Where the on-disk record lives; `None` in tests that do not persist.
     state_path: Option<PathBuf>,
 }
@@ -144,6 +183,8 @@ impl SessionManager {
             active: Mutex::new(None),
             disconnected_since: Mutex::new(None),
             drop_policy: Mutex::new(DropPolicy::Keep),
+            played_at: Mutex::new(None),
+            control_activity: Mutex::new(None),
             state_path,
         }
     }
@@ -190,10 +231,30 @@ impl SessionManager {
     }
 
     /// Record that RTSP `PLAY` started the media pipeline.
+    ///
+    /// The play time also starts the never-connected clock: a session played
+    /// this long ago with no control-channel activity since belongs to a
+    /// client that died before it could connect ([`Self::reap`]).
     pub fn mark_played(&self) {
         if let Some(active) = self.lock().as_mut() {
             active.played = true;
         }
+        *self
+            .played_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// Record that the control channel observed the client.
+    ///
+    /// Any event counts, not only a connect: a client may connect ENet
+    /// before `PLAY`, so "connected since the play" is answered by the
+    /// freshest event, not by the connection itself.
+    pub fn mark_control_activity(&self, now: Instant) {
+        *self
+            .control_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
     }
 
     /// Record that the client connection ended while a session is live.
@@ -249,7 +310,31 @@ impl SessionManager {
     ///
     /// Returns whether it did. This is the terminal state M6-T3 asks for: a
     /// dropped client is never left with a `HEADLESS-*` output forever.
+    ///
+    /// A session whose client never brought the control channel up is fed
+    /// into the same path first: [`Self::mark_disconnected`] starts the same
+    /// reconnect countdown the ENet disconnect path uses, and a later call
+    /// cancels it when the window expires.
     pub fn reap(&self, now: Instant, keep_grace: Duration) -> bool {
+        if play_without_control_expired(
+            *self
+                .played_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            *self
+                .control_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            now,
+            PLAYED_WITHOUT_CONTROL_TIMEOUT,
+        ) && !self.is_disconnected()
+        {
+            tracing::warn!(
+                "a played session has no control-channel activity; \
+                 treating the client as disconnected"
+            );
+            self.mark_disconnected(now);
+        }
         let grace = self.drop_policy().grace(keep_grace);
         let expired = self
             .disconnected_since
@@ -314,6 +399,13 @@ impl SessionController for SessionManager {
         *slot = Some(active.clone());
         drop(slot);
         self.clear_disconnected();
+        // A new session has not played yet; the previous client's control
+        // activity says nothing about this one, and `mark_played` will move
+        // the clock when the fresh session plays.
+        *self
+            .played_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.persist(Some(&active), None);
         self.hub.emit(&IpcEvent::session_phase(
             &output,
@@ -342,6 +434,10 @@ impl SessionController for SessionManager {
     fn cancel(&self) -> Result<(), SessionError> {
         let active = self.lock().take();
         self.clear_disconnected();
+        *self
+            .played_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let Some(active) = active else {
             return Ok(());
         };
@@ -574,6 +670,104 @@ mod tests {
         let (_outputs, manager) = manager(false);
         manager.mark_disconnected(Instant::now());
         assert!(!manager.reap(Instant::now(), Duration::from_secs(0)));
+    }
+
+    #[test]
+    fn play_without_control_activity_expires_only_past_the_window_and_since_the_play() {
+        let now = Instant::now();
+        let timeout = PLAYED_WITHOUT_CONTROL_TIMEOUT;
+        // No play: never.
+        assert!(!play_without_control_expired(None, None, now, timeout));
+        // Played just now: inside the window.
+        assert!(!play_without_control_expired(
+            Some(now - Duration::from_secs(5)),
+            None,
+            now,
+            timeout
+        ));
+        // Played long ago with no control activity at all: a dead client.
+        assert!(play_without_control_expired(
+            Some(now - timeout - Duration::from_secs(1)),
+            None,
+            now,
+            timeout
+        ));
+        // Control activity before the play does not count.
+        assert!(play_without_control_expired(
+            Some(now - timeout - Duration::from_secs(1)),
+            Some(now - timeout - Duration::from_secs(2)),
+            now,
+            timeout
+        ));
+        // Control activity since the play: a live client, never expired.
+        assert!(!play_without_control_expired(
+            Some(now - timeout - Duration::from_secs(1)),
+            Some(now - Duration::from_secs(1)),
+            now,
+            timeout
+        ));
+    }
+
+    #[test]
+    fn a_session_played_without_any_control_activity_is_treated_as_disconnected() {
+        let (outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.mark_played();
+        let after_play = Instant::now();
+        // Still inside the window: nothing happens.
+        assert!(!manager.reap(
+            after_play + PLAYED_WITHOUT_CONTROL_TIMEOUT - Duration::from_secs(1),
+            Duration::from_secs(30)
+        ));
+        assert!(manager.is_streaming());
+        // Past the window: the session is marked for the same reconnect
+        // window an ENet disconnect uses, and the output survives until it
+        // expires.
+        let marked = after_play + PLAYED_WITHOUT_CONTROL_TIMEOUT + Duration::from_secs(1);
+        assert!(!manager.reap(marked, Duration::from_secs(30)));
+        assert!(manager.is_streaming());
+        assert!(manager.is_disconnected());
+        // The reconnect window then tears it down like any drop.
+        assert!(manager.reap(marked + Duration::from_secs(31), Duration::from_secs(30)));
+        assert!(!manager.is_streaming());
+        assert_eq!(
+            outputs.removed.lock().unwrap().as_slice(),
+            [String::from("HEADLESS-1")]
+        );
+        // The play clock is cleared with the slot, so a fresh session does
+        // not inherit the countdown.
+        assert!(manager.launch(&params("1920x1080x60")).is_ok());
+        assert!(!manager.is_disconnected());
+    }
+
+    #[test]
+    fn a_session_with_control_activity_after_the_play_is_left_alone() {
+        let (_outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.mark_played();
+        // The client connected before the play and pings again after it.
+        manager.mark_control_activity(Instant::now() - Duration::from_secs(10));
+        manager.mark_control_activity(Instant::now());
+        let now = Instant::now();
+        assert!(!manager.reap(
+            now + PLAYED_WITHOUT_CONTROL_TIMEOUT * 2,
+            Duration::from_secs(30)
+        ));
+        assert!(!manager.is_disconnected());
+        assert!(manager.is_streaming());
+    }
+
+    #[test]
+    fn a_session_that_never_played_is_never_reaped_for_the_missing_control_channel() {
+        let (_outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        let now = Instant::now();
+        assert!(!manager.reap(
+            now + PLAYED_WITHOUT_CONTROL_TIMEOUT * 2,
+            Duration::from_secs(30)
+        ));
+        assert!(manager.is_streaming());
+        assert!(!manager.is_disconnected());
     }
 
     #[test]

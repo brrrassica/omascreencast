@@ -26,7 +26,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -67,6 +67,21 @@ pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
 
 /// How long the accept loop sleeps between polls while shutting down.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long an RTSP connection may sit without a single byte before it is
+/// closed.
+///
+/// Moonlight opens a fresh connection per request, so a connection lives for
+/// milliseconds; one that stays silent is a dribbler pinning a thread, and
+/// N dribbling connections would otherwise pin N threads forever.
+const RTSP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many RTSP connections may be served at once.
+///
+/// Each connection is one thread. The cap bounds a dribbling client's
+/// ability to pin threads; a real client holds at most a handful of
+/// connections for milliseconds each.
+const MAX_RTSP_CONNECTIONS: usize = 64;
 
 /// How long the end-of-input drain waits for one access unit before giving
 /// up on the encoder.
@@ -457,14 +472,33 @@ fn accept_loop(
     shutdown: Arc<AtomicBool>,
     bind: Ipv4Addr,
 ) {
+    // Live connection count, so a dribbling client cannot pin an unbounded
+    // number of threads.
+    let live = Arc::new(AtomicUsize::new(0));
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _address)) => {
+                // Reserve a slot, and give it back if the cap is already
+                // full. `fetch_add` returns the previous count, so the
+                // check-and-reserve is atomic without a separate load.
+                if live.fetch_add(1, Ordering::SeqCst) >= MAX_RTSP_CONNECTIONS {
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    tracing::warn!(
+                        cap = MAX_RTSP_CONNECTIONS,
+                        "too many RTSP connections; closing the new one"
+                    );
+                    continue;
+                }
                 let connection = Arc::clone(&connection);
                 let shutdown = Arc::clone(&shutdown);
+                let guard = ConnectionGuard {
+                    live: Arc::clone(&live),
+                };
                 let _ = thread::Builder::new()
                     .name(String::from("osc-rtsp-conn"))
-                    .spawn(move || serve_connection(stream, connection, shutdown, bind));
+                    .spawn(move || {
+                        serve_connection(stream, connection, shutdown, bind, guard);
+                    });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(POLL_INTERVAL);
@@ -472,6 +506,39 @@ fn accept_loop(
             Err(_) => thread::sleep(POLL_INTERVAL),
         }
     }
+}
+
+/// Releases one accept-loop connection slot when the connection ends.
+///
+/// Every exit path of `serve_stream` drops this, so no path leaks a slot.
+struct ConnectionGuard {
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn serve_connection(
+    mut stream: TcpStream,
+    connection: Arc<Mutex<Connection>>,
+    shutdown: Arc<AtomicBool>,
+    bind: Ipv4Addr,
+    _guard: ConnectionGuard,
+) {
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let peer = stream.peer_addr().ok();
+    serve_stream(
+        &mut stream,
+        &connection,
+        shutdown,
+        peer,
+        bind,
+        RTSP_IDLE_TIMEOUT,
+    );
 }
 
 /// Serve the GameStream control channel.
@@ -527,6 +594,10 @@ fn handle_control_event(
     match event {
         Event::Connect { peer, data } => {
             tracing::debug!(connect_data = data, "control channel connected");
+            // The control channel is the only disconnect signal, so any event
+            // on it proves the client is there (session.rs never-connected
+            // detection counts from `PLAY`).
+            sessions.mark_control_activity(Instant::now());
             // Match the client's own patience: a silent peer is gone.
             peer.set_timeout(2, 10_000, 10_000);
         }
@@ -543,6 +614,9 @@ fn handle_control_event(
             }
         }
         Event::Receive { packet, .. } => {
+            // A datagram on the control channel proves the client is there,
+            // even one that fails to decrypt.
+            sessions.mark_control_activity(Instant::now());
             let key = sessions
                 .active()
                 .and_then(|active| active.rikey)
@@ -715,16 +789,14 @@ impl Connection {
     }
 }
 
-fn serve_connection(
-    mut stream: TcpStream,
-    connection: Arc<Mutex<Connection>>,
-    shutdown: Arc<AtomicBool>,
-    bind: Ipv4Addr,
-) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let peer = stream.peer_addr().ok();
-    serve_stream(&mut stream, &connection, shutdown, peer, bind);
+/// Whether a connection has been silent longer than the idle deadline.
+///
+/// `last_bytes_at` is when the connection last delivered bytes, or when it
+/// was opened if it never delivered any. Moonlight sends one request per
+/// connection, so a connection that stays silent for the deadline is a
+/// dribbler pinning a thread, not a client mid-request.
+fn connection_idle(last_bytes_at: Instant, now: Instant, idle_timeout: Duration) -> bool {
+    now.duration_since(last_bytes_at) >= idle_timeout
 }
 
 /// Serve one RTSP request on one TCP connection.
@@ -734,15 +806,23 @@ fn serve_connection(
 /// down after every message. The stream state therefore lives in the shared
 /// [`Connection`], not here: closing this socket must not stop a capture that
 /// `PLAY` started.
+///
+/// A connection that delivers no bytes for `idle_timeout` is closed (F4):
+/// the read loop would otherwise spin on `WouldBlock` forever for an idle
+/// peer, pinning one thread per dribbling connection.
 fn serve_stream(
     stream: &mut (impl Read + Write),
     connection: &Arc<Mutex<Connection>>,
     shutdown: Arc<AtomicBool>,
     peer: Option<SocketAddr>,
     bind: Ipv4Addr,
+    idle_timeout: Duration,
 ) {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
+    // Bytes reset the idle clock; a connection that never delivered any is
+    // idle from the moment it was accepted.
+    let mut last_bytes_at = Instant::now();
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -750,13 +830,20 @@ fn serve_stream(
         }
         match stream.read(&mut chunk) {
             Ok(0) => return,
-            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Ok(count) => {
+                last_bytes_at = Instant::now();
+                buffer.extend_from_slice(&chunk[..count]);
+            }
             Err(error)
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
+                if connection_idle(last_bytes_at, Instant::now(), idle_timeout) {
+                    tracing::debug!(?peer, "closing an idle RTSP connection");
+                    return;
+                }
                 continue;
             }
             Err(_) => return,
@@ -788,7 +875,13 @@ fn serve_stream(
                 // close to finish reading the response.
                 return;
             }
-            Err(MessageError::Incomplete) => continue,
+            Err(MessageError::Incomplete) => {
+                if connection_idle(last_bytes_at, Instant::now(), idle_timeout) {
+                    tracing::debug!(?peer, "closing an idle RTSP connection");
+                    return;
+                }
+                continue;
+            }
             Err(error) => {
                 let response = Response::new(400, "Bad Request");
                 let _ = stream.write_all(&response.serialize());
@@ -2505,6 +2598,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
             Ipv4Addr::LOCALHOST,
+            RTSP_IDLE_TIMEOUT,
         );
 
         let response = String::from_utf8(stream.output).unwrap();
@@ -2768,6 +2862,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
             Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
         );
         let state = shared.lock().unwrap();
         assert_eq!(state.client_ip, Some(Ipv4Addr::new(192, 168, 1, 40)));
@@ -2785,6 +2880,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001))),
             Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
         );
         let state = shared.lock().unwrap();
         assert_eq!(
@@ -2807,6 +2903,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
             Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
         );
         assert_eq!(
             shared.lock().unwrap().client_ip,
@@ -2823,6 +2920,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001))),
             Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
         );
         let state = shared.lock().unwrap();
         assert_eq!(state.client_ip, Some(Ipv4Addr::new(10, 9, 9, 9)));
@@ -3018,5 +3116,81 @@ mod tests {
         );
         assert_eq!(parse_client_port(Some("RTP/AVP")), None);
         assert_eq!(parse_client_port(None), None);
+    }
+
+    #[test]
+    fn a_connection_is_idle_only_past_the_deadline_since_its_last_bytes() {
+        let now = Instant::now();
+        // Fresh connection: not idle.
+        assert!(!connection_idle(now, now, RTSP_IDLE_TIMEOUT));
+        // Bytes arrived inside the deadline: not idle.
+        assert!(!connection_idle(
+            now - Duration::from_secs(1),
+            now,
+            RTSP_IDLE_TIMEOUT
+        ));
+        // Silent longer than the deadline: idle, and the connection must go.
+        assert!(connection_idle(
+            now - RTSP_IDLE_TIMEOUT - Duration::from_millis(1),
+            now,
+            RTSP_IDLE_TIMEOUT
+        ));
+    }
+
+    #[test]
+    fn the_connection_guard_releases_its_slot_on_every_drop() {
+        let live = Arc::new(AtomicUsize::new(0));
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        {
+            let _guard = ConnectionGuard {
+                live: Arc::clone(&live),
+            };
+            assert_eq!(live.fetch_add(1, Ordering::SeqCst), 0);
+            assert_eq!(live.load(Ordering::SeqCst), 1);
+        }
+        // Dropping the guard releases the slot: no exit path may leak one.
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    /// A stream that never delivers anything: the idle dribbler the deadline
+    /// exists to evict.
+    struct NeverReady;
+
+    impl Read for NeverReady {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "idle"))
+        }
+    }
+
+    impl Write for NeverReady {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_idle_connection_is_closed_after_the_deadline() {
+        let (sessions, connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        // A short deadline so the test does not wait half a minute; the
+        // predicate itself is tested separately above.
+        let started = Instant::now();
+        serve_stream(
+            &mut NeverReady,
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
+            Ipv4Addr::LOCALHOST,
+            Duration::from_millis(50),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "an idle connection must be closed, not spun on forever"
+        );
     }
 }
