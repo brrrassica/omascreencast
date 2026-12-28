@@ -18,6 +18,7 @@ import io
 import json
 import logging
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -133,7 +134,9 @@ class CaptureBackendTest(unittest.TestCase):
             help_text="--ffmpeg-encoder --max-fps --bitrate",
         )
         self.assertIn("--bitrate", cmd)
-        self.assertEqual(cmd[cmd.index("--bitrate") + 1], "6M")
+        # wl-screenrec's --bitrate unit is bytes/s: 6M must not be passed
+        # through, or the encoder would run 8x the asked rate.
+        self.assertEqual(cmd[cmd.index("--bitrate") + 1], "750000")
 
 
 class CodecNegotiationTest(unittest.TestCase):
@@ -840,6 +843,69 @@ class HlsHandlerSurfaceTest(unittest.TestCase):
         self.assertIn("Traceback", err.getvalue())
 
 
+class CaptureDiagnosticsTest(unittest.TestCase):
+    """Bitrate units differ 8x and capture stderr must stay diagnosable."""
+
+    def setUp(self):
+        self.cast = _load()
+
+    def test_megabit_suffix_converts_to_bytes_per_second(self):
+        self.assertEqual(self.cast.bitrate_to_bytes("6M"), "750000")
+
+    def test_kilo_suffix_converts_to_bytes_per_second(self):
+        self.assertEqual(self.cast.bitrate_to_bytes("1500K"), "187500")
+
+    def test_plain_number_converts_to_bytes_per_second(self):
+        self.assertEqual(self.cast.bitrate_to_bytes("6000000"), "750000")
+
+    def test_unparsable_value_passes_through_unchanged(self):
+        self.assertEqual(self.cast.bitrate_to_bytes("junk"), "junk")
+        self.assertEqual(self.cast.bitrate_to_bytes(""), "")
+
+    def test_tail_reads_the_last_characters_of_a_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "capture.log"
+            path.write_text("a" * 600 + "VAAPI init failed", encoding="utf-8")
+            tail = self.cast._tail_text(path, limit=500)
+            self.assertLessEqual(len(tail), 500)
+            self.assertIn("VAAPI init failed", tail)
+
+    def test_tail_of_missing_or_absent_log_is_empty(self):
+        self.assertEqual(self.cast._tail_text(None), "")
+        self.assertEqual(self.cast._tail_text(Path("/nonexistent/capture.log")), "")
+
+    def test_tail_is_stripped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "capture.log"
+            path.write_text("  \n VAAPI init failed \n ", encoding="utf-8")
+            self.assertEqual(self.cast._tail_text(path), "VAAPI init failed")
+
+    def test_exit_detail_includes_the_stderr_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "capture.log"
+            path.write_text("Cannot open display", encoding="utf-8")
+            detail = self.cast._capture_exit_detail(path)
+        self.assertTrue(detail.startswith("capture/encode exited"))
+        self.assertIn("Cannot open display", detail)
+
+    def test_exit_detail_without_a_log_is_the_bare_detail(self):
+        self.assertEqual(self.cast._capture_exit_detail(None),
+                         "capture/encode exited")
+
+    def test_wayland_display_missing_is_reported(self):
+        env = {"XDG_RUNTIME_DIR": "/run/user/1000"}
+        self.assertEqual(self.cast._wayland_ready(env),
+                         "no Wayland display; set WAYLAND_DISPLAY")
+
+    def test_runtime_dir_missing_is_reported(self):
+        env = {"WAYLAND_DISPLAY": "wayland-0"}
+        self.assertIn("XDG_RUNTIME_DIR", self.cast._wayland_ready(env))
+
+    def test_ready_environment_is_quiet(self):
+        env = {"WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": "/run/user/1000"}
+        self.assertEqual(self.cast._wayland_ready(env), "")
+
+
 class StreamSetupUnwindTest(unittest.TestCase):
     """Setup failures inside cmd_stream must unwind the server and state (#80)."""
 
@@ -868,6 +934,7 @@ class StreamSetupUnwindTest(unittest.TestCase):
                 mock.patch.object(self.cast, "detect_render_node", return_value=""), \
                 mock.patch.object(self.cast, "detect_capture_backend",
                                   return_value="wf-recorder"), \
+                mock.patch.object(self.cast, "_wayland_ready", return_value=""), \
                 mock.patch.object(self.cast, "lan_ip", return_value="192.168.0.10"), \
                 mock.patch.object(self.cast, "_HlsServer",
                                   return_value=server), \
@@ -925,6 +992,8 @@ class StreamTerminalPhaseTest(unittest.TestCase):
                                                   return_value=""))
             stack.enter_context(mock.patch.object(self.cast, "detect_capture_backend",
                                                   return_value="wf-recorder"))
+            stack.enter_context(mock.patch.object(self.cast, "_wayland_ready",
+                                                  return_value=""))
             stack.enter_context(mock.patch.object(self.cast, "lan_ip",
                                                   return_value="192.168.0.10"))
             stack.enter_context(mock.patch.object(self.cast, "_HlsServer",

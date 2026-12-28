@@ -33,6 +33,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import signal
 import socket
@@ -917,6 +918,25 @@ def tool_help(name: str) -> str:
         return ""
 
 
+_BITRATE_SUFFIXES = {"": 1, "k": 1_000, "K": 1_000, "m": 1_000_000, "M": 1_000_000}
+
+
+def bitrate_to_bytes(bitrate: str) -> str:
+    """Convert an encoder bitrate like ``6M`` into bytes per second.
+
+    wf-recorder's ``-p b=6M`` is ffmpeg's bits-per-second option (6 megabits/s),
+    while wl-screenrec's ``--bitrate`` help documents "Unit is bytes per
+    second": passing ``6M`` there would encode at 8x the asked rate. The value
+    is parsed as ``<number>[K|M]`` bits/s and divided by 8; an unparsable value
+    is returned unchanged so the capture tool sees the original argument.
+    """
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KkMm]?)", str(bitrate or "").strip())
+    if not match:
+        return str(bitrate)
+    bits = float(match.group(1)) * _BITRATE_SUFFIXES[match.group(2)]
+    return str(int(bits // 8))
+
+
 def capture_command(
     backend: str,
     output: str,
@@ -939,7 +959,10 @@ def capture_command(
             "--max-fps", str(fps), "--ffmpeg-encoder", codec,
         ]
         if "--bitrate" in help_text:
-            command += ["--bitrate", str(bitrate)]
+            # wf-recorder's b= is bits/s (an ffmpeg encoder option) while
+            # wl-screenrec's --bitrate is bytes/s: convert, or the same "6M"
+            # would encode 8x the intended rate on the fallback backend.
+            command += ["--bitrate", bitrate_to_bytes(bitrate)]
         return command
 
     command = [
@@ -956,6 +979,47 @@ def capture_command(
         "-m", muxer, "-f", str(fifo),
     ]
     return command
+
+
+def _tail_text(path: Path | None, limit: int = 500) -> str:
+    """The last ``limit`` characters of a text log; "" when unreadable."""
+    if path is None:
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    return text[-limit:]
+
+
+def _capture_exit_detail(capture_log_path: Path | None) -> str:
+    """The early-exit detail plus a short capture stderr tail, if captured.
+
+    The most common capture failures (missing WAYLAND_DISPLAY, VAAPI init,
+    unsupported codec) used to surface only as a bare "capture/encode exited"
+    because the stderr was discarded; the tail makes them diagnosable.
+    """
+    detail = "capture/encode exited"
+    tail = _tail_text(capture_log_path)
+    if tail:
+        detail += f"; stderr tail: {tail}"
+    return detail
+
+
+def _wayland_ready(env: dict | None = None) -> str:
+    """A human-readable reason when no Wayland display is reachable, else "".
+
+    The capture tools are Wayland clients: without WAYLAND_DISPLAY (and a
+    runtime directory to find the compositor socket in) they exit immediately,
+    which used to surface only as a bare "capture/encode exited". Checking
+    before the spawn turns that into an actionable error instead.
+    """
+    environ = os.environ if env is None else env
+    if not environ.get("WAYLAND_DISPLAY"):
+        return "no Wayland display; set WAYLAND_DISPLAY"
+    if not environ.get("XDG_RUNTIME_DIR"):
+        return "XDG_RUNTIME_DIR is unset; Wayland clients cannot find the compositor"
+    return ""
 
 
 def _select_cast(casts, device_uuid: str, host: str):
@@ -1684,6 +1748,16 @@ def cmd_stream(args: argparse.Namespace) -> int:
         return 1
     log.info("capture backend=%s render-node=%s codec=%s gop=%s", backend, render_node, codec, gop)
 
+    # The capture tools are Wayland clients: a missing display makes them exit
+    # immediately, so validate the environment before binding or spawning
+    # anything (same fail-fast shape as the backend check above).
+    env_error = _wayland_ready()
+    if env_error:
+        log.error("%s", env_error)
+        emit({"type": "phase", "phase": "error", "detail": env_error})
+        session_state.mark_stopped("error")
+        return 1
+
     # Install signal handlers before any child process or server exists, so a
     # disconnect during setup still tears everything down (M2/M3).
     stop = threading.Event()
@@ -1704,6 +1778,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
     )
 
     debug_dir = None
+    capture_log = None
 
     # The stream URL must point at this machine, so resolve the local LAN
     # address first and bind the HTTP server to exactly that interface rather
@@ -1749,13 +1824,26 @@ def cmd_stream(args: argparse.Namespace) -> int:
         fifo = run_dir / "capture.stream"
         os.mkfifo(fifo)
 
+        # Capture stderr into a debug artifact instead of discarding it: VAAPI
+        # init failures, unsupported codecs and missing displays used to
+        # surface only as a bare "capture/encode exited". A file (like the
+        # debug dumps) keeps the merged stream.log readable; when the file
+        # cannot be created the pipeline must still run.
+        capture_log_path = run_dir / "capture.log"
+        stderr_target = subprocess.DEVNULL
+        try:
+            capture_log = capture_log_path.open("ab")
+            stderr_target = capture_log
+        except OSError as exc:
+            log.warning("capture.log unavailable (%s); capture stderr is discarded", exc)
+
         cap = subprocess.Popen(
             capture_command(
                 backend, args.output, args.fps, codec, render_node,
                 args.bitrate, gop, fifo,
                 help_text=tool_help("wl-screenrec") if backend == "wl-screenrec" else "",
             ),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=stderr_target,
         )
         ff = subprocess.Popen(
             [
@@ -1764,7 +1852,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
                 "-movflags", "frag_keyframe+empty_moov+default_base_moof",
                 "-f", "mp4", "-",
             ],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=stderr_target,
         )
         threading.Thread(
             target=guarded_segmenter, args=(ff, buf, log, debug_dir), daemon=True
@@ -1863,7 +1951,8 @@ def cmd_stream(args: argparse.Namespace) -> int:
                 break
             if cap.poll() is not None or ff.poll() is not None:
                 log.warning("pipeline process exited early")
-                emit({"type": "phase", "phase": "error", "detail": "capture/encode exited"})
+                emit({"type": "phase", "phase": "error",
+                      "detail": _capture_exit_detail(capture_log_path)})
                 # #94: keep the session file, terminal event and exit code in
                 # agreement instead of reporting a clean stop afterwards.
                 terminal_phase = "error"
@@ -1892,6 +1981,11 @@ def cmd_stream(args: argparse.Namespace) -> int:
             "detail": f"stream failed: {exc}",
         })
     finally:
+        if capture_log is not None:
+            try:
+                capture_log.close()
+            except Exception:  # noqa: BLE001 - teardown still handles it
+                pass
         if mc is not None and 'listener' in locals():
             try:
                 mc.unregister_status_listener(listener)
