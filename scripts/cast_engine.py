@@ -299,11 +299,19 @@ class HlsBuffer:
         with self._cond:
             return bool(self.init) and len(self.parts) >= self.ready_parts
 
-    def wait_ready(self, timeout: float) -> bool:
-        """Block until init plus ``ready_parts`` parts exist (fast start)."""
+    def wait_ready(self, timeout: float,
+                   stop: threading.Event | None = None) -> bool:
+        """Block until init plus ``ready_parts`` parts exist (fast start).
+
+        ``stop`` aborts early with False when the engine is shutting down, so
+        a stop arriving during the startup wait is noticed within the poll
+        quantum instead of after the whole timeout.
+        """
         deadline = time.monotonic() + timeout
         with self._cond:
             while not (self.init and len(self.parts) >= self.ready_parts):
+                if stop is not None and stop.is_set():
+                    return False
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -1061,18 +1069,21 @@ def force_takeover(cast, log: logging.Logger,
 
 
 def wait_for_playback(mc, timeout: float = PLAYBACK_START_TIMEOUT,
-                      poll: float = 0.1) -> str:
+                      poll: float = 0.1, stop: threading.Event | None = None) -> str:
     """Wait for the receiver to leave IDLE and actually start the stream.
 
     ``block_until_active`` only waits for the receiver *app* to load, not for
     the media. On the Panasonic the LOAD is still IDLE at that point, so the
     stream used to abort before the first segment was fetched. Poll the player
-    state instead and treat BUFFERING as success (PLAYING follows).
+    state instead and treat BUFFERING as success (PLAYING follows). ``stop``
+    aborts the wait early when the engine is shutting down.
     """
     deadline = time.monotonic() + max(0.0, float(timeout))
     interval = max(0.01, float(poll))
     state = str(getattr(getattr(mc, "status", None), "player_state", "") or "")
     while time.monotonic() < deadline:
+        if stop is not None and stop.is_set():
+            return state
         status = getattr(mc, "status", None)
         state = str(getattr(status, "player_state", "") or "")
         if state in ("PLAYING", "BUFFERING"):
@@ -1132,8 +1143,18 @@ class _ReceiverDropListener:
     pychromecast delivers media-status callbacks from its own thread. A
     transition to IDLE after we were PLAYING/BUFFERING means the TV or the
     network went away, so the stream loop can stop and let the service keep or
-    remove the virtual output according to the user's preference.
+    remove the virtual output according to the user's preference. The same
+    listener doubles as a connection-status listener (``new_connection_status``):
+    a receiver whose Cast channel dies produces no media-status callback at
+    all, so the engine would otherwise keep encoding into the void forever.
     """
+
+    # pychromecast socket_client.CONNECTION_STATUS_* values that mean the
+    # channel is no longer usable. Strings keep this import-free; CONNECTING
+    # and CONNECTED deliberately do not report a drop.
+    _CONNECTION_FAILURES = frozenset({
+        "DISCONNECTED", "FAILED", "FAILED_RESOLVE", "LOST",
+    })
 
     def __init__(self, on_drop) -> None:
         self._on_drop = on_drop
@@ -1155,6 +1176,14 @@ class _ReceiverDropListener:
 
     def load_media_failed(self, *args) -> None:
         self._drop("receiver load failed")
+
+    def new_connection_status(self, status) -> None:
+        # Gated on playback like the media-status path: a transient
+        # reconnect during startup must not be mistaken for a drop, and a
+        # failure that early surfaces as a playback-start timeout instead.
+        state = str(getattr(status, "status", "") or "")
+        if self._playing and state in self._CONNECTION_FAILURES:
+            self._drop("receiver connection lost")
 
 
 def _teardown(cap, ff, srv, mc, run_dir: Path | None, log: logging.Logger,
@@ -1694,6 +1723,18 @@ def cmd_discovery(args: argparse.Namespace) -> int:
 
 def cmd_stream(args: argparse.Namespace) -> int:
     log = setup_logging(args.debug)
+    # Install the SIGINT/SIGTERM handlers before anything else: resolve_codec
+    # probes ffmpeg (up to 10 s) and the wl-screenrec help probe runs too, and
+    # a stop arriving before the handlers exist kills the process outright and
+    # skips the teardown that would otherwise clean up the FIFO/tempdir.
+    stop = threading.Event()
+
+    def _on_signal(signum, _frame):
+        log.info("signal %s received", signum)
+        stop.set()
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
     log.info(
         "stream start device=%s host=%s output=%s codec=%s fps=%s bitrate=%s port=%s",
         args.device, args.host, args.output, args.codec, args.fps, args.bitrate, args.port,
@@ -1758,17 +1799,6 @@ def cmd_stream(args: argparse.Namespace) -> int:
         session_state.mark_stopped("error")
         return 1
 
-    # Install signal handlers before any child process or server exists, so a
-    # disconnect during setup still tears everything down (M2/M3).
-    stop = threading.Event()
-
-    def _on_signal(signum, _frame):
-        log.info("signal %s received", signum)
-        stop.set()
-
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
-
     buf = HlsBuffer(
         part_dur=args.part_dur,
         seg_parts=args.seg_parts,
@@ -1793,6 +1823,23 @@ def cmd_stream(args: argparse.Namespace) -> int:
     browser = None
     terminal_phase = ""
     failed = False
+
+    def _aborted_during_startup(step: str) -> bool:
+        """True when a stop arrived mid-startup: unwind cleanly right now.
+
+        Startup blocks for tens of seconds (buffer, discovery, connect,
+        takeover, playback) while session.py SIGKILLs after 6 s, so a stop
+        during startup must abort between the steps into the finally below --
+        otherwise it is never seen, the FIFO/tempdir leak and the record
+        freezes on "starting".
+        """
+        nonlocal terminal_phase
+        if not stop.is_set():
+            return False
+        log.info("stop received during %s; aborting startup", step)
+        terminal_phase = "stopped"
+        return True
+
     try:
         try:
             srv = _HlsServer((ip, args.port), handler)
@@ -1860,7 +1907,9 @@ def cmd_stream(args: argparse.Namespace) -> int:
 
         # Start casting as soon as the init segment and two parts exist
         # (condition wait, not a fixed polling loop): shorter time-to-first-frame.
-        if not buf.wait_ready(timeout=10):
+        if not buf.wait_ready(timeout=10, stop=stop):
+            if _aborted_during_startup("buffer"):
+                return 0
             log.error("pipeline produced no segments in time")
             emit({"type": "phase", "phase": "error", "detail": "no segments produced"})
             # #97: early error returns must agree with the finally block.
@@ -1885,21 +1934,29 @@ def cmd_stream(args: argparse.Namespace) -> int:
             casts, browser = pychromecast.get_chromecasts(timeout=10)
             cast = _select_cast(casts, args.device, args.host)
         if cast is None:
+            if _aborted_during_startup("discovery"):
+                return 0
             log.error("receiver not found device=%s host=%s", args.device, args.host)
             emit({"type": "phase", "phase": "error", "detail": "receiver not found"})
             terminal_phase = "error"
             failed = True
             return 1
+        if _aborted_during_startup("discovery"):
+            return 0
 
         try:
             cast.wait(timeout=10)
         except TypeError:  # older pychromecast: no timeout argument
             cast.wait()
+        if _aborted_during_startup("connect"):
+            return 0
         # Force the Default Media Receiver to the foreground. Without this a
         # native app (Spotify et al.) keeps the session and play_media is
         # silently ignored.
         if not force_takeover(cast, log):
             log.warning("receiver takeover failed; sending LOAD anyway")
+        if _aborted_during_startup("takeover"):
+            return 0
         mc = cast.media_controller
         drop: dict[str, str] = {}
         drop_seen = threading.Event()
@@ -1914,9 +1971,18 @@ def cmd_stream(args: argparse.Namespace) -> int:
             mc.register_status_listener(listener)
         except Exception as exc:  # noqa: BLE001
             log.debug("register_status_listener: %s", exc)
+        try:
+            # The same listener also tracks the Cast channel: a receiver whose
+            # socket dies produces no media-status callback at all, so without
+            # this the engine would keep encoding into the void forever.
+            cast.register_connection_listener(listener)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("register_connection_listener: %s", exc)
 
         mc.play_media(url, HLS_MIME)
-        state = wait_for_playback(mc, timeout=PLAYBACK_START_TIMEOUT)
+        state = wait_for_playback(mc, timeout=PLAYBACK_START_TIMEOUT, stop=stop)
+        if _aborted_during_startup("playback"):
+            return 0
         if state not in ("PLAYING", "BUFFERING"):
             log.error("receiver did not start playback (state=%s)", state)
             emit({

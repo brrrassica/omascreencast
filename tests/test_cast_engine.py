@@ -17,6 +17,7 @@ import importlib.util
 import io
 import json
 import logging
+import signal
 import sys
 import tempfile
 import threading
@@ -239,6 +240,12 @@ class HlsBufferBlockingTest(unittest.TestCase):
         buf.set_init(b"INIT")
         self.assertFalse(buf.wait_ready(0.05))
 
+    def test_wait_ready_aborts_when_stop_is_set(self):
+        _cast, buf = self._buffer()
+        stop = threading.Event()
+        stop.set()
+        self.assertFalse(buf.wait_ready(5.0, stop=stop))
+
     def test_wait_ready_wakes_on_parts(self):
         _cast, buf = self._buffer()
         buf.set_init(b"INIT")
@@ -320,6 +327,34 @@ class ReceiverDropListenerTest(unittest.TestCase):
         listener = self.cast._ReceiverDropListener(drops.append)
         listener.load_media_failed(None, None)
         self.assertEqual(drops, ["receiver load failed"])
+
+    class _ConnStatus:
+        def __init__(self, status):
+            self.status = status
+
+    def test_connection_loss_after_playing_reports_one_drop(self):
+        drops = []
+        listener = self.cast._ReceiverDropListener(drops.append)
+        listener.new_media_status(self._Status("PLAYING"))
+        listener.new_connection_status(self._ConnStatus("DISCONNECTED"))
+        listener.new_connection_status(self._ConnStatus("DISCONNECTED"))
+        self.assertEqual(drops, ["receiver connection lost"])
+
+    def test_connection_loss_before_playing_is_not_a_drop(self):
+        # A transient reconnect during startup must not be mistaken for a
+        # drop; a failure that early surfaces as a playback-start timeout.
+        drops = []
+        listener = self.cast._ReceiverDropListener(drops.append)
+        listener.new_connection_status(self._ConnStatus("DISCONNECTED"))
+        self.assertEqual(drops, [])
+
+    def test_connected_status_is_not_a_drop(self):
+        drops = []
+        listener = self.cast._ReceiverDropListener(drops.append)
+        listener.new_media_status(self._Status("PLAYING"))
+        listener.new_connection_status(self._ConnStatus("CONNECTED"))
+        listener.new_connection_status(self._ConnStatus("CONNECTING"))
+        self.assertEqual(drops, [])
 
 
 class ForceTakeoverTest(unittest.TestCase):
@@ -407,6 +442,15 @@ class WaitForPlaybackTest(unittest.TestCase):
         mc = self._FakeMC([self._Status("IDLE")])
         self.assertEqual(
             self.cast.wait_for_playback(mc, timeout=0.05, poll=0.01), "IDLE"
+        )
+
+    def test_stop_aborts_the_wait_immediately(self):
+        mc = self._FakeMC([self._Status("IDLE")])
+        stop = threading.Event()
+        stop.set()
+        self.assertEqual(
+            self.cast.wait_for_playback(mc, timeout=5, poll=0.01, stop=stop),
+            "IDLE",
         )
 
 
@@ -957,7 +1001,8 @@ class StreamTerminalPhaseTest(unittest.TestCase):
     def setUp(self):
         self.cast = _load()
 
-    def _run(self, *, ready=True, playback="PLAYING", select_cast="default", cap_exit=False):
+    def _run(self, *, ready=True, playback="PLAYING", select_cast="default",
+             cap_exit=False, stop_on_signal=False, state=None):
         emitted = []
         server = mock.Mock()
         cap = mock.Mock()
@@ -974,13 +1019,21 @@ class StreamTerminalPhaseTest(unittest.TestCase):
         )
         buf = mock.Mock()
         buf.wait_ready.return_value = ready
+
+        def _record_signal(sig, fn):
+            if stop_on_signal and sig == signal.SIGTERM:
+                # Simulate a stop arriving right at handler-install time: the
+                # engine must abort the startup into its finally path.
+                fn(sig, None)
+
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(self.cast, "setup_logging",
                                                   return_value=mock.Mock()))
             pychromecast = mock.Mock()
             pychromecast.get_chromecasts.return_value = ([], None)
             stack.enter_context(mock.patch.dict(sys.modules, {"pychromecast": pychromecast}))
-            stack.enter_context(mock.patch.object(self.cast.signal, "signal"))
+            stack.enter_context(mock.patch.object(self.cast.signal, "signal",
+                                                  side_effect=_record_signal))
             stack.enter_context(mock.patch.object(self.cast.session_state, "update_active"))
             stack.enter_context(mock.patch.object(self.cast.session_state, "device_info",
                                                   return_value={"host": "192.168.0.10"}))
@@ -1015,6 +1068,8 @@ class StreamTerminalPhaseTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(self.cast.time, "sleep"))
             stack.enter_context(mock.patch.object(self.cast, "emit", side_effect=emitted.append))
             code = self.cast.cmd_stream(args)
+        if state is not None:
+            state.update(cap=cap, ff=ff, server=server, receiver=receiver, buf=buf)
         return code, mark_stopped, emitted
 
     def _assert_error_exit(self, code, mark_stopped, emitted):
@@ -1034,6 +1089,25 @@ class StreamTerminalPhaseTest(unittest.TestCase):
 
     def test_pipeline_exit_returns_error_terminal_phase(self):
         self._assert_error_exit(*self._run(cap_exit=True))
+
+    def test_stop_during_startup_aborts_into_the_finally(self):
+        # session.py SIGKILLs 6 s in; a stop arriving during the (tens of
+        # seconds) startup must unwind via the finally with a "stopped" phase
+        # instead of skipping teardown and freezing the record on "starting".
+        code, mark_stopped, emitted = self._run(stop_on_signal=True)
+        self.assertEqual(code, 0)
+        mark_stopped.assert_called_once_with("stopped")
+        self.assertFalse(any(e.get("phase") == "error" for e in emitted))
+        self.assertFalse(any(e.get("phase") == "idle" for e in emitted))
+
+    def test_connection_listener_is_registered_alongside_media_status(self):
+        # A receiver whose Cast channel dies produces no media-status
+        # callback: the connection-status listener is what notices it.
+        state = {}
+        self._run(cap_exit=True, state=state)
+        receiver = state["receiver"]
+        media_listener = receiver.media_controller.register_status_listener.call_args[0][0]
+        receiver.register_connection_listener.assert_called_once_with(media_listener)
 
     def test_missing_capture_backend_fails_before_binding(self):
         args = argparse.Namespace(
