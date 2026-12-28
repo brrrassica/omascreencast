@@ -630,6 +630,12 @@ impl DaemonState {
     /// pairing session state is mutated, and the session is only completed
     /// after the trusted client has been persisted successfully.
     ///
+    /// A rejected proof — a wrong PIN derives the wrong secret — is reported
+    /// to the panel as a failed `pairing_result` while the session stays in
+    /// the awaiting phase, so the client may retry with a corrected PIN.
+    /// Retryable certificate failures stay silent: the pairing has not
+    /// reached its proof yet.
+    ///
     /// # Errors
     ///
     /// [`HttpError`] when the proof does not verify, the session is not in the
@@ -687,7 +693,23 @@ impl DaemonState {
                         .set_client_certificate(id, der.clone(), now)?;
                 }
             }
-            let paired = shared.pairing.verify_client_secret(id, proof, now)?;
+            let paired = match shared.pairing.verify_client_secret(id, proof, now) {
+                Ok(paired) => paired,
+                Err(PairingError::ChallengeRejected) => {
+                    // The proof does not verify — a wrong PIN derives the
+                    // wrong secret and fails here. The session stays in
+                    // `AwaitingClientSecret` so the client may retry with a
+                    // corrected PIN; only the panel is told, through the
+                    // same failed result every other rejection emits.
+                    self.inner.events.pairing_result(id, false);
+                    return Err(PairingError::ChallengeRejected.into());
+                }
+                // A wrong phase, an expired or unknown session, or a crypto
+                // primitive failure is not a rejected proof: the panel is
+                // told through the state those already report (an expired
+                // session emits its result on the next expiry sweep).
+                Err(error) => return Err(error.into()),
+            };
             let record = TrustedClient::new(
                 &paired.id,
                 &paired.name,
@@ -1109,6 +1131,55 @@ mod tests {
         assert!(sink.results.lock().unwrap().is_empty());
 
         state.accept_client_secret(&id, &proof, Some(&der)).unwrap();
+        assert_eq!(*sink.results.lock().unwrap(), vec![(id, true)]);
+    }
+
+    #[test]
+    fn a_failed_client_proof_tells_the_panel_and_leaves_the_session_retryable() {
+        let sink = Arc::new(RecordingEventSink::default());
+        let (_dir, state) = state_with_sink(sink.clone());
+        let (id, proof, der) = drive_to_awaiting_client_secret(&state);
+
+        // A proof that does not verify — the shape a wrong PIN produces —
+        // must reach the panel: the QML clears the PIN and shows the error
+        // only when the failed `pairing_result` arrives.
+        let wrong = vec![0u8; 32];
+        let error = state
+            .accept_client_secret(&id, &wrong, Some(&der))
+            .unwrap_err();
+        assert!(matches!(error, HttpError::BadRequest(_)));
+        assert_eq!(*sink.results.lock().unwrap(), vec![(id.clone(), false)]);
+        assert_eq!(
+            state.phase_of(&id),
+            Some(PairingPhase::AwaitingClientSecret),
+            "a rejected proof must leave the session retryable"
+        );
+
+        // The corrected proof then completes the pairing, with the success
+        // reported as its own event.
+        state.accept_client_secret(&id, &proof, Some(&der)).unwrap();
+        assert_eq!(
+            *sink.results.lock().unwrap(),
+            vec![(id.clone(), false), (id.clone(), true)]
+        );
+        assert_eq!(state.phase_of(&id), Some(PairingPhase::Complete));
+        assert!(state.is_paired());
+    }
+
+    #[test]
+    fn an_out_of_order_client_proof_does_not_report_a_failed_pairing() {
+        let sink = Arc::new(RecordingEventSink::default());
+        let (_dir, state) = state_with_sink(sink.clone());
+        let (id, proof, der) = drive_to_awaiting_client_secret(&state);
+
+        // A network-retried phase-4 request after the pairing completed
+        // fails on the phase, not the proof: reporting it as a failed
+        // pairing would tell the panel a pairing that succeeded had failed.
+        state.accept_client_secret(&id, &proof, Some(&der)).unwrap();
+        let error = state
+            .accept_client_secret(&id, &proof, Some(&der))
+            .unwrap_err();
+        assert!(matches!(error, HttpError::BadRequest(_)));
         assert_eq!(*sink.results.lock().unwrap(), vec![(id, true)]);
     }
 }
