@@ -1069,6 +1069,10 @@ class Device:
 
     uuid: str = ""
     name: str = ""
+    # The SRV instance name the device was discovered under. The user-facing
+    # `name` comes from the TXT `fn` when present, so only `srv` can be
+    # matched against mDNS removal events.
+    srv: str = ""
     host: str = ""
     port: int = 8009
     model: str = ""
@@ -1093,6 +1097,20 @@ def _clean_name(name: str, service_type: str = SERVICE_TYPE) -> str:
     if name.endswith(suffix):
         name = name[: -len(suffix)]
     return name.strip().rstrip(".")
+
+
+def _mark_devices_offline(found: dict[str, Device], clean: str) -> None:
+    """Mark the device behind an mDNS removal event offline.
+
+    Removal events carry the SRV instance name, while a device's `name` is the
+    TXT `fn` when one exists: when the two differ, matching on `name` alone
+    leaves a dead TV shown as online. Devices store the instance name they
+    were discovered under (`srv`); the plain-name match is kept for records
+    that predate the field.
+    """
+    for dev in found.values():
+        if dev.srv == clean or dev.name == clean:
+            dev.online = False
 
 
 def _first_ipv4(addresses) -> str:
@@ -1439,6 +1457,7 @@ def _watch(args: argparse.Namespace, log: logging.Logger) -> int:
             dev = Device(
                 uuid=uuid,
                 name=props.get("fn") or _clean_name(name),
+                srv=_clean_name(name),
                 host=host,
                 port=info.port or 8009,
                 model=props.get("md", ""),
@@ -1468,9 +1487,7 @@ def _watch(args: argparse.Namespace, log: logging.Logger) -> int:
         def remove_service(self, zc, type_, name):  # noqa: N802
             clean = _clean_name(name)
             with lock:
-                for dev in found.values():
-                    if dev.name == clean:
-                        dev.online = False
+                _mark_devices_offline(found, clean)
             publish()
 
     zc = None
@@ -1856,6 +1873,13 @@ def cmd_remote(args: argparse.Namespace) -> int:
         return 1
     try:
         cast = _cast_from_host(args.host, log)
+        # The socket worker only starts on wait(): without it the action races
+        # a never-connected receiver and fails as unreachable (cmd_stream
+        # waits the same way).
+        try:
+            cast.wait(timeout=10)
+        except TypeError:  # older pychromecast: no timeout argument
+            cast.wait()
         actions[command](cast)
     except Exception as exc:  # noqa: BLE001 - one JSONL error line, no traceback
         log.error("remote %s on %s failed: %s", command, args.host, exc)
@@ -1885,7 +1909,6 @@ def parse_args() -> argparse.Namespace:
     stream.add_argument("--device", default="", help="receiver uuid")
     stream.add_argument("--host", default="", help="receiver IP (alternative to --device)")
     stream.add_argument("--output", default="HEADLESS-1", help="HEADLESS-* output name")
-    stream.add_argument("--res", default="1920x1080@60", help="WxH@Hz (used when creating the output, M2)")
     stream.add_argument("--codec", default="auto", choices=("auto", "hevc", "h264", "vp9", "av1"))
     stream.add_argument("--fps", type=int, default=30)
     stream.add_argument("--bitrate", default="6M", help="encoder bitrate, e.g. 6M")
@@ -1908,7 +1931,6 @@ def parse_args() -> argparse.Namespace:
                         help="verbose logging + dump segments to ~/.local/state/omascreencast/debug")
 
     stop = sub.add_parser("stop", help="stop the active cast")
-    stop.add_argument("--device", default="", help="receiver uuid (default: active session)")
 
     remote = sub.add_parser(
         "remote", help="cast-session remote: volume and media keys (JSONL)")

@@ -166,6 +166,45 @@ class DeviceShapeTest(unittest.TestCase):
         self.assertEqual(self.cast._first_ipv4(["fe80::1"]), "")
 
 
+class RemovalMatchTest(unittest.TestCase):
+    """mDNS removals carry the SRV instance name, not the TXT fn."""
+
+    def setUp(self):
+        self.cast = _load("cast_engine")
+
+    def test_removal_matches_the_srv_instance_name(self):
+        # fn "Living TV" under instance "Chromecast-abcd...": the name match
+        # alone never fired, so the panel kept showing a dead TV online.
+        dev = self.cast.Device(
+            uuid="abcd", name="Living TV", srv="Chromecast-abcd",
+            host="192.168.1.20", model="Google TV", online=True,
+        )
+        self.cast._mark_devices_offline({"abcd": dev}, "Chromecast-abcd")
+        self.assertFalse(dev.online)
+
+    def test_removal_still_matches_a_plain_name_record(self):
+        dev = self.cast.Device(
+            uuid="abcd", name="Chromecast-abcd", srv="", host="192.168.1.20",
+            online=True,
+        )
+        self.cast._mark_devices_offline({"abcd": dev}, "Chromecast-abcd")
+        self.assertFalse(dev.online)
+
+    def test_removal_leaves_other_devices_online(self):
+        living = self.cast.Device(
+            uuid="abcd", name="Living TV", srv="Chromecast-abcd",
+            host="192.168.1.20", online=True,
+        )
+        office = self.cast.Device(
+            uuid="ef12", name="Office TV", srv="Chromecast-ef12",
+            host="192.168.1.21", online=True,
+        )
+        self.cast._mark_devices_offline(
+            {"abcd": living, "ef12": office}, "Chromecast-ef12")
+        self.assertTrue(living.online)
+        self.assertFalse(office.online)
+
+
 class DiscoverOnceTest(unittest.TestCase):
     def setUp(self):
         self.cast = _load("cast_engine")

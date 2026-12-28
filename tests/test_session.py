@@ -485,13 +485,15 @@ class StreamCommandTest(_TempPaths):
     def test_device_command(self):
         cmd = self.session.stream_command(
             "HEADLESS-1", device="uuid-1", host="192.168.1.5",
-            res="1920x1080@60", fps=30, bitrate="6M", port=7236,
+            fps=30, bitrate="6M", port=7236,
         )
         self.assertIn("stream", cmd)
         self.assertIn("--output", cmd)
         self.assertEqual(cmd[cmd.index("--output") + 1], "HEADLESS-1")
         self.assertEqual(cmd[cmd.index("--device") + 1], "uuid-1")
         self.assertEqual(cmd[cmd.index("--host") + 1], "192.168.1.5")
+        # The engine never read --res; create validates and records the mode.
+        self.assertNotIn("--res", cmd)
 
     def test_manual_host_command_has_no_device(self):
         cmd = self.session.stream_command("HEADLESS-1", host="10.0.0.9")

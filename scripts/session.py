@@ -500,17 +500,19 @@ def stream_command(
     *,
     device: str = "",
     host: str = "",
-    res: str = DEFAULT_RES,
     fps: int = DEFAULT_FPS,
     bitrate: str = DEFAULT_BITRATE,
     port: int = DEFAULT_PORT,
     codec: str = DEFAULT_CODEC,
 ) -> list[str]:
-    """Build the ``cast_engine.py stream`` argv for the session output."""
+    """Build the ``cast_engine.py stream`` argv for the session output.
+
+    The engine never read ``--res`` (output creation lives here), so the
+    mode is only validated by create and recorded in the session state.
+    """
     command = [
         sys.executable, str(CAST_ENGINE), "stream",
         "--output", name,
-        "--res", res,
         "--fps", str(fps),
         "--bitrate", str(bitrate),
         "--port", str(port),
@@ -1183,7 +1185,6 @@ def _create(args: argparse.Namespace) -> int:
             created_name,
             device=args.device,
             host=device_host,
-            res=mode,
             fps=args.fps,
             bitrate=args.bitrate,
             port=args.port,

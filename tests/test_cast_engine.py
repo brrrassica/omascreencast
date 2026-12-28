@@ -825,12 +825,19 @@ class CastRemoteCommandTest(unittest.TestCase):
     def test_volume_up_goes_through_the_receiver(self):
         emitted = []
         fake = mock.MagicMock()
+        calls = []
+        fake.wait.side_effect = lambda *a, **k: calls.append("wait")
+        fake.volume_up.side_effect = lambda: calls.append("volume_up")
         with mock.patch.object(self.cast, "emit", side_effect=emitted.append), \
                 mock.patch.object(self.cast, "_cast_from_host", return_value=fake):
             code = self.cast.cmd_remote(
                 argparse.Namespace(host="192.168.0.10", action="volume-up"))
         self.assertEqual(code, 0)
         fake.volume_up.assert_called_once()
+        # The socket worker only starts on wait(): it must run before the
+        # action, or the command races a never-connected receiver.
+        self.assertEqual(calls, ["wait", "volume_up"])
+        fake.wait.assert_called_once_with(timeout=10)
         self.assertEqual(emitted[0]["type"], "cast_remote")
         self.assertTrue(emitted[0]["ok"])
 
