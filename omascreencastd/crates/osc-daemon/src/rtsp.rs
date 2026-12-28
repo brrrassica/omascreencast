@@ -59,6 +59,9 @@ use crate::session::SessionManager;
 /// How long a read may block before the connection re-checks shutdown.
 pub const IO_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// How soon after one IDR restart another may be requested.
+const IDR_RESTART_MIN_INTERVAL: Duration = Duration::from_secs(2);
+
 /// How long a dropped client's output is kept before it is reaped (M6-T3).
 ///
 /// Long enough for Moonlight to reconnect after a network blip, short enough
@@ -585,6 +588,30 @@ fn control_loop(
     }
 }
 
+/// The ENet disconnect path: mark the session for the reconnect window and
+/// release the media pin.
+///
+/// The client may be reconnecting: keep the output for the grace window
+/// instead of tearing the session down immediately.
+///
+/// The pin is released with the mark. With the `keep` drop policy a pinned
+/// client IP would survive a client IP change (DHCP renewal, Wi-Fi to
+/// Ethernet), and the reconnecting client's `SETUP` would then be rejected
+/// and its pings ignored — a black stream no path ever recovers from. The
+/// tradeoff is that during the reconnect window another host may pin the
+/// media, but no media is flowing there and the window is exactly the one
+/// an ENet disconnect already opens — consistent with this module's LAN
+/// threat model, where authorisation happens at pairing time.
+fn handle_control_disconnect(sessions: &SessionManager, connection: &Mutex<Connection>) {
+    if sessions.is_streaming() {
+        sessions.mark_disconnected(Instant::now());
+        let mut state = connection.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pinned_session = None;
+        state.client_ip = None;
+        state.reset();
+    }
+}
+
 fn handle_control_event(
     event: Event<'_, UdpSocket>,
     sessions: &SessionManager,
@@ -603,15 +630,7 @@ fn handle_control_event(
         }
         Event::Disconnect { data, .. } => {
             tracing::info!(data, "control channel disconnected");
-            // The client may be reconnecting: keep the output for the grace
-            // window instead of tearing the session down immediately.
-            if sessions.is_streaming() {
-                sessions.mark_disconnected(Instant::now());
-                connection
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .reset();
-            }
+            handle_control_disconnect(sessions, connection);
         }
         Event::Receive { packet, .. } => {
             // A datagram on the control channel proves the client is there,
@@ -655,7 +674,14 @@ fn handle_control_message(
         ControlKind::Ping => tracing::debug!("control ping"),
         ControlKind::LossStats => {}
         ControlKind::RequestIdr => {
-            tracing::debug!("client requested an IDR; encoder hand-off is pending");
+            tracing::debug!("client requested an IDR");
+            // The client lost frames and cannot recover from them without a
+            // new keyframe: restart the capture run (rate-limited) so it
+            // receives a fresh IDR.
+            connection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .restart_capture();
         }
         ControlKind::Termination => {
             tracing::info!("control channel asked to end the session");
@@ -700,6 +726,8 @@ struct Connection {
     audio_packet_ms: u64,
     /// Whether the client asked for AES-CBC encrypted audio in ANNOUNCE.
     audio_encryption: bool,
+    /// When the capture run was last restarted for an `RequestIdr`.
+    last_idr_restart: Option<Instant>,
     stop_capture: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
 }
@@ -723,6 +751,7 @@ impl Connection {
             video_codec: gs_encode::Codec::H264,
             audio_packet_ms: DEFAULT_AUDIO_FRAME_MS,
             audio_encryption: false,
+            last_idr_restart: None,
             stop_capture: Arc::new(AtomicBool::new(false)),
             capture_thread: None,
         }
@@ -742,6 +771,8 @@ impl Connection {
         self.video_codec = gs_encode::Codec::H264;
         self.audio_packet_ms = DEFAULT_AUDIO_FRAME_MS;
         self.audio_encryption = false;
+        // A fresh session may ask for an IDR restart at once.
+        self.last_idr_restart = None;
     }
 
     fn stop_capture(&mut self) {
@@ -785,6 +816,63 @@ impl Connection {
             self.stop_capture();
             self.client_video_addr = None;
             self.client_audio_addr = None;
+        }
+    }
+
+    /// Restart the capture run so the client receives a fresh IDR.
+    ///
+    /// `RequestIdr` is the client's only loss-recovery request, and this
+    /// encoder cannot honour it in-stream (`request_keyframe` is unsupported
+    /// on the `ffmpeg` child) — so with no FEC parity, one lost RTP packet
+    /// froze the client until the GOP boundary. The restart reuses the
+    /// reconnect machinery — stop the pipeline, respawn it on the sockets
+    /// the client already set up — without cancelling the session or
+    /// clearing session state, and the fresh keyframe reaches the client
+    /// through the reconnect-tolerant behaviour it already shows.
+    ///
+    /// Rate-limited to one restart every [`IDR_RESTART_MIN_INTERVAL`], so a
+    /// burst of requests cannot churn the pipeline. Full FEC parity
+    /// generation is the proper fix for single-packet loss and is tracked
+    /// for later.
+    ///
+    /// Runs inside the connection mutex and joins the old run, so it can
+    /// take a moment — the same cost a `TEARDOWN` pays.
+    fn restart_capture(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_idr_restart
+            && now.duration_since(last) < IDR_RESTART_MIN_INTERVAL
+        {
+            tracing::debug!("IDR restart requested inside the rate-limit window; ignoring");
+            return;
+        }
+        self.last_idr_restart = Some(now);
+        if self.capture_thread.is_none() {
+            tracing::debug!("IDR restart requested with no capture run; ignoring");
+            return;
+        }
+        tracing::info!("client requested an IDR; restarting the capture run");
+        // The same path a finished run and a fresh `PLAY` take: join the old
+        // pipeline, clear what its pings learned, and start a fresh one that
+        // re-learns the client address and sends a fresh IDR.
+        self.stop_capture();
+        self.client_video_addr = None;
+        self.client_audio_addr = None;
+        let Some(active) = self.sessions.active() else {
+            return;
+        };
+        match start_pipeline(self, &active, spawn_capture) {
+            Ok(()) => {}
+            Err(StartError::NoVideoSocket) => {
+                tracing::warn!("IDR restart found no video socket");
+            }
+            Err(StartError::Spawn(error)) => {
+                tracing::warn!(%error, "IDR restart could not respawn the capture");
+                self.hub.emit(&IpcEvent::session_phase(
+                    &active.output,
+                    phase::ERROR,
+                    Some(format!("capture could not restart: {error}")),
+                ));
+            }
         }
     }
 }
@@ -1291,6 +1379,114 @@ fn play(connection: &mut Connection, wrap: impl Fn(Response) -> Response) -> Res
     play_with(connection, wrap, spawn_capture)
 }
 
+/// Why a capture pipeline could not be started.
+enum StartError {
+    /// `SETUP` never bound the video socket, so there is nothing to stream.
+    NoVideoSocket,
+    /// The capture thread could not be spawned.
+    Spawn(io::Error),
+}
+
+/// Start the capture pipeline for `active` when no run occupies the slot.
+///
+/// Shared by `PLAY` and the IDR restart, so a restart is literally the same
+/// machinery a fresh play uses: the ping readers, the pipeline, and the
+/// `CASTING` phase event.
+///
+/// # Errors
+///
+/// [`StartError`] when the video socket is missing or the capture thread
+/// cannot be spawned; the caller decides what the client and the panel see.
+fn start_pipeline(
+    connection: &mut Connection,
+    active: &crate::session::ActiveSession,
+    spawn: CaptureSpawner,
+) -> Result<(), StartError> {
+    // A reconnecting client clears the window as soon as it plays again.
+    connection.sessions.clear_disconnected();
+    let Some(video) = connection.video_socket.as_ref().map(Arc::clone) else {
+        return Err(StartError::NoVideoSocket);
+    };
+    let stop = Arc::clone(&connection.stop_capture);
+    let hub = Arc::new(connection.hub.clone());
+    let output = active.output.clone();
+    let session_start = monotonic_now();
+    // The client's RTP port is where its pings come from, not what the
+    // `Transport` header claims, so the socket is drained for them while
+    // the stream runs.
+    let video_client: ClientAddr = Arc::new(Mutex::new(connection.client_video_addr));
+    if let Err(error) = spawn_ping_reader(
+        Arc::clone(&video),
+        Arc::clone(&video_client),
+        Arc::clone(&stop),
+        connection.client_ip,
+    ) {
+        tracing::warn!(%error, "video ping reader could not be spawned");
+    }
+    let pipeline = Pipeline {
+        hub: Arc::clone(&hub),
+        output: output.clone(),
+        width: u32::from(active.mode.width),
+        height: u32::from(active.mode.height),
+        fps: u32::from(active.mode.fps),
+        bitrate_kbps: active.mode.bitrate_kbps(),
+        video,
+        client: video_client,
+        stop: Arc::clone(&stop),
+        mtu: connection.video_mtu,
+        codec: connection.video_codec,
+        session_start,
+    };
+    let thread = spawn(pipeline).map_err(StartError::Spawn)?;
+    connection.capture_thread = Some(thread);
+    if let Some(socket) = connection.audio_socket.as_ref().map(Arc::clone) {
+        let audio_client: ClientAddr = Arc::new(Mutex::new(connection.client_audio_addr));
+        if let Err(error) = spawn_ping_reader(
+            Arc::clone(&socket),
+            Arc::clone(&audio_client),
+            Arc::clone(&connection.stop_capture),
+            connection.client_ip,
+        ) {
+            tracing::warn!(%error, "audio ping reader could not be spawned");
+        }
+        // The client decrypts audio with the key it sent on
+        // `/launch`, not with a separate audio key. Without both
+        // halves the packets would be undecryptable, so fall back
+        // to plaintext and say so rather than send garbage.
+        let encryption = if connection.audio_encryption {
+            match (active.rikey.as_ref(), active.rikeyid) {
+                (Some(key), Some(key_id)) => Some(AudioEncryption::new(key.as_bytes(), key_id)),
+                _ => {
+                    tracing::warn!("client asked for encrypted audio without a launch key");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let audio = AudioPipeline {
+            hub: Arc::clone(&hub),
+            output: output.clone(),
+            socket,
+            client: audio_client,
+            stop: Arc::clone(&connection.stop_capture),
+            session_start,
+            packet_ms: connection.audio_packet_ms,
+            encryption,
+        };
+        match spawn_audio(audio) {
+            Ok(thread) => connection.audio_thread = Some(thread),
+            Err(error) => tracing::warn!(%error, "audio thread could not be spawned"),
+        }
+    }
+    hub.emit(&IpcEvent::session_phase(
+        &output,
+        phase::CASTING,
+        Some(String::from("PLAY")),
+    ));
+    Ok(())
+}
+
 fn play_with(
     connection: &mut Connection,
     wrap: impl Fn(Response) -> Response,
@@ -1304,101 +1500,17 @@ fn play_with(
     // with nothing behind it.
     connection.reap_finished_capture();
     if connection.capture_thread.is_none() {
-        // A reconnecting client clears the window as soon as it plays again.
-        connection.sessions.clear_disconnected();
-        let Some(video) = connection.video_socket.as_ref().map(Arc::clone) else {
-            return wrap(Response::new(500, "Internal Server Error"));
-        };
-        let stop = Arc::clone(&connection.stop_capture);
-        let hub = Arc::new(connection.hub.clone());
-        let output = active.output.clone();
-        let session_start = monotonic_now();
-        // The client's RTP port is where its pings come from, not what the
-        // `Transport` header claims, so the socket is drained for them while
-        // the stream runs.
-        let video_client: ClientAddr = Arc::new(Mutex::new(connection.client_video_addr));
-        if let Err(error) = spawn_ping_reader(
-            Arc::clone(&video),
-            Arc::clone(&video_client),
-            Arc::clone(&stop),
-            connection.client_ip,
-        ) {
-            tracing::warn!(%error, "video ping reader could not be spawned");
-        }
-        let pipeline = Pipeline {
-            hub: Arc::clone(&hub),
-            output: output.clone(),
-            width: u32::from(active.mode.width),
-            height: u32::from(active.mode.height),
-            fps: u32::from(active.mode.fps),
-            bitrate_kbps: active.mode.bitrate_kbps(),
-            video,
-            client: video_client,
-            stop: Arc::clone(&stop),
-            mtu: connection.video_mtu,
-            codec: connection.video_codec,
-            session_start,
-        };
-        match spawn(pipeline) {
-            Ok(thread) => {
-                connection.capture_thread = Some(thread);
-                if let Some(socket) = connection.audio_socket.as_ref().map(Arc::clone) {
-                    let audio_client: ClientAddr =
-                        Arc::new(Mutex::new(connection.client_audio_addr));
-                    if let Err(error) = spawn_ping_reader(
-                        Arc::clone(&socket),
-                        Arc::clone(&audio_client),
-                        Arc::clone(&connection.stop_capture),
-                        connection.client_ip,
-                    ) {
-                        tracing::warn!(%error, "audio ping reader could not be spawned");
-                    }
-                    // The client decrypts audio with the key it sent on
-                    // `/launch`, not with a separate audio key. Without both
-                    // halves the packets would be undecryptable, so fall back
-                    // to plaintext and say so rather than send garbage.
-                    let encryption = if connection.audio_encryption {
-                        match (active.rikey.as_ref(), active.rikeyid) {
-                            (Some(key), Some(key_id)) => {
-                                Some(AudioEncryption::new(key.as_bytes(), key_id))
-                            }
-                            _ => {
-                                tracing::warn!(
-                                    "client asked for encrypted audio without a launch key"
-                                );
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let audio = AudioPipeline {
-                        hub: Arc::clone(&hub),
-                        output: output.clone(),
-                        socket,
-                        client: audio_client,
-                        stop: Arc::clone(&connection.stop_capture),
-                        session_start,
-                        packet_ms: connection.audio_packet_ms,
-                        encryption,
-                    };
-                    match spawn_audio(audio) {
-                        Ok(thread) => connection.audio_thread = Some(thread),
-                        Err(error) => tracing::warn!(%error, "audio thread could not be spawned"),
-                    }
-                }
-                hub.emit(&IpcEvent::session_phase(
-                    &output,
-                    phase::CASTING,
-                    Some(String::from("PLAY")),
-                ));
+        match start_pipeline(connection, &active, spawn) {
+            Ok(()) => {}
+            Err(StartError::NoVideoSocket) => {
+                return wrap(Response::new(500, "Internal Server Error"));
             }
-            Err(error) => {
+            Err(StartError::Spawn(error)) => {
                 // #96: never tell the client playback started when there is no
                 // capture loop. The panel gets a terminal error event instead.
                 tracing::warn!(%error, "capture thread could not be spawned");
-                hub.emit(&IpcEvent::session_phase(
-                    &output,
+                connection.hub.emit(&IpcEvent::session_phase(
+                    &active.output,
                     phase::ERROR,
                     Some(format!("capture thread could not be spawned: {error}")),
                 ));
@@ -2985,6 +3097,120 @@ mod tests {
             now,
             true,
         ));
+    }
+
+    #[test]
+    fn an_idr_restart_respawns_a_live_capture_run_without_touching_the_session() {
+        let (sessions, mut connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
+        setup
+            .headers
+            .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5000-5001");
+        assert_eq!(handle_request(&mut connection, &setup).status, 200);
+        assert_eq!(
+            play_with(&mut connection, |response| response, spawn_parked_run).status,
+            200
+        );
+        let run_before_restart = Arc::clone(&connection.stop_capture);
+        // The client asks for an IDR: the run is replaced, the session is
+        // untouched.
+        connection.restart_capture();
+        assert!(
+            !connection.capture_thread.as_ref().unwrap().is_finished(),
+            "a fresh run must be streaming the new IDR"
+        );
+        assert!(
+            !Arc::ptr_eq(&connection.stop_capture, &run_before_restart),
+            "the old run must have been stopped, not left sharing the flag"
+        );
+        assert!(sessions.is_streaming());
+        assert!(sessions.has_played());
+        // Join the fresh run so the test leaves no thread behind.
+        connection.reset();
+    }
+
+    #[test]
+    fn an_idr_restart_is_rate_limited() {
+        let (sessions, mut connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
+        setup
+            .headers
+            .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5000-5001");
+        assert_eq!(handle_request(&mut connection, &setup).status, 200);
+        assert_eq!(
+            play_with(&mut connection, |response| response, spawn_parked_run).status,
+            200
+        );
+        connection.restart_capture();
+        let run_after_first_restart = Arc::clone(&connection.stop_capture);
+        // A second request inside the window must not churn the pipeline.
+        connection.restart_capture();
+        assert!(Arc::ptr_eq(
+            &connection.stop_capture,
+            &run_after_first_restart
+        ));
+        // Join the run so the test leaves no thread behind.
+        connection.reset();
+    }
+
+    #[test]
+    fn an_idr_restart_without_a_capture_run_is_a_no_op() {
+        let (sessions, mut connection) = connection();
+        sessions.launch(&params()).unwrap();
+        connection.restart_capture();
+        assert!(connection.capture_thread.is_none());
+        assert!(sessions.is_streaming());
+    }
+
+    #[test]
+    fn a_disconnect_releases_the_pin_so_a_new_ip_can_reattach() {
+        let (sessions, connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        let request =
+            b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
+        serve_stream(
+            &mut MemoryStream::new(request),
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
+            Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
+        );
+        assert_eq!(
+            shared.lock().unwrap().client_ip,
+            Some(Ipv4Addr::new(192, 168, 1, 40))
+        );
+
+        // The ENet disconnect path marks the session for the reconnect
+        // window and releases the pin.
+        handle_control_disconnect(&sessions, &shared);
+        assert!(sessions.is_disconnected());
+        assert_eq!(
+            shared.lock().unwrap().client_ip,
+            None,
+            "a dropped session must not keep the dropped client's pin"
+        );
+
+        // The client reconnects from a changed IP (DHCP, Wi-Fi to
+        // Ethernet): its SETUP must be adopted, not rejected against the
+        // stale pin.
+        serve_stream(
+            &mut MemoryStream::new(request),
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001))),
+            Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
+        );
+        let state = shared.lock().unwrap();
+        assert_eq!(state.client_ip, Some(Ipv4Addr::new(10, 9, 9, 9)));
+        assert_eq!(
+            state.client_video_addr,
+            Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 5000)))
+        );
     }
 
     #[test]
