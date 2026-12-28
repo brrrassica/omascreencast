@@ -100,10 +100,12 @@ const ENCODER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the encode watchdog re-examines the encoder.
 const WATCHDOG_POLL: Duration = Duration::from_millis(250);
 
-/// How long the encode watchdog waits for the encoder child to start before
-/// standing down. `encoder.start` spawns `ffmpeg` in milliseconds; the wait
-/// exists only so a run whose encoder failed to start does not keep the
-/// watchdog thread parked.
+/// How long the encode watchdog waits for the encoder child before logging
+/// that the start is running late. `encoder.start` spawns `ffmpeg` in
+/// milliseconds, so a wait this long is a slow spawn under load, not a sign
+/// the child will never come: the watchdog keeps waiting until the child
+/// appears, the start fails, or the run stops, because standing down here
+/// would leave the rest of the run unwatched.
 const WATCHDOG_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long an encoder may produce no access unit while the capture side is
@@ -1215,6 +1217,10 @@ struct WatchdogState {
     /// The encoder child's pid while it runs; `None` before the encoder
     /// started and after it was reaped, which is the watchdog's stop signal.
     child_pid: Option<u32>,
+    /// Whether the encoder's start attempt failed before any child existed,
+    /// so the wait-for-start phase knows a still-missing pid will never
+    /// appear and can stop waiting.
+    start_failed: bool,
 }
 
 impl EncodeWatchdog {
@@ -1227,6 +1233,7 @@ impl EncodeWatchdog {
                 last_access_unit: None,
                 input_closed: false,
                 child_pid: None,
+                start_failed: false,
             }),
         })
     }
@@ -1262,9 +1269,10 @@ impl EncodeWatchdog {
         self.lock().child_pid = None;
     }
 
-    /// The child pid, for the wait-for-start phase.
-    fn child_pid(&self) -> Option<u32> {
-        self.lock().child_pid
+    /// Record that the encoder's start attempt failed, so no child will ever
+    /// appear: the wait-for-start phase ends instead of waiting forever.
+    fn note_start_failed(&self) {
+        self.lock().start_failed = true;
     }
 
     /// A consistent read of the state the watchdog decides on.
@@ -1325,47 +1333,74 @@ fn spawn_encoder_watchdog(
 /// Killing the child closes its stdout, which ends the output reader and
 /// unblocks the encode thread; its blocked `write_frame` fails with `EPIPE`
 /// and the run ends through the ordinary encoder-error path. The watchdog
-/// exits on its own once the child is reaped (its pid slot clears) or the
-/// run's stop flag flips, so the capture thread's join is bounded by the
-/// poll interval.
+/// exits on its own once the child is reaped (its pid slot clears), the
+/// start attempt fails before any child exists, or the run's stop flag
+/// flips, so the capture thread's join is bounded by the poll interval.
 fn encoder_watchdog_loop(watchdog: Arc<EncodeWatchdog>, stop: Arc<AtomicBool>) {
     // The encoder starts a moment after the capture thread; wait for its
-    // pid before watching, and stand down if it never started.
-    let deadline = Instant::now() + WATCHDOG_START_TIMEOUT;
-    while watchdog.child_pid().is_none() {
-        if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
-            return;
+    // pid before watching.
+    if wait_for_encoder_start(&watchdog, &stop, Instant::now() + WATCHDOG_START_TIMEOUT) {
+        while !stop.load(Ordering::SeqCst) {
+            thread::sleep(WATCHDOG_POLL);
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let state = watchdog.snapshot();
+            let Some(pid) = state.child_pid else {
+                return;
+            };
+            if encoder_stalled(
+                state.started,
+                state.last_captured,
+                state.last_access_unit,
+                Instant::now(),
+                state.input_closed,
+            ) {
+                tracing::warn!(
+                    pid,
+                    "encoder produced no access unit while capture kept producing; \
+                     killing the wedged encoder"
+                );
+                // The pid is a real child pid, so the conversions cannot fail in
+                // practice; a failure here simply skips the kill.
+                if let Some(raw) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+                    let _ = rustix::process::kill_process(raw, Signal::KILL);
+                }
+                return;
+            }
         }
-        thread::sleep(WATCHDOG_POLL);
     }
-    while !stop.load(Ordering::SeqCst) {
-        thread::sleep(WATCHDOG_POLL);
+}
+
+/// Wait for the encoder child to appear, and report whether it did.
+///
+/// A start that outlasts `deadline` is slow — a spawn under load — not
+/// absent: past the deadline the wait only logs and goes on, because
+/// standing down here would leave the rest of the run unwatched, invisible
+/// to the very wedge protection the watchdog exists for. The wait ends
+/// when the child appears (the caller starts watching), the start attempt
+/// fails before any child exists, or the run's stop flag flips.
+fn wait_for_encoder_start(watchdog: &EncodeWatchdog, stop: &AtomicBool, deadline: Instant) -> bool {
+    let mut reported_late = false;
+    loop {
         if stop.load(Ordering::SeqCst) {
-            return;
+            return false;
         }
         let state = watchdog.snapshot();
-        let Some(pid) = state.child_pid else {
-            return;
-        };
-        if encoder_stalled(
-            state.started,
-            state.last_captured,
-            state.last_access_unit,
-            Instant::now(),
-            state.input_closed,
-        ) {
-            tracing::warn!(
-                pid,
-                "encoder produced no access unit while capture kept producing; \
-                 killing the wedged encoder"
-            );
-            // The pid is a real child pid, so the conversions cannot fail in
-            // practice; a failure here simply skips the kill.
-            if let Some(raw) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
-                let _ = rustix::process::kill_process(raw, Signal::KILL);
-            }
-            return;
+        if state.child_pid.is_some() {
+            return true;
         }
+        if state.start_failed {
+            return false;
+        }
+        if !reported_late && Instant::now() >= deadline {
+            reported_late = true;
+            tracing::debug!(
+                "encoder start has not produced a child within the expected \
+                 window; the watchdog keeps waiting"
+            );
+        }
+        thread::sleep(WATCHDOG_POLL);
     }
 }
 
@@ -1576,9 +1611,9 @@ fn capture_loop(pipeline: Pipeline) {
     let encoder_thread = thread::Builder::new()
         .name(String::from("osc-encode"))
         .spawn(move || encode_loop(encoder_pipeline, receiver, recycle_sender, encode_watchdog));
-    // The watchdog joins after the encoder thread: it exits once the encoder
-    // child is reaped (or the stop flag flips), which cannot happen while the
-    // encoder thread is still running.
+    // The watchdog joins after the encoder thread: it exits once the
+    // encoder child is reaped, the start attempt fails, or the stop flag
+    // flips, so this join stays bounded by its poll interval.
     let watchdog_thread = spawn_encoder_watchdog(Arc::clone(&watchdog), Arc::clone(&pipeline.stop));
 
     let mut dropped: u64 = 0;
@@ -1722,6 +1757,10 @@ fn encode_loop(
     };
     let mut encoder = FfmpegChild::new();
     if let Err(error) = encoder.start(&config) {
+        // No child will ever exist for the watchdog to watch; tell it so
+        // its wait-for-start phase ends instead of parking the capture
+        // thread's join on a run that is already over.
+        watchdog.note_start_failed();
         pipeline.hub.emit(&IpcEvent::session_phase(
             &pipeline.output,
             phase::ERROR,
@@ -3097,6 +3136,69 @@ mod tests {
             now,
             true,
         ));
+    }
+
+    #[test]
+    fn a_slow_encoder_start_keeps_the_watchdog_waiting_and_then_watching() {
+        let watchdog = EncodeWatchdog::shared();
+        let stop = Arc::new(AtomicBool::new(false));
+        let watching = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let watchdog = Arc::clone(&watchdog);
+            let stop = Arc::clone(&stop);
+            let watching = Arc::clone(&watching);
+            thread::spawn(move || {
+                if wait_for_encoder_start(&watchdog, &stop, Instant::now()) {
+                    watching.store(true, Ordering::SeqCst);
+                }
+            })
+        };
+        // The start deadline is already in the past and the child has not
+        // appeared: polls later the wait must still be running. Standing
+        // down here once left a slow-starting run unwatched for its whole
+        // life.
+        thread::sleep(2 * WATCHDOG_POLL + Duration::from_millis(100));
+        assert!(
+            !waiter.is_finished(),
+            "a start that misses its deadline must not stand the watchdog down"
+        );
+        // The slow spawn finally produces its child: the wait ends by
+        // handing the run over to the watch phase.
+        watchdog.note_child(4242);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !waiter.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(waiter.is_finished(), "a noted child must end the wait");
+        assert!(
+            watching.load(Ordering::SeqCst),
+            "a child that appears late must still be watched"
+        );
+    }
+
+    #[test]
+    fn a_failed_encoder_start_ends_the_watchdogs_wait_without_a_child() {
+        let watchdog = EncodeWatchdog::shared();
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let watchdog = Arc::clone(&watchdog);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                wait_for_encoder_start(&watchdog, &stop, Instant::now());
+            })
+        };
+        // The start attempt fails before any child exists: a wait that
+        // never ended would park the capture thread's join and wedge the
+        // session slot, so the failed start must end it.
+        watchdog.note_start_failed();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !watcher.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            watcher.is_finished(),
+            "a failed start must end the wait instead of waiting forever"
+        );
     }
 
     #[test]
