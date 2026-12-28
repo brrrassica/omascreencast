@@ -66,9 +66,10 @@ pub const SUBSCRIBER_QUEUE: usize = 64;
 ///
 /// One refused connect is not proof a socket is dead: a live daemon can
 /// briefly refuse while its backlog is full. A stalled-but-live daemon needs
-/// the whole window — about one second — because a backlog overflow surfaces
-/// as the same `ECONNREFUSED` a dead socket does, and deleting the file of a
-/// live daemon would orphan its panel subscribers.
+/// the whole window — ten attempts with the nine 100 ms waits between them,
+/// just under a second — because a backlog overflow surfaces as the same
+/// `ECONNREFUSED` a dead socket does, and deleting the file of a live daemon
+/// would orphan its panel subscribers.
 const STALE_PROBE_ATTEMPTS: usize = 10;
 
 /// How long to wait between those connection attempts.
@@ -545,10 +546,13 @@ mod tests {
         // A backlog overflow on a live daemon surfaces as `ECONNREFUSED`
         // exactly like a dead socket, so the probe must not declare a socket
         // stale inside the window a stalled-but-live daemon can occupy: ten
-        // attempts at 100 ms is a full second of patience.
+        // attempts with the waits between them is nine tenths of a second of
+        // patience.
         const { assert!(STALE_PROBE_ATTEMPTS >= 10) };
-        let window = STALE_PROBE_RETRY * u32::try_from(STALE_PROBE_ATTEMPTS).unwrap_or(0);
-        assert!(window >= Duration::from_secs(1));
+        // The retry waits sit between the attempts, so ten attempts buy nine
+        // waits, not ten.
+        let window = STALE_PROBE_RETRY * u32::try_from(STALE_PROBE_ATTEMPTS - 1).unwrap_or(0);
+        assert!(window >= Duration::from_millis(900));
     }
 
     #[test]
