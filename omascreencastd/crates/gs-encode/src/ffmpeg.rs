@@ -330,6 +330,39 @@ impl FfmpegChild {
         }
     }
 
+    /// Take one completed access unit, waiting at most `timeout`.
+    ///
+    /// The end-of-input drain uses this instead of the blocking
+    /// [`Encoder::next_access_unit`]: a wedged-but-alive child (a VAAPI
+    /// driver stall) never reaches stdout EOF, and an unbounded wait there
+    /// would deadlock every teardown path that joins the encode thread. End
+    /// of stream is not a timeout: the reader signals it by dropping its
+    /// sender, which surfaces here as `Ok(None)` once the queue is drained.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::NotStarted`] before [`Encoder::start`], and
+    /// [`EncodeError::Io`] when reading `ffmpeg`'s output failed or no
+    /// access unit arrived within `timeout`.
+    pub fn next_access_unit_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>, EncodeError> {
+        let receiver = self.access_units.as_ref().ok_or(EncodeError::NotStarted)?;
+        match receiver.recv_timeout(timeout) {
+            Ok(Ok(access_unit)) => Ok(Some(access_unit)),
+            Ok(Err(error)) => Err(EncodeError::Io(error)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(EncodeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "no access unit arrived within the drain timeout",
+                )))
+            }
+            // The reader is gone: the stream is over.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+        }
+    }
+
     /// Join the output reader, if the encoder started one.
     fn join_reader(&mut self) {
         if let Some(reader) = self.reader.take() {
@@ -477,6 +510,53 @@ mod tests {
         let mut encoder = FfmpegChild::new();
         assert!(matches!(
             encoder.write_frame(&[0; 4]),
+            Err(EncodeError::NotStarted)
+        ));
+    }
+
+    #[test]
+    fn the_timeout_drain_returns_what_is_available_then_times_out() {
+        let mut encoder = FfmpegChild::new();
+        let (sender, receiver) = channel();
+        encoder.access_units = Some(receiver);
+        sender.send(Ok(vec![0xAB])).unwrap();
+        assert_eq!(
+            encoder
+                .next_access_unit_timeout(Duration::from_secs(1))
+                .unwrap(),
+            Some(vec![0xAB])
+        );
+        // Nothing more is coming: the bounded wait must end in an error, not
+        // a hang. A wedged-but-alive child never reaches stdout EOF, so this
+        // is the shape the drain sees.
+        let started = Instant::now();
+        let result = encoder.next_access_unit_timeout(Duration::from_millis(50));
+        assert!(matches!(
+            result,
+            Err(EncodeError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_closed_reader_ends_the_timeout_drain_with_none() {
+        let mut encoder = FfmpegChild::new();
+        let (sender, receiver) = channel();
+        encoder.access_units = Some(receiver);
+        drop(sender);
+        assert_eq!(
+            encoder
+                .next_access_unit_timeout(Duration::from_secs(1))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_timeout_drain_before_start_is_an_error() {
+        let mut encoder = FfmpegChild::new();
+        assert!(matches!(
+            encoder.next_access_unit_timeout(Duration::from_secs(1)),
             Err(EncodeError::NotStarted)
         ));
     }

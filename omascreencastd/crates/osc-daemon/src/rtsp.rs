@@ -50,6 +50,7 @@ use gs_stream::{
     timestamp_90k,
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use rustix::process::{Pid, Signal};
 use rusty_enet::{Event, Host, HostSettings};
 
 use crate::ipc::IpcHub;
@@ -66,6 +67,40 @@ pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
 
 /// How long the accept loop sleeps between polls while shutting down.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long the end-of-input drain waits for one access unit before giving
+/// up on the encoder.
+///
+/// After `close_input`, a healthy `ffmpeg` flushes its remaining access
+/// units in well under a second; a wedged-but-alive one (a VAAPI driver
+/// stall) never reaches stdout EOF, and an unbounded wait here would block
+/// the encode-thread join and every teardown path behind it. The timeout is
+/// reported as an encoder failure and `Encoder::stop` reaps the child within
+/// its own bounded grace.
+const ENCODER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often the encode watchdog re-examines the encoder.
+const WATCHDOG_POLL: Duration = Duration::from_millis(250);
+
+/// How long the encode watchdog waits for the encoder child to start before
+/// standing down. `encoder.start` spawns `ffmpeg` in milliseconds; the wait
+/// exists only so a run whose encoder failed to start does not keep the
+/// watchdog thread parked.
+const WATCHDOG_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long an encoder may produce no access unit while the capture side is
+/// still producing frames before the watchdog treats it as wedged and kills
+/// the child. A healthy encoder emits one access unit per frame; a stall
+/// this long means the client sees no video while the panel still says
+/// CASTING, so turning the wedge into an ordinary encoder failure is the
+/// honest report.
+const ENCODER_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the capture side may produce no frame before the watchdog stops
+/// comparing. With nothing coming in — a static screen, or the end-of-input
+/// drain — there is no evidence the encoder is wedged, and killing it would
+/// tear down a session that might just be idle.
+const CAPTURE_QUIET_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where the client receives a media stream.
 ///
@@ -970,6 +1005,189 @@ fn setup(
     wrap(response)
 }
 
+/// Encode progress shared by the capture, encode, and watchdog threads.
+///
+/// The watchdog exists because a wedged-but-alive encoder is invisible to
+/// every control path: the client stops receiving video, the ENet channel is
+/// healthy, and `write_frame` blocks forever on a full stdin pipe, so a live
+/// session freezes with the panel still showing CASTING. The watchdog kills
+/// the child in that case, which turns the wedge into an ordinary encoder
+/// failure with the existing terminal-phase emission — no new states.
+#[derive(Debug)]
+struct EncodeWatchdog {
+    /// Guarded state; capture and encode write it while the watchdog reads.
+    state: Mutex<WatchdogState>,
+}
+
+/// The state [`encoder_stalled`] decides on.
+#[derive(Debug, Clone)]
+struct WatchdogState {
+    /// When the capture run began, anchoring the stall clock for an encoder
+    /// that has never emitted an access unit.
+    started: Instant,
+    /// When capture last produced a frame, sent or dropped.
+    last_captured: Option<Instant>,
+    /// When the encoder last emitted an access unit.
+    last_access_unit: Option<Instant>,
+    /// Whether the input pipe is closed and the run is draining its tail.
+    input_closed: bool,
+    /// The encoder child's pid while it runs; `None` before the encoder
+    /// started and after it was reaped, which is the watchdog's stop signal.
+    child_pid: Option<u32>,
+}
+
+impl EncodeWatchdog {
+    /// A fresh tracker for one capture run.
+    fn shared() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WatchdogState {
+                started: Instant::now(),
+                last_captured: None,
+                last_access_unit: None,
+                input_closed: false,
+                child_pid: None,
+            }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WatchdogState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record that capture produced a frame, whether or not the encoder
+    /// accepted it (a dropped frame is still capture-side progress).
+    fn note_captured(&self, at: Instant) {
+        self.lock().last_captured = Some(at);
+    }
+
+    /// Record that the encoder emitted an access unit.
+    fn note_access_unit(&self, at: Instant) {
+        self.lock().last_access_unit = Some(at);
+    }
+
+    /// Record that the run began draining the encoder's tail.
+    fn note_input_closed(&self) {
+        self.lock().input_closed = true;
+    }
+
+    /// Record the running encoder child, starting the watch.
+    fn note_child(&self, pid: u32) {
+        self.lock().child_pid = Some(pid);
+    }
+
+    /// Record that the encoder child has been reaped; the watchdog exits on
+    /// the next poll.
+    fn clear_child(&self) {
+        self.lock().child_pid = None;
+    }
+
+    /// The child pid, for the wait-for-start phase.
+    fn child_pid(&self) -> Option<u32> {
+        self.lock().child_pid
+    }
+
+    /// A consistent read of the state the watchdog decides on.
+    fn snapshot(&self) -> WatchdogState {
+        self.lock().clone()
+    }
+}
+
+/// Whether the encoder looks wedged and the watchdog should kill the child.
+///
+/// The encoder is wedged when capture is still producing frames but no
+/// access unit has been emitted for [`ENCODER_STALL_TIMEOUT`]: a healthy
+/// encoder emits one per frame, orders of magnitude more often. An encoder
+/// that has never emitted anything is counted from the run start, so a wedge
+/// before the first keyframe is caught too. When capture stopped producing
+/// — a static screen, or the end-of-input drain (`input_closed`, which has
+/// its own receive timeout) — there is no evidence of a wedge, and the
+/// watchdog stands down rather than killing an idle or already-failing run.
+///
+/// A full wedged-`ffmpeg` integration test would need a child that consumes
+/// stdin while refusing to emit; the predicate this decides on is unit
+/// tested instead.
+fn encoder_stalled(
+    started: Instant,
+    last_captured: Option<Instant>,
+    last_access_unit: Option<Instant>,
+    now: Instant,
+    input_closed: bool,
+) -> bool {
+    if input_closed {
+        return false;
+    }
+    let Some(last_captured) = last_captured else {
+        return false;
+    };
+    if now.duration_since(last_captured) > CAPTURE_QUIET_TIMEOUT {
+        return false;
+    }
+    let reference = last_access_unit.unwrap_or(started);
+    now.duration_since(reference) > ENCODER_STALL_TIMEOUT
+}
+
+/// Spawn the encode watchdog for one capture run.
+///
+/// Mirrors the audio thread: spawned with the pipeline, joined by the
+/// capture thread once the encoder thread has been joined.
+fn spawn_encoder_watchdog(
+    watchdog: Arc<EncodeWatchdog>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name(String::from("osc-encode-watch"))
+        .spawn(move || encoder_watchdog_loop(watchdog, stop))
+}
+
+/// Watch the encoder for a wedge and kill the child when one is found.
+///
+/// Killing the child closes its stdout, which ends the output reader and
+/// unblocks the encode thread; its blocked `write_frame` fails with `EPIPE`
+/// and the run ends through the ordinary encoder-error path. The watchdog
+/// exits on its own once the child is reaped (its pid slot clears) or the
+/// run's stop flag flips, so the capture thread's join is bounded by the
+/// poll interval.
+fn encoder_watchdog_loop(watchdog: Arc<EncodeWatchdog>, stop: Arc<AtomicBool>) {
+    // The encoder starts a moment after the capture thread; wait for its
+    // pid before watching, and stand down if it never started.
+    let deadline = Instant::now() + WATCHDOG_START_TIMEOUT;
+    while watchdog.child_pid().is_none() {
+        if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(WATCHDOG_POLL);
+    }
+    while !stop.load(Ordering::SeqCst) {
+        thread::sleep(WATCHDOG_POLL);
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let state = watchdog.snapshot();
+        let Some(pid) = state.child_pid else {
+            return;
+        };
+        if encoder_stalled(
+            state.started,
+            state.last_captured,
+            state.last_access_unit,
+            Instant::now(),
+            state.input_closed,
+        ) {
+            tracing::warn!(
+                pid,
+                "encoder produced no access unit while capture kept producing; \
+                 killing the wedged encoder"
+            );
+            // The pid is a real child pid, so the conversions cannot fail in
+            // practice; a failure here simply skips the kill.
+            if let Some(raw) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+                let _ = rustix::process::kill_process(raw, Signal::KILL);
+            }
+            return;
+        }
+    }
+}
+
 fn spawn_capture(pipeline: Pipeline) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name(String::from("osc-capture"))
@@ -1148,9 +1366,15 @@ fn capture_loop(pipeline: Pipeline) {
     // copying a full frame every 16 ms.
     let (recycle_sender, recycle_receiver) = sync_channel::<Vec<u8>>(FRAME_QUEUE + 1);
     let encoder_pipeline = pipeline.clone();
+    let watchdog = EncodeWatchdog::shared();
+    let encode_watchdog = Arc::clone(&watchdog);
     let encoder_thread = thread::Builder::new()
         .name(String::from("osc-encode"))
-        .spawn(move || encode_loop(encoder_pipeline, receiver, recycle_sender));
+        .spawn(move || encode_loop(encoder_pipeline, receiver, recycle_sender, encode_watchdog));
+    // The watchdog joins after the encoder thread: it exits once the encoder
+    // child is reaped (or the stop flag flips), which cannot happen while the
+    // encoder thread is still running.
+    let watchdog_thread = spawn_encoder_watchdog(Arc::clone(&watchdog), Arc::clone(&pipeline.stop));
 
     let mut dropped: u64 = 0;
     // The compositor stamps every completed copy with the present time of the
@@ -1171,6 +1395,10 @@ fn capture_loop(pipeline: Pipeline) {
         }
         match capture.next_frame() {
             Ok(Some(meta)) => {
+                // Capture-side progress, for the encode watchdog: a frame the
+                // encoder never accepted (dropped) still proves the capture
+                // is alive.
+                watchdog.note_captured(Instant::now());
                 if meta.captured_at <= last_present && stale < 2 * pipeline.fps.max(1) {
                     // Hand the buffer straight back so the next copy reuses it
                     // rather than growing a fresh one, then sleep until the
@@ -1237,6 +1465,11 @@ fn capture_loop(pipeline: Pipeline) {
     if let Ok(thread) = encoder_thread {
         let _ = thread.join();
     }
+    // The watchdog exits once the encoder child is reaped, so this join is
+    // bounded by its poll interval.
+    if let Ok(thread) = watchdog_thread {
+        let _ = thread.join();
+    }
     let _ = capture.stop();
     pipeline.hub.emit(&IpcEvent::session_phase(
         &pipeline.output,
@@ -1246,10 +1479,15 @@ fn capture_loop(pipeline: Pipeline) {
 }
 
 /// Encode frames from `receiver`, packetise them, and pace them onto the wire.
+///
+/// `watchdog` is the shared progress tracker the encode watchdog decides on:
+/// it records the running child and every emitted access unit, and is
+/// cleared when the child is reaped so the watchdog stands down.
 fn encode_loop(
     pipeline: Pipeline,
     receiver: std::sync::mpsc::Receiver<CapturedFrame>,
     recycle: SyncSender<Vec<u8>>,
+    watchdog: Arc<EncodeWatchdog>,
 ) {
     // The video encoder shares the CPU with the audio path; let audio preempt
     // it. The `ffmpeg` child is demoted too, after it starts.
@@ -1288,6 +1526,9 @@ fn encode_loop(
     }
     if let Some(pid) = encoder.pid() {
         crate::priority::demote_process(pid, "video encoder");
+        // The watchdog may now watch the child; it stands down again when
+        // `clear_child` marks the child reaped.
+        watchdog.note_child(pid);
     }
     // Wait briefly for the client's first media ping so the opening IDR
     // (which carries SPS/PPS) is not sent before we know where to send it.
@@ -1357,7 +1598,10 @@ fn encode_loop(
         // and keep feeding it instead.
         loop {
             match encoder.try_next_access_unit() {
-                Ok(Some(nal)) => output.send(&nal),
+                Ok(Some(nal)) => {
+                    watchdog.note_access_unit(Instant::now());
+                    output.send(&nal);
+                }
                 Ok(None) => break,
                 Err(error) => {
                     emit_encoder_error(&pipeline, &error);
@@ -1371,11 +1615,20 @@ fn encode_loop(
         }
     }
     if !failed {
-        // End of input: close stdin so the encoder flushes, then take the tail.
+        // End of input: close stdin so the encoder flushes, then take the
+        // tail. The drain is bounded: a wedged-but-alive encoder never
+        // reaches stdout EOF, and an unbounded `recv` here would block the
+        // capture thread's join and every teardown path behind it (they hold
+        // the shared connection mutex). A timeout is an encoder failure, and
+        // `stop` below reaps the child within its own bounded grace.
+        watchdog.note_input_closed();
         encoder.close_input();
         loop {
-            match encoder.next_access_unit() {
-                Ok(Some(nal)) => output.send(&nal),
+            match encoder.next_access_unit_timeout(ENCODER_DRAIN_TIMEOUT) {
+                Ok(Some(nal)) => {
+                    watchdog.note_access_unit(Instant::now());
+                    output.send(&nal);
+                }
                 Ok(None) => break,
                 Err(error) => {
                     emit_encoder_error(&pipeline, &error);
@@ -1385,6 +1638,8 @@ fn encode_loop(
         }
     }
     let _ = encoder.stop();
+    // The child is reaped; the watchdog exits on its next poll.
+    watchdog.clear_child();
 }
 
 fn emit_encoder_error(pipeline: &Pipeline, error: &gs_encode::EncodeError) {
@@ -2575,6 +2830,63 @@ mod tests {
             state.client_video_addr,
             Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 5000)))
         );
+    }
+
+    #[test]
+    fn the_encode_watchdog_fires_only_for_a_producing_capture_and_a_silent_encoder() {
+        let now = Instant::now();
+        // Capture still producing, encoder silent for longer than the stall
+        // timeout: a wedged encoder the watchdog must kill.
+        assert!(encoder_stalled(
+            now - Duration::from_secs(30),
+            Some(now - Duration::from_millis(100)),
+            Some(now - Duration::from_secs(20)),
+            now,
+            false,
+        ));
+        // An encoder that never emitted its first access unit is stalled too,
+        // counted from the run start.
+        assert!(encoder_stalled(
+            now - Duration::from_secs(30),
+            Some(now - Duration::from_millis(100)),
+            None,
+            now,
+            false,
+        ));
+        // A healthy encoder emits constantly; capture is fresh.
+        assert!(!encoder_stalled(
+            now - Duration::from_secs(30),
+            Some(now - Duration::from_millis(100)),
+            Some(now - Duration::from_millis(200)),
+            now,
+            false,
+        ));
+        // Capture stopped producing (a static screen): no verdict, the
+        // watchdog must not kill an idle run.
+        assert!(!encoder_stalled(
+            now - Duration::from_secs(30),
+            Some(now - Duration::from_secs(15)),
+            Some(now - Duration::from_secs(20)),
+            now,
+            false,
+        ));
+        // Nothing captured at all: the encoder never received input.
+        assert!(!encoder_stalled(
+            now - Duration::from_secs(30),
+            None,
+            None,
+            now,
+            false
+        ));
+        // The end-of-input drain has its own receive timeout, so the
+        // watchdog stands down for it.
+        assert!(!encoder_stalled(
+            now - Duration::from_secs(30),
+            Some(now - Duration::from_millis(100)),
+            Some(now - Duration::from_secs(20)),
+            now,
+            true,
+        ));
     }
 
     #[test]
