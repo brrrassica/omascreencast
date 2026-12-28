@@ -203,6 +203,10 @@ Panel {
   readonly property var gsPairedClients: service ? service.gsPairedClients : []
   readonly property var gsDoctorChecks: service ? service.gsDoctorChecks : []
   readonly property bool gsDoctorOk: service ? service.gsDoctorOk : false
+  // Pairings approved but not yet completed: the row's Approve button waits.
+  readonly property var gsApprovedIds: service ? service.gsApprovedIds : ({})
+  // Last rejected pairing, so the row's typed PIN is cleared on a failure.
+  readonly property var gsPairingFailure: service ? service.gsPairingFailure : null
   readonly property string gsPhase: service ? service.gsPhase : ""
   readonly property string gsSession: service ? service.gsSession : ""
   readonly property string gsDetail: service ? service.gsDetail : ""
@@ -212,6 +216,19 @@ Panel {
   // in a repeater delegate, so its id is scoped there and the focus state is
   // relayed here for the key-catcher's blocked gate and the autofocus guard.
   property string gsPinFocusedId: ""
+  // A rejected pairing clears that row's stored PIN, so a retry (or a new
+  // request that reuses the id) never pre-fills the rejected digits.
+  onGsPairingFailureChanged: {
+    if (!gsPairingFailure) return
+    var id = String(gsPairingFailure.id || "")
+    if (id === "") return
+    var copy = {}
+    for (var key in root.gsPins) {
+      if (Object.prototype.hasOwnProperty.call(root.gsPins, key) && key !== id)
+        copy[key] = root.gsPins[key]
+    }
+    root.gsPins = copy
+  }
   readonly property var overlappingPairs: Model.overlappingDisplays(monitors)
   readonly property string barState: service
     ? service.barState
@@ -1497,6 +1514,11 @@ Panel {
 
               Column {
                 required property var modelData
+                required property int index
+                // Approved but not yet completed: the client still has to
+                // prove the secret, so Approve waits instead of re-firing.
+                readonly property bool approvedForTv:
+                  root.gsApprovedIds[String(modelData.id)] === true
                 width: parent.width
                 spacing: Style.space(4)
 
@@ -1523,16 +1545,26 @@ Panel {
                     foreground: root.foreground
                     font.family: root.fontFamily
                     maximumLength: 4
-                    // The client only waits a few seconds for the challenge
-                    // response, so the field takes focus as soon as a request
-                    // arrives: type the four digits and press Enter.
-                    Component.onCompleted: forceActiveFocus()
+                    // Seed from the stored PIN: a pairing_list refresh
+                    // recreates every row, and the typed digits must survive.
+                    text: root.gsPins[modelData.id] || ""
                     onActiveFocusChanged: {
                       // Relay the focus state to the panel: ids inside a
                       // repeater delegate are not visible to the key-catcher.
                       if (activeFocus) root.gsPinFocusedId = String(modelData.id)
                       else if (root.gsPinFocusedId === String(modelData.id))
                         root.gsPinFocusedId = ""
+                    }
+                    Component.onCompleted: {
+                      // Only the first request may take the keyboard, and
+                      // only when no other field owns it: every refresh
+                      // recreates the rows, and an unconditional focus grab
+                      // would steal the caret mid-typing elsewhere.
+                      if (index !== 0) return
+                      if (manualField.activeFocus || pairingCodeField.activeFocus
+                          || nicknameField.activeFocus
+                          || root.gsPinFocusedId !== "") return
+                      forceActiveFocus()
                     }
                     onTextChanged: root.gsPins[modelData.id] = text
                     onAccepted: root.service.gsApprovePairing(
@@ -1541,9 +1573,13 @@ Panel {
 
                   Button {
                     id: approvePairButton
-                    text: Model.tr(root.uiLanguage, "approve")
-                    iconText: "󰄬"
+                    text: approvedForTv
+                      ? Model.tr(root.uiLanguage, "waiting_for_tv")
+                      : Model.tr(root.uiLanguage, "approve")
+                    iconText: approvedForTv ? "" : "󰄬"
                     bordered: true
+                    enabled: !approvedForTv
+                    opacity: enabled ? 1 : 0.45
                     foreground: root.foreground
                     fontFamily: root.fontFamily
                     onClicked: root.service.gsApprovePairing(

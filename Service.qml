@@ -144,6 +144,14 @@ Item {
   property bool gsDaemonConnected: false
   property var gsPairingRequests: []
   property var gsPairedClients: []
+  // Pairings whose approve ack succeeded but whose client has not proved
+  // the secret yet: the request stays on the list with Approve disabled
+  // until it disappears (completed or expired).
+  property var gsApprovedIds: ({})
+  // Last rejected pairing, as { seq, id }: a fresh object per failure so
+  // the panel clears that row's typed PIN even when an id fails twice.
+  property int gsPairingFailures: 0
+  property var gsPairingFailure: null
   property var gsDoctorChecks: []
   property bool gsDoctorOk: false
   property string gsPhase: ""
@@ -356,6 +364,9 @@ Item {
 
   function gsHandleReply(line) {
     var reply = Model.parseDaemonReply(line)
+    // The reply carries no request id: identify an approve by the command
+    // that was in flight when it arrived, before the handle is cleared.
+    var sent = gsControlInFlight
     gsControlInFlight = null
     gsControlBusy = false
     if (reply.kind === "pairing_list") {
@@ -366,6 +377,19 @@ Item {
       gsDoctorChecks = reply.checks
       gsDoctorOk = reply.ok
     } else if (reply.kind === "ack") {
+      // An approved pairing is not finished: the client still has to prove
+      // the secret. Mark the id so the row's Approve button waits instead
+      // of offering a double approval until the request leaves the list.
+      if (reply.ok && sent !== null
+          && String(sent.command || "") === "pairing_approve") {
+        var approved = {}
+        for (var key in gsApprovedIds) {
+          if (Object.prototype.hasOwnProperty.call(gsApprovedIds, key))
+            approved[key] = gsApprovedIds[key]
+        }
+        approved[String(sent.id || "")] = true
+        gsApprovedIds = approved
+      }
       gsNotice = reply.detail
       gsRefreshHost()
     } else if (reply.kind === "error") {
@@ -424,6 +448,21 @@ Item {
         if (String(gsPairingRequests[j].id) !== event.id) kept.push(gsPairingRequests[j])
       }
       gsPairingRequests = kept
+      // The pairing finished, so it is no longer approved-but-pending: drop
+      // the id whether it succeeded or failed.
+      var approved = {}
+      for (var key in gsApprovedIds) {
+        if (Object.prototype.hasOwnProperty.call(gsApprovedIds, key)
+            && key !== String(event.id)) approved[key] = gsApprovedIds[key]
+      }
+      gsApprovedIds = approved
+      // A rejected pairing just made the row vanish with no explanation:
+      // say why, and drop the typed PIN so a retry starts empty.
+      if (event.ok !== true) {
+        gsNotice = Model.tr(uiLanguage, "pairing_failed_pin")
+        gsPairingFailures = gsPairingFailures + 1
+        gsPairingFailure = { seq: gsPairingFailures, id: String(event.id) }
+      }
       gsRefreshHost()
     } else if (event.kind === "session_request") {
       gsSessionRequest = event
@@ -1300,6 +1339,17 @@ Item {
     repeat: true
     running: root.gsActive && !root.gsDaemonConnected
     onTriggered: root.gsConnect()
+  }
+
+  // A pending pairing request expires on the daemon after five minutes,
+  // but the list only moves when an event arrives: re-poll while requests
+  // are visible so a TTL-expired row — and its live Approve button — goes
+  // away instead of lingering forever.
+  Timer {
+    interval: 30000
+    repeat: true
+    running: root.gsPairingRequests.length > 0
+    onTriggered: root.gsRefreshHost()
   }
 
   // A dead event socket keeps `connected` true in Quickshell, so the 3 s

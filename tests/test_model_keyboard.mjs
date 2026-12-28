@@ -9,10 +9,19 @@ import vm from "node:vm";
 const source = fs.readFileSync(new URL("../Model.js", import.meta.url), "utf8")
   .replace(/^\.pragma library\s*/, "");
 const sandbox = {};
-vm.runInNewContext(
-  `${source}\n;this.keyboardActivation = keyboardActivation;`,
+vm.createContext(sandbox);
+vm.runInContext(
+  `${source}\n;this.keyboardActivation = keyboardActivation;`
+  + `this.normalizePendingList = normalizePendingList;`,
   sandbox,
 );
+
+// Build values inside the sandbox realm: Model.js checks `instanceof Array`,
+// which is false for an array created in this module's separate VM realm
+// (in QML everything shares one realm, so the production path is unaffected).
+function inSandbox(expression) {
+  return vm.runInContext(expression, sandbox);
+}
 
 function decide(overrides = {}) {
   return sandbox.keyboardActivation({
@@ -127,4 +136,34 @@ test("#audit: ctrl+enter opens the remote", () => {
   assert.equal(result.action, "openRemote");
   assert.deepEqual(result.device, { uuid: "tv-1" });
   assert.equal(decide({ openRemote: true, hasService: false }).action, "none");
+});
+
+test("#audit: normalizePendingList keeps the first of duplicated ids", () => {
+  // The result objects live in the sandbox realm, so compare them through a
+  // JSON round-trip: assert.deepEqual also rejects cross-realm prototypes.
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  const list = plain(sandbox.normalizePendingList(inSandbox(`[
+    { id: "p1", name: "TV", address: "10.0.0.2" },
+    { id: "p1", name: "TV (echo)", address: "10.0.0.2" },
+    { id: "p2", name: "Phone", address: "10.0.0.3" },
+    { id: "p2", name: "Phone", address: "10.0.0.3" },
+  ]`)));
+  assert.deepEqual(list, [
+    { id: "p1", name: "TV", address: "10.0.0.2" },
+    { id: "p2", name: "Phone", address: "10.0.0.3" },
+  ]);
+  // Malformed entries stay dropped and a repeated id keeps the first.
+  assert.deepEqual(
+    plain(sandbox.normalizePendingList(inSandbox(`[
+      null,
+      { id: "p3", name: "B", address: "c" },
+      { id: "p3", name: "B", address: "c" },
+      "junk",
+    ]`))),
+    [{ id: "p3", name: "B", address: "c" }],
+  );
+  assert.deepEqual(
+    plain(sandbox.normalizePendingList("nope")),
+    [],
+  );
 });

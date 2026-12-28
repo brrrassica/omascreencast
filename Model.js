@@ -307,11 +307,17 @@ function parseDaemonEvent(raw) {
 function normalizePendingList(entries) {
   var out = []
   if (!(entries instanceof Array)) return out
+  var seen = {}
   for (var i = 0; i < entries.length; i++) {
     var e = entries[i]
     if (!e || typeof e !== "object") continue
+    var id = String(e.id || "")
+    // A duplicated id would render two rows for one request — two PIN
+    // fields fighting for focus and a double approve — so keep the first.
+    if (seen[id] === true) continue
+    seen[id] = true
     out.push({
-      id: String(e.id || ""),
+      id: id,
       name: String(e.name || ""),
       address: String(e.address || "")
     })
@@ -981,6 +987,8 @@ var _TRANSLATIONS = {
     pairing: "Pairing…",
     pairing_code_hint: "Enter the code shown on the TV",
     pairing_code_submit: "Confirm",
+    pairing_failed_pin: "Pairing failed — check the PIN",
+    waiting_for_tv: "Waiting for TV…",
     remote_paired: "Remote paired",
     pair_failed: "Remote pairing failed",
     pair_first: "Pair the remote with this TV first",
@@ -1041,6 +1049,8 @@ var _TRANSLATIONS = {
     pairing: "Menyambungkan…",
     pairing_code_hint: "Masukkan kode yang tampil di TV",
     pairing_code_submit: "Konfirmasi",
+    pairing_failed_pin: "Penyambungan gagal — periksa PIN",
+    waiting_for_tv: "Menunggu TV…",
     remote_paired: "Remote tersambung",
     pair_failed: "Penyambungan remote gagal",
     pair_first: "Sambungkan remote dengan TV ini dulu",
