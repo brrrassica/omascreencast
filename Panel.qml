@@ -208,6 +208,10 @@ Panel {
   readonly property string gsDetail: service ? service.gsDetail : ""
   readonly property string gsNotice: service ? service.gsNotice : ""
   property var gsPins: ({})
+  // Which GameStream PIN field currently owns the keyboard. The field lives
+  // in a repeater delegate, so its id is scoped there and the focus state is
+  // relayed here for the key-catcher's blocked gate and the autofocus guard.
+  property string gsPinFocusedId: ""
   readonly property var overlappingPairs: Model.overlappingDisplays(monitors)
   readonly property string barState: service
     ? service.barState
@@ -292,11 +296,17 @@ Panel {
   // remote button). D-pad/back/home/power go over the Android TV Remote
   // protocol; volume/media keys go through the Cast receiver so they also
   // work for plain Chromecasts.
-  readonly property bool remoteOpen: !!service && service.remoteTargetHost !== ""
+  // The section opens when the service has a remote target (a DeviceRow's
+  // remote button) and the Chromecast transport is selected: the remote
+  // drives tv_remote.py and the Cast receiver, neither of which exists on
+  // the GameStream transport.
+  readonly property bool remoteOpen: root.transport === "chromecast"
+    && !!service && service.remoteTargetHost !== ""
   readonly property string remoteTargetHost: service ? service.remoteTargetHost : ""
   readonly property string remoteTargetName: service ? service.remoteTargetName : ""
   readonly property bool pairingCodeNeeded: service ? service.pairingCodeNeeded : false
   readonly property bool pairingActive: service ? service.pairingActive : false
+  readonly property string remoteNotice: service ? service.remoteNotice : ""
   readonly property int remoteKeySize: Style.space(40)
   readonly property int remoteKeyGap: Style.space(6)
   readonly property var remoteButtons: [
@@ -371,7 +381,13 @@ Panel {
 
   function clampCursor() {
     var sections = visibleSections
-    if (!sections || !sections.length) return
+    if (!sections || !sections.length) {
+      // No sections at all (e.g. the GameStream transport): drop the cursor
+      // state, or a stale focusSection would keep routing keys nowhere.
+      focusSection = ""
+      cursorActive = false
+      return
+    }
     if (sections.indexOf(focusSection) < 0) {
       focusSection = sections[0]
       selectedIndex = 0
@@ -547,8 +563,11 @@ Panel {
       id: keyCatcher
       anchors.fill: parent
 
-      // While typing an IP the keys belong to the field, not the cursor.
-      blocked: manualField.activeFocus
+      // While typing in any text field the keys belong to the field, not
+      // the cursor: the manual IP, the GameStream PIN (relayed from its
+      // repeater delegate), the pairing code, and the device nickname.
+      blocked: manualField.activeFocus || root.gsPinFocusedId !== ""
+        || pairingCodeField.activeFocus || nicknameField.activeFocus
 
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) { root.cursorActive = true; return }
@@ -1508,6 +1527,13 @@ Panel {
                     // response, so the field takes focus as soon as a request
                     // arrives: type the four digits and press Enter.
                     Component.onCompleted: forceActiveFocus()
+                    onActiveFocusChanged: {
+                      // Relay the focus state to the panel: ids inside a
+                      // repeater delegate are not visible to the key-catcher.
+                      if (activeFocus) root.gsPinFocusedId = String(modelData.id)
+                      else if (root.gsPinFocusedId === String(modelData.id))
+                        root.gsPinFocusedId = ""
+                    }
                     onTextChanged: root.gsPins[modelData.id] = text
                     onAccepted: root.service.gsApprovePairing(
                       modelData.id, String(root.gsPins[modelData.id] || ""))
@@ -1695,19 +1721,21 @@ Panel {
               }
 
               Button {
-                text: root.pairingActive
-                  ? Model.tr(root.uiLanguage, "pairing")
+                // While a pairing is in flight the same button cancels it:
+                // the Android TV pairing exchange used to be uncancellable.
+                text: root.pairingActive ? "Cancel"
                   : Model.tr(root.uiLanguage, "pair_remote")
-                iconText: "󰋛"
+                iconText: root.pairingActive ? "󰅚" : "󰋛"
                 bordered: true
-                enabled: !root.pairingActive
-                opacity: enabled ? 1 : 0.45
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 horizontalPadding: Style.space(4)
                 verticalPadding: Style.space(6)
                 anchors.verticalCenter: parent.verticalCenter
-                onClicked: if (root.service) root.service.pairRemote()
+                onClicked: if (root.service) {
+                  if (root.pairingActive) root.service.cancelPairing()
+                  else root.service.pairRemote()
+                }
               }
             }
 
@@ -1765,6 +1793,19 @@ Panel {
                 fontFamily: root.fontFamily
                 onClicked: root.submitPairingCode()
               }
+            }
+
+            // Non-fatal remote feedback: a dropped keypress or a timed-out
+            // send/pairing, instead of a silent no-op.
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              visible: root.remoteNotice !== ""
+              text: root.remoteNotice
+              color: Color.urgent
+              font.family: root.fontFamily
+              font.pixelSize: root.captionSize
+              wrapMode: Text.Wrap
             }
 
             Text {

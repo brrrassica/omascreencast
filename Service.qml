@@ -91,6 +91,10 @@ Item {
   property bool remoteBusy: false
   property bool pairingActive: false
   property bool pairingCodeNeeded: false
+  // Non-fatal remote feedback shown in the panel's REMOTE section: a
+  // dropped keypress or a timed-out send/pairing. Cleared when the cause
+  // goes away (next successful send, new target, process exit).
+  property string remoteNotice: ""
   readonly property int trialRemainingSeconds: trialRemaining
   // M6 receiver-drop preference: "keep" the virtual output or remove it.
   property string dropPolicy: "keep"
@@ -863,8 +867,13 @@ Item {
   // Open the remote against a discovered device (the DeviceRow remote button).
   function openRemote(device) {
     if (!device || String(device.host || "") === "") return
+    // An in-flight pairing belongs to the previous target: cancel it before
+    // swapping the host, or its late result could re-latch
+    // pairingCodeNeeded under the new header.
+    if (pairProc.running) cancelPairing()
     remoteTargetHost = String(device.host)
     remoteTargetName = String(device.name || "")
+    remoteNotice = ""
     pairingActive = false
     pairingCodeNeeded = false
   }
@@ -894,8 +903,15 @@ Item {
   }
 
   // D-pad / Back / Home / Power over the Android TV Remote protocol.
+  // One key at a time: keyProc is the busy gate, and a press arriving while
+  // a send is in flight is dropped — say so instead of swallowing it.
   function sendRemoteKey(key) {
-    if (remoteTargetHost === "" || keyProc.running) return
+    if (remoteTargetHost === "") return
+    if (keyProc.running) {
+      remoteNotice = "previous key still sending"
+      return
+    }
+    remoteNotice = ""
     keyProc.command = [pythonPath, tvRemote, "key", "--host", remoteTargetHost, String(key)]
     keyProc.running = true
   }
@@ -1415,6 +1431,42 @@ Item {
           }
         }
       }
+    }
+    onExited: {
+      // The busy gate is keyProc.running itself; release the queued-press
+      // hint once no send is in flight. A watchdog timeout message is left
+      // standing so the reason the send was killed stays visible.
+      if (root.remoteNotice === "previous key still sending") root.remoteNotice = ""
+    }
+  }
+
+  // A hung tv_remote.py key send would latch the busy gate and silently
+  // swallow every later press. Give one key 30 s, then kill it and say why,
+  // mirroring the session-operation watchdogs.
+  Timer {
+    id: keySendWatchdog
+    interval: 30000
+    repeat: false
+    running: keyProc.running
+    onTriggered: {
+      if (!keyProc.running) return
+      keyProc.signal("SIGKILL")
+      root.remoteNotice = "key send timed out"
+    }
+  }
+
+  // Pairing waits on the TV for up to three codes (~120 s each): bound the
+  // whole exchange, then kill the process and release the UI instead of
+  // leaving an uncancellable pairing active forever.
+  Timer {
+    id: pairWatchdog
+    interval: 380000
+    repeat: false
+    running: pairProc.running
+    onTriggered: {
+      if (!pairProc.running) return
+      root.cancelPairing()
+      root.remoteNotice = "pairing timed out"
     }
   }
 
