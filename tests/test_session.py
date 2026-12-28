@@ -1508,9 +1508,11 @@ class RemoveTest(_TempPaths):
 
         self.session.remove_output = _fail
         payload = self.emit_command(self.session.cmd_remove, argparse.Namespace())
-        # A failed output removal is reported as a failed remove.
+        # A failed output removal is reported as a failed remove, but the
+        # engine itself stopped: `stopped` tells the panel teardown proceeded.
         self.assertFalse(payload["ok"])
         self.assertFalse(payload["removed"])
+        self.assertTrue(payload["stopped"])
         self.assertTrue(payload["warnings"])
         self.assertIsNone(self.session.load()["active"])
         self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
@@ -1523,6 +1525,8 @@ class RemoveTest(_TempPaths):
         payload = self.emit_command(self.session.cmd_remove, argparse.Namespace())
         self.assertFalse(payload["ok"])
         self.assertFalse(payload["removed"])
+        # The engine did not stop, so `stopped` must not claim it did.
+        self.assertNotIn("stopped", payload)
         self.assertIn("did not exit", payload["error"])
         active = self.session.load()["active"]
         self.assertIsNotNone(active)

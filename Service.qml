@@ -1621,6 +1621,11 @@ Item {
         var reconnectDevice = root.pendingReconnectDevice
         var wasDrop = root.handlingDrop
         root.handlingDrop = false
+        // session.py marks `stopped: true` when the engine itself stopped but
+        // the virtual output could not be removed; Model.parseSession has no
+        // field for it, so read it from the raw payload.
+        var stopped = false
+        try { stopped = JSON.parse(text).stopped === true } catch (e) {}
         if (r.ok) {
           root.activeSession = null
           root.eventPhase = ""
@@ -1634,6 +1639,22 @@ Item {
             root.notify(Model.tr(root.uiLanguage, "disconnected"),
               root.deviceNickname !== "" ? root.deviceNickname : "Omascreencast", "normal")
           }
+          if (r.warnings.length > 0) root.lastError = r.warnings.join("; ")
+          if (reconnectDevice !== null) root.scheduleReconnect()
+        } else if (stopped) {
+          // The cast DID stop; only the output removal failed. Treat teardown
+          // like success (with the same reconnect handling) and warn, instead
+          // of the critical stop-failure path for a session that ended.
+          root.activeSession = null
+          root.eventPhase = ""
+          root.stopEvents()
+          root.userInitiatedStop = false
+          if (reconnectDevice === null) {
+            root.pendingReconnectDevice = null
+            root.reconnectAttempts = 0
+          }
+          root.notify(Model.tr(root.uiLanguage, "disconnected"),
+            "The virtual monitor could not be removed.", "normal")
           if (r.warnings.length > 0) root.lastError = r.warnings.join("; ")
           if (reconnectDevice !== null) root.scheduleReconnect()
         } else if (wasDrop && reconnectDevice !== null) {

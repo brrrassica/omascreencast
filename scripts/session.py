@@ -1328,6 +1328,12 @@ def cmd_remove(args: argparse.Namespace) -> int:
         warnings.append(str(exc))
         removed = False
     payload: dict = {"ok": removed, "active": None, "removed": removed, "name": name}
+    # Past the early return above the engine itself stopped (that branch keeps
+    # the record when it did not). A failed output removal/save must therefore
+    # not read as a failed stop: the panel would show the critical stop
+    # failure for a cast that did end (regression from 64d1af9). `stopped`
+    # lets the QML teardown proceed and warn instead.
+    payload["stopped"] = True
     if warnings:
         payload["warnings"] = warnings
     _emit(payload)
