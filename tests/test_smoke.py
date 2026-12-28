@@ -27,19 +27,28 @@ def _load(name: str):
 
 
 class SessionStateTest(unittest.TestCase):
+    """load() must never touch the user's real state or config paths."""
+
     def test_load_default_shape(self):
         session = _load("session")
-        # load() reads STATE_FILE: it must never touch the user's real
-        # session state, so point the state paths at a throwaway directory
-        # (missing file → empty state) like the other suites do.
+        # load() reads STATE_FILE, and the module constants also expose the
+        # config dir's legacy runtime file: point every real path at a
+        # throwaway directory (missing file → empty state), mirroring
+        # _TempPaths in test_session.py.
         import tempfile
         from unittest import mock
 
         with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / "state"
+            base = Path(tmp)
+            state_dir = base / "state"
+            config_dir = base / "config"
             with mock.patch.object(session, "STATE_DIR", state_dir), \
                     mock.patch.object(
-                        session, "STATE_FILE", state_dir / "session.json"):
+                        session, "STATE_FILE", state_dir / "session.json"), \
+                    mock.patch.object(session, "CONFIG_DIR", config_dir), \
+                    mock.patch.object(
+                        session, "LEGACY_RUNTIME_FILE",
+                        config_dir / "runtime.json"):
                 state = session.load()
         self.assertIn("active", state)
 

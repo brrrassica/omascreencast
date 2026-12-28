@@ -39,6 +39,16 @@ def fail(message: str) -> int:
     return 1
 
 
+def buffer_state(buf) -> tuple[dict, bytes]:
+    """Snapshot (segments, init) under the buffer lock.
+
+    HTTP request threads read the same state under the lock, so the harness
+    must not race the segmenter thread on plain attribute access.
+    """
+    with buf._cond:
+        return dict(buf.segments), buf.init
+
+
 def fetch_first_segment(conn: http.client.HTTPConnection) -> tuple[str, bytes, str | None]:
     """Read the playlist and return (name, body, content_type) of its first segment.
 
@@ -88,14 +98,18 @@ def main() -> int:
 
     deadline = time.monotonic() + 20
     try:
-        while time.monotonic() < deadline and not buf.segments:
+        while time.monotonic() < deadline:
+            segments, _ = buffer_state(buf)
+            if segments:
+                break
             time.sleep(0.1)
-        if not buf.segments:
+        segments, init = buffer_state(buf)
+        if not segments:
             err = ""
             if proc.poll() is not None:
                 err = proc.stderr.read().decode("utf-8", "replace").strip()
             return fail(f"no media segment produced within 20s{': ' + err if err else ''}")
-        if not buf.init:
+        if not init:
             return fail("init segment was never produced")
 
         handler = cast.make_handler(buf, log)
@@ -141,7 +155,12 @@ def main() -> int:
             part_name = None
             for line in fresh.splitlines():
                 if line.startswith(b"#EXT-X-PART:"):
-                    part_name = line.split(b'URI="')[1].split(b'"')[0].decode()
+                    # An EXT-X-PART without a URI must end the run through the
+                    # fail() contract, not crash the harness with IndexError.
+                    try:
+                        part_name = line.split(b'URI="')[1].split(b'"')[0].decode()
+                    except IndexError:
+                        return fail(f"EXT-X-PART line without URI: {line!r}")
                     break
             if part_name is not None:
                 conn.request("GET", "/" + part_name)
