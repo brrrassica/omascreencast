@@ -850,6 +850,47 @@ class SignalTreeTest(_TempPaths):
         ])
 
 
+class StopProcessTest(_TempPaths):
+    """The graceful wait can outlive the engine: re-verify before SIGKILL."""
+
+    def _engine_argv(self):
+        return [sys.executable, str(self.session.CAST_ENGINE), "stream"]
+
+    def test_reused_pid_is_never_sigkilled(self):
+        calls = []
+        # The engine dies during the graceful wait and the PID is reused by
+        # an unrelated program before the escalation step.
+        argvs = iter([
+            self._engine_argv(),
+            ["bash", "-c", "sleep 5"],
+        ])
+        with mock.patch.object(self.session, "pid_alive", return_value=True), \
+             mock.patch.object(
+                 self.session, "_proc_argv",
+                 side_effect=lambda pid: next(argvs)), \
+             mock.patch.object(
+                 self.session, "_signal_tree",
+                 side_effect=lambda pid, sig: calls.append(sig) or True):
+            stopped = self.session.stop_process(4242, timeout=0.05)
+        # The reused PID must survive: only SIGTERM was ever sent, and the
+        # caller is told the stream did not exit.
+        self.assertEqual(calls, [signal.SIGTERM])
+        self.assertFalse(stopped)
+
+    def test_surviving_engine_is_sigkilled_after_the_timeout(self):
+        calls = []
+        with mock.patch.object(self.session, "pid_alive", return_value=True), \
+             mock.patch.object(
+                 self.session, "_proc_argv", return_value=self._engine_argv()), \
+             mock.patch.object(
+                 self.session, "_signal_tree",
+                 side_effect=lambda pid, sig: calls.append(sig) or True), \
+             mock.patch.object(self.session.time, "sleep", lambda _s: None):
+            stopped = self.session.stop_process(4242, timeout=0.05)
+        self.assertEqual(calls, [signal.SIGTERM, signal.SIGKILL])
+        self.assertFalse(stopped)
+
+
 class KeepAndTeardownTest(_TempPaths):
     def test_keep_marks_disconnected_without_removing_output(self):
         self.session.save({

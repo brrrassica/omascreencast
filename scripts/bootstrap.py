@@ -100,7 +100,8 @@ def provision() -> dict:
         # module is not. PEP 668 forbids `pip install --user` on managed
         # system Pythons, so install everything into the private venv instead
         # and let doctor pick the venv interpreter (best-effort: absence only
-        # hides the panel's remote UI).
+        # hides the panel's remote UI). The timeout bounds a stalled network
+        # instead of hanging "Set up…" forever.
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
             pip = VENV_DIR / "bin" / "pip"
@@ -108,24 +109,34 @@ def provision() -> dict:
                 subprocess.run(
                     [sys.executable, "-m", "venv", "--clear", str(VENV_DIR)],
                     check=True,
+                    timeout=600,
                 )
                 pip = VENV_DIR / "bin" / "pip"
             subprocess.run(
                 [str(pip), "install", "--upgrade", *REQUIRED_PY],
                 check=True,
+                timeout=600,
             )
             subprocess.run(
                 [str(pip), "install", "--upgrade", *OPTIONAL_PY],
                 check=False,
+                timeout=600,
             )
-        except (subprocess.CalledProcessError, OSError) as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             report = doctor()
             report["provisioned"] = False
             report["reason"] = f"optional remote module install failed: {exc}"
             return report
         report = doctor()
-        report["provisioned"] = report.get("remoteOk", False)
-        report["reason"] = "installed optional remote module into the private venv"
+        provisioned = report.get("remoteOk", False)
+        report["provisioned"] = provisioned
+        # Report the actual outcome: the optional install is best-effort and
+        # can fail (or time out) while the required modules are ready.
+        report["reason"] = (
+            "installed optional remote module into the private venv"
+            if provisioned else
+            "optional remote module is still missing; the required modules are ready"
+        )
         return report
 
     try:
@@ -135,18 +146,21 @@ def provision() -> dict:
             subprocess.run(
                 [sys.executable, "-m", "venv", "--clear", str(VENV_DIR)],
                 check=True,
+                timeout=600,
             )
             pip = VENV_DIR / "bin" / "pip"
         subprocess.run(
             [str(pip), "install", "--upgrade", *REQUIRED_PY],
             check=True,
+            timeout=600,
         )
         # Optional, best-effort: absence only hides the panel's remote UI.
         subprocess.run(
             [str(pip), "install", "--upgrade", *OPTIONAL_PY],
             check=False,
+            timeout=600,
         )
-    except (subprocess.CalledProcessError, OSError) as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         report = doctor()
         report["provisioned"] = False
         report["reason"] = f"private venv setup failed: {exc}"

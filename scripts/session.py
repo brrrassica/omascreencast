@@ -455,6 +455,14 @@ def stop_process(pid, timeout: float = STREAM_STOP_TIMEOUT) -> bool:
             return True
         time.sleep(0.15)
 
+    # The graceful wait can outlive the engine: re-verify the identity before
+    # escalating, or a PID reused by an unrelated process in the meantime
+    # would be SIGKILLed (there is no handler-verify cycle to protect it).
+    argv = _proc_argv(value)
+    if not argv or not _argv_is_engine(argv):
+        # Gone, or the PID now runs a different program: never kill it.
+        return not pid_alive(value)
+
     _signal_tree(value, signal.SIGKILL)
     for _ in range(20):
         if not pid_alive(value):

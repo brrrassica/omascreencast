@@ -195,6 +195,68 @@ class BootstrapTest(unittest.TestCase):
         for key in ("ok", "pythonOk", "pipelineOk", "missingPython", "venvExists"):
             self.assertIn(key, result)
 
+    def test_provision_reports_a_timed_out_install(self):
+        import tempfile
+        from unittest import mock
+
+        bootstrap = _load("bootstrap")
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = Path(tmp) / "venv"
+            timeout = bootstrap.subprocess.TimeoutExpired(["pip"], 600)
+            with mock.patch.object(bootstrap, "STATE_DIR", Path(tmp)), \
+                    mock.patch.object(bootstrap, "VENV_DIR", venv), \
+                    mock.patch.object(bootstrap, "check", return_value={
+                        "ok": False,
+                        "missingPython": ["pychromecast"],
+                        "venvExists": False,
+                    }), \
+                    mock.patch.object(bootstrap, "doctor", return_value={
+                        "ok": False,
+                        "pythonOk": False,
+                        "pipelineOk": True,
+                        "missingPython": ["pychromecast"],
+                        "venvExists": False,
+                    }), \
+                    mock.patch.object(
+                        bootstrap.subprocess, "run", side_effect=timeout) as run:
+                result = bootstrap.provision()
+
+        # A stalled network must end in a report, not an eternal "Set up…",
+        # and every run is bounded.
+        self.assertFalse(result["provisioned"])
+        self.assertFalse(result["ok"])
+        self.assertIn("private venv setup failed", result["reason"])
+        self.assertIn("timed out", result["reason"])
+        self.assertEqual(run.call_args.kwargs.get("timeout"), 600)
+
+    def test_provision_optional_branch_reports_the_actual_outcome(self):
+        import tempfile
+        from unittest import mock
+
+        bootstrap = _load("bootstrap")
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = Path(tmp) / "venv"
+            with mock.patch.object(bootstrap, "STATE_DIR", Path(tmp)), \
+                    mock.patch.object(bootstrap, "VENV_DIR", venv), \
+                    mock.patch.object(bootstrap, "check", return_value={
+                        "ok": True,
+                        "missingPython": [],
+                        "missingRemote": ["androidtvremote2"],
+                        "venvExists": False,
+                    }), \
+                    mock.patch.object(bootstrap, "doctor", return_value={
+                        "ok": True, "remoteOk": False, "venvExists": True,
+                        "python": str(venv / "bin" / "python"),
+                    }), \
+                    mock.patch.object(bootstrap.subprocess, "run"):
+                result = bootstrap.provision()
+
+        # The optional install is best-effort: when the module is still
+        # missing afterwards, the reason must not claim success.
+        self.assertFalse(result["provisioned"])
+        self.assertNotIn("installed optional remote module", result["reason"])
+        self.assertIn("optional remote module", result["reason"])
+
 
 class HlsBufferTest(unittest.TestCase):
     def _buffer(self, **kwargs):
