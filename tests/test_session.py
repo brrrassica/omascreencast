@@ -178,6 +178,23 @@ class StateFileTest(_TempPaths):
         self.assertTrue(reported.endswith("the actual failure"))
         self.assertLessEqual(len(reported), 256)
 
+    def test_read_appended_after_truncation_reads_only_recent_bytes(self):
+        path = self.session.STATE_DIR / "stream.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stale = '{"type":"phase","phase":"idle","detail":"previous run"}\n'
+        path.write_text(stale + "x" * 20000, encoding="utf-8")
+        offset = path.stat().st_size
+        # The log is cut down below the recorded offset while keeping its
+        # head, so the stale terminal phase sits at the file head.
+        with open(path, "r+b") as handle:
+            handle.truncate(8000)
+        text, new_offset = self.session._read_appended(path, offset)
+        # Replaying from zero would resurrect the old terminal phase and end
+        # the events follower for a live session; only the recent tail is read.
+        self.assertNotIn("previous run", text)
+        self.assertLessEqual(len(text), 4096)
+        self.assertEqual(new_offset, 8000)
+
 
 class SameActiveTest(_TempPaths):
     """Identity comparison for active records (concurrent-writer guard)."""
@@ -480,6 +497,34 @@ class StreamCommandTest(_TempPaths):
         cmd = self.session.stream_command("HEADLESS-1", host="10.0.0.9")
         self.assertNotIn("--device", cmd)
         self.assertEqual(cmd[cmd.index("--host") + 1], "10.0.0.9")
+
+
+class SpawnStreamTest(_TempPaths):
+    """The stream log is capped between runs; a size cap, not rotation."""
+
+    def _spawn(self):
+        proc = mock.Mock()
+        proc.pid = 4242
+        with mock.patch.object(
+                self.session.subprocess, "Popen", return_value=proc) as popen:
+            pid = self.session.spawn_stream(["engine", "stream"])
+        self.assertEqual(pid, 4242)
+        popen.assert_called_once()
+
+    def test_log_is_kept_below_the_cap(self):
+        self.session.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.session.STREAM_LOG.write_text("previous run output\n", encoding="utf-8")
+        self._spawn()
+        self.assertEqual(self.session.STREAM_LOG.read_text(), "previous run output\n")
+
+    def test_log_is_truncated_past_the_cap(self):
+        self.session.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.session.STREAM_LOG.write_text(
+            "x" * (self.session.STREAM_LOG_CAP + 1), encoding="utf-8")
+        self._spawn()
+        # The fresh run starts a new log; the offsets `events` follows are
+        # recovered by _read_appended's truncation handling.
+        self.assertEqual(self.session.STREAM_LOG.read_text(), "")
 
 
 class ReconcileTest(_TempPaths):

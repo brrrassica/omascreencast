@@ -57,6 +57,10 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / 
 LEGACY_RUNTIME_FILE = CONFIG_DIR / "runtime.json"
 DEVICE_CACHE = STATE_DIR / "devices.json"
 STREAM_LOG = STATE_DIR / "stream.log"
+# A fresh stream run truncates the log once it grows past this cap (never
+# mid-run, which would break the offsets `events` follows): this is a size
+# cap, not rotation.
+STREAM_LOG_CAP = 4 * 1024 * 1024
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CAST_ENGINE = SCRIPT_DIR / "cast_engine.py"
@@ -462,6 +466,15 @@ def stop_process(pid, timeout: float = STREAM_STOP_TIMEOUT) -> bool:
 def spawn_stream(command: list[str]) -> int:
     """Start the cast engine detached; return its pid."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        oversized = STREAM_LOG.stat().st_size > STREAM_LOG_CAP
+    except OSError:
+        oversized = False  # no log yet (or unreadable): nothing to trim
+    if oversized:
+        # Between runs (never mid-run): the previous run's follower is gone,
+        # and a fresh run must not inherit an unbounded log.
+        with open(STREAM_LOG, "wb"):
+            pass
     with open(STREAM_LOG, "ab") as log:
         proc = subprocess.Popen(
             command,
@@ -544,15 +557,29 @@ def _tail_since(path: Path, offset: int, limit: int = 2000) -> str:
         return ""
 
 
+# A post-truncation read replays at most this many recent bytes instead of
+# the whole old log, so a stale terminal phase at the file head cannot be
+# resurrected (mirrors `_tail_since`'s bounded tail). The engine's phase
+# lines are short JSONL; 4 KiB covers many lines of a single poll.
+_TRUNCATED_READ_LIMIT = 4096
+
+
 def _read_appended(path: Path, offset: int) -> tuple[str, int]:
-    """Read everything appended since ``offset``; reset after a log truncation."""
+    """Read everything appended since ``offset``; recover after a truncation.
+
+    When the log was truncated/rotated under us, the recorded offset no
+    longer marks this run's output: replaying from zero would re-emit old
+    lines (a stale terminal phase at the file head makes the events follower
+    exit and misreport a live session), so only the recent tail is read.
+    """
     try:
         size = path.stat().st_size
     except OSError:
         return "", max(0, int(offset))
     start = max(0, int(offset))
     if size < start:
-        start = 0
+        # Truncated/rotated: resume near the end with a bounded read.
+        start = max(0, size - _TRUNCATED_READ_LIMIT)
     if size == start:
         return "", start
     try:
