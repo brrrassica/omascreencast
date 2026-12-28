@@ -167,6 +167,57 @@ class StateFileTest(_TempPaths):
             self.session._tail_since(path, 4096), "boom: current failure")
 
 
+class SameActiveTest(_TempPaths):
+    """Identity comparison for active records (concurrent-writer guard)."""
+
+    def test_same_pid_matches(self):
+        self.assertTrue(self.session._same_active(
+            {"name": "HEADLESS-1", "pid": 321, "phase": "casting"},
+            {"name": "HEADLESS-1", "pid": 321, "phase": "stopped"},
+        ))
+
+    def test_different_names_do_not_match(self):
+        self.assertFalse(self.session._same_active(
+            {"name": "HEADLESS-1", "pid": 321},
+            {"name": "HEADLESS-2", "pid": 321},
+        ))
+
+    def test_different_pids_do_not_match(self):
+        self.assertFalse(self.session._same_active(
+            {"name": "HEADLESS-1", "pid": 321},
+            {"name": "HEADLESS-1", "pid": 654},
+        ))
+
+    def test_stopped_pidless_record_matches_the_pid_it_stopped_from(self):
+        snapshot = {"name": "HEADLESS-1", "pid": 321, "phase": "casting"}
+        # mark_stopped() rewrites the fresh record with pid: None before the
+        # snapshot's owner re-checks.
+        stopped = {"name": "HEADLESS-1", "pid": None, "phase": "stopped"}
+        self.assertTrue(self.session._same_active(snapshot, stopped))
+
+    def test_error_and_disconnected_stops_still_match(self):
+        snapshot = {"name": "HEADLESS-1", "pid": 321, "phase": "casting"}
+        for phase in ("error", "disconnected"):
+            fresh = {"name": "HEADLESS-1", "pid": None, "phase": phase}
+            self.assertTrue(self.session._same_active(snapshot, fresh))
+
+    def test_pidless_live_record_is_a_different_incarnation(self):
+        snapshot = {"name": "HEADLESS-1", "pid": 321, "phase": "casting"}
+        live = {"name": "HEADLESS-1", "pid": None, "phase": "casting"}
+        self.assertFalse(self.session._same_active(snapshot, live))
+        starting = {"name": "HEADLESS-1", "pid": None, "phase": "starting"}
+        self.assertFalse(self.session._same_active(snapshot, starting))
+
+    def test_old_stopped_snapshot_never_adopts_a_live_pid(self):
+        # A stopped snapshot is the ghost of a past incarnation: a fresh live
+        # record under the same name is a newer session and must not be
+        # matched (the reverse order is the legitimate "the engine I
+        # remembered has since stopped itself" evolution).
+        stopped = {"name": "HEADLESS-1", "pid": None, "phase": "stopped"}
+        live = {"name": "HEADLESS-1", "pid": 654, "phase": "casting"}
+        self.assertFalse(self.session._same_active(stopped, live))
+
+
 class NamingAndGeometryTest(_TempPaths):
     def test_next_headless_name_skips_used(self):
         monitors = [{"name": "eDP-1"}, {"name": "HEADLESS-1"}, {"name": "HEADLESS-2"}]
@@ -238,6 +289,58 @@ class ApplyArrangementTest(_TempPaths):
         self.session._run = lambda command, timeout=5: Result()
         with self.assertRaises(self.session.SessionError):
             self.session.apply_arrangement("HEADLESS-1", "1920x1080@60", "0x0")
+
+
+class CreateHeadlessOutputTest(_TempPaths):
+    """The created output's name comes from the monitor diff (hyprctl only
+    replies "ok"), so the diff must never be trusted beyond headless names."""
+
+    def _fake_run_ok(self):
+        class Result:
+            returncode = 0
+            stdout = "ok"
+            stderr = ""
+
+        self.session._run = lambda command, timeout=5: Result()
+
+    def _monitor_responses(self, responses):
+        state = {"n": 0}
+
+        def _monitors():
+            index = min(state["n"], len(responses) - 1)
+            state["n"] += 1
+            return responses[index]
+
+        self.session.list_monitors = _monitors
+
+    def test_requested_name_wins_when_it_appears(self):
+        self._fake_run_ok()
+        self._monitor_responses([
+            [{"name": "eDP-1"}],
+            [{"name": "eDP-1"}, {"name": "HEADLESS-1"}],
+        ])
+        name, _monitors = self.session.create_headless_output("HEADLESS-1")
+        self.assertEqual(name, "HEADLESS-1")
+
+    def test_never_adopts_a_physical_monitor_from_the_diff(self):
+        self._fake_run_ok()
+        # A DP-3 hotplug lands during the 6 s wait for the created output.
+        self._monitor_responses([
+            [{"name": "eDP-1"}, {"name": "DP-3"}],
+            [{"name": "eDP-1"}, {"name": "DP-3"}, {"name": "HEADLESS-2"}],
+        ])
+        name, _monitors = self.session.create_headless_output("HEADLESS-1")
+        self.assertEqual(name, "HEADLESS-2")
+
+    def test_raises_when_only_a_physical_monitor_appeared(self):
+        self._fake_run_ok()
+        self._monitor_responses([
+            [{"name": "eDP-1"}],
+            [{"name": "eDP-1"}, {"name": "DP-3"}],
+        ])
+        with self.assertRaises(self.session.SessionError) as ctx:
+            self.session.create_headless_output("HEADLESS-1")
+        self.assertIn("no virtual output appeared", str(ctx.exception))
 
 
 class StatusTest(_TempPaths):
@@ -552,13 +655,28 @@ class ReconcileTest(_TempPaths):
         result = self.session.reconcile(
             monitors=[{"name": "eDP-1"}, {"name": "HEADLESS-5"}],
             streams=lambda name: [777] if name == "HEADLESS-5" else [],
-            stop=stopped.append,
+            stop=lambda pid: stopped.append(pid) or True,
             remove=removed.append,
         )
         self.assertEqual(stopped, [777])
         self.assertEqual(removed, ["HEADLESS-5"])
         self.assertEqual(result["cleanedOrphans"], ["HEADLESS-5"])
         self.assertEqual(result["orphans"], [])
+
+    def test_keeps_orphan_output_when_its_stream_survives_stop(self):
+        removed, stopped = [], []
+        result = self.session.reconcile(
+            monitors=[{"name": "eDP-1"}, {"name": "HEADLESS-5"}],
+            streams=lambda name: [777] if name == "HEADLESS-5" else [],
+            stop=lambda pid: stopped.append(pid) or False,
+            remove=removed.append,
+        )
+        # The engine is still casting into HEADLESS-5: its output must
+        # survive and stay reported (mirrors the active branch).
+        self.assertEqual(stopped, [777])
+        self.assertEqual(removed, [])
+        self.assertEqual(result["cleanedOrphans"], [])
+        self.assertEqual(result["orphans"], ["HEADLESS-5"])
 
     def test_orphans_exclude_the_active_output(self):
         self._active()
@@ -997,6 +1115,57 @@ class CreateLifecycleTest(_TempPaths):
         self.assertEqual(removed, ["HEADLESS-1"])
         self.assertIsNone(self.session.load()["active"])
 
+    def test_create_registers_the_output_before_spawning(self):
+        self.session.CREATE_HEALTH_DELAY = 0
+        self.session.list_monitors = lambda: [
+            {"name": "eDP-1", "focused": True, "x": 0, "y": 0,
+             "width": 1920, "height": 1080, "scale": 1},
+            {"name": "HEADLESS-1"},
+        ]
+        self.session.create_headless_output = lambda name: ("HEADLESS-1", [])
+        self.session.apply_arrangement = lambda *a, **k: None
+        seen = {}
+
+        def _spawn(_cmd):
+            # A concurrent reconcile between spawn and the full save must see
+            # the output as owned, not as a process-backed orphan to kill.
+            seen["owned"] = self.session.load()["ownedOutputs"]
+            return 4242
+
+        self.session.spawn_stream = _spawn
+        self.session.pid_alive = lambda pid: True
+        payload = self.emit_command(self.session.cmd_create, self._args())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(seen["owned"], ["HEADLESS-1"])
+
+    def test_rollback_does_not_clobber_a_concurrent_session(self):
+        self.session.CREATE_HEALTH_DELAY = 0
+        self.session.list_monitors = lambda: [
+            {"name": "eDP-1", "focused": True, "x": 0, "y": 0,
+             "width": 1920, "height": 1080, "scale": 1},
+            {"name": "HEADLESS-1"},
+        ]
+        self.session.create_headless_output = lambda name: ("HEADLESS-1", [])
+        self.session.apply_arrangement = lambda *a, **k: None
+        self.session.spawn_stream = lambda cmd: 5150
+        self.session.remove_output = lambda name: None
+        self.session.stop_process = lambda pid, timeout=0: True
+
+        def _die(_pid):
+            # The engine dies during the health window, and a concurrent
+            # create replaces the record before the rollback runs.
+            self.session.save({"version": 1, "active": {
+                "name": "HEADLESS-1", "pid": 654, "phase": "casting",
+            }})
+            return False
+
+        self.session.pid_alive = _die
+        payload = self.emit_command(self.session.cmd_create, self._args())
+        self.assertFalse(payload["ok"])
+        self.assertIn("cast engine exited", payload["error"])
+        # The rollback must clear only its own incarnation.
+        self.assertEqual(self.session.load()["active"]["pid"], 654)
+
     def test_duplicate_running_session_is_rejected(self):
         self.session.save({"version": 1, "active": {
             "name": "HEADLESS-1", "pid": 9, "phase": "casting",
@@ -1240,6 +1409,34 @@ class RemoveTest(_TempPaths):
         active = self.session.load()["active"]
         self.assertIsNotNone(active)
         self.assertEqual(active["pid"], 654)
+
+    def test_remove_skips_output_removal_for_a_newer_incarnation(self):
+        self.session.save({
+            "version": 1,
+            "active": {"name": "HEADLESS-1", "pid": 321, "phase": "casting"},
+            "ownedOutputs": ["HEADLESS-1"],
+        })
+        removed = []
+
+        def _stop(_pid):
+            # While the old engine is being stopped, a concurrent create
+            # installs a new session under the same output name.
+            self.session.save({
+                "version": 1,
+                "active": {"name": "HEADLESS-1", "pid": 654, "phase": "casting"},
+                "ownedOutputs": ["HEADLESS-1"],
+            })
+            return True
+
+        self.session.stop_process = _stop
+        self.session.remove_output = removed.append
+        payload = self.emit_command(self.session.cmd_remove, argparse.Namespace())
+        # The display belongs to the new incarnation now: leave it in place.
+        self.assertEqual(removed, [])
+        self.assertFalse(payload["removed"])
+        self.assertTrue(payload["warnings"])
+        self.assertEqual(self.session.load()["active"]["pid"], 654)
+        self.assertEqual(self.session.load()["ownedOutputs"], ["HEADLESS-1"])
 
     def test_remove_saves_under_the_state_lock(self):
         self.session.save({"version": 1, "active": {

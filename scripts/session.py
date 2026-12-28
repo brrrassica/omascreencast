@@ -132,11 +132,29 @@ def _seconds_since(timestamp) -> float | None:
     return (datetime.now(timezone.utc) - when.replace(tzinfo=timezone.utc)).total_seconds()
 
 
-def _same_active(left, right) -> bool:
-    """True when two active records describe the same session incarnation.
+# Record phases a terminated session carries: the engine's mark_stopped()
+# clears the pid and writes "stopped" (clean exit), "error" (stream failure)
+# or "disconnected" (receiver/network drop, via keep).
+_TERMINAL_RECORD_PHASES = ("stopped", "disconnected", "error")
 
-    Compares the fields a concurrent writer would change (name and pid): the
-    phase can legitimately move on without that being a different session.
+
+def _same_active(left, right) -> bool:
+    """True when ``right`` is still the session incarnation ``left`` remembers.
+
+    Every caller passes ``(snapshot, freshly-read-record)``: the slow steps
+    (stopping the engine) run outside the lock, then the on-disk record is
+    re-checked. The comparison follows how a record legitimately evolves:
+
+    - live pids must be equal (a changed pid is a newer session reusing the
+      name, since output names are reused across creates);
+    - the engine's own graceful stop rewrites the record with ``pid: None``
+      and a terminal phase (see ``_TERMINAL_RECORD_PHASES``) before the
+      snapshot's owner re-checks, so that is the same incarnation — but only
+      when the *fresh* record is the pid-less one. A pid-less live record
+      ("starting"/"casting") on the fresh side is a newer create, and an old
+      stopped snapshot must never be matched against a live pid.
+
+    The phase can legitimately move on without that being a different session.
     """
     left = left if isinstance(left, dict) and left else None
     right = right if isinstance(right, dict) and right else None
@@ -144,7 +162,16 @@ def _same_active(left, right) -> bool:
         return left is right
     if str(left.get("name") or "") != str(right.get("name") or ""):
         return False
-    return left.get("pid") == right.get("pid")
+    left_pid = left.get("pid")
+    right_pid = right.get("pid")
+    if left_pid is not None and right_pid is not None:
+        return left_pid == right_pid
+    if left_pid is None and right_pid is None:
+        return True
+    # Exactly one side is pid-less: only a fresh record the engine stopped
+    # (pid cleared, terminal phase) still describes the remembered session.
+    return (right_pid is None
+            and str(right.get("phase") or "") in _TERMINAL_RECORD_PHASES)
 
 
 def load() -> dict:
@@ -245,6 +272,17 @@ def clear_active(remove_owned: str = "") -> None:
             owned = [name for name in owned if name != remove_owned]
         state["ownedOutputs"] = owned
         _save_unlocked(state)
+
+
+def _locked_active() -> dict | None:
+    """Snapshot the on-disk active record under the state lock.
+
+    Slow steps (stopping the engine) run outside the lock; before acting on
+    the session's output, callers re-check whether the record they snapshotted
+    is still the one on disk.
+    """
+    with _state_lock():
+        return load().get("active")
 
 
 # ---------------------------------------------------------------------------
@@ -673,15 +711,21 @@ def create_headless_output(name: str | None = None) -> tuple[str, list[dict]]:
 
     monitors = wait_for_new_output(before)
     created = _monitor_names(monitors) - before
-    if not created:
+    if name and name in created:
+        return name, monitors
+    # `hyprctl output create` replies only "ok" and never names what it made,
+    # so the created name has to come from the monitor diff. A physical
+    # monitor (DP-3) can hotplug during the wait; adopting it would cast and
+    # later remove the user's real screen, so only a name carrying the
+    # headless prefix counts as the output this call created.
+    headless = sorted(n for n in created if n.startswith(HEADLESS_PREFIX))
+    if not headless:
         raise SessionError(
             "Hyprland accepted the command but reported no new output — "
             "the headless backend may be unavailable."
+            if not created else "no virtual output appeared"
         )
-    # Prefer the requested name when it actually appeared.
-    if name and name in created:
-        return name, monitors
-    return sorted(created)[0], monitors
+    return headless[0], monitors
 
 
 def wait_for_new_output(before: set[str], timeout: float = OUTPUT_WAIT_TIMEOUT) -> list[dict]:
@@ -822,11 +866,25 @@ def reconcile(
             # display out from under a live process (mirrors `cmd_remove`).
             removed = output_missing or not name
             if name and name in names and stopped:
+                newer_owner = False
                 try:
-                    remove(name)
-                    removed = True
-                except SessionError as exc:
-                    warnings.append(str(exc))
+                    current = _locked_active()
+                    newer_owner = bool(
+                        isinstance(current, dict) and current
+                        and not _same_active(snapshot_active, current))
+                except OSError:
+                    pass  # unreadable state: removal proceeds as before
+                if newer_owner:
+                    # A concurrent create claimed this name while we stopped
+                    # the old engine: the display is its output now (mirrors
+                    # `cmd_remove`).
+                    warnings.append(f"{name} was claimed by a newer session")
+                else:
+                    try:
+                        remove(name)
+                        removed = True
+                    except SessionError as exc:
+                        warnings.append(str(exc))
             if name and (output_missing or removed):
                 owned = [item for item in owned if item != name]
                 removed_names.add(name)
@@ -875,11 +933,20 @@ def reconcile(
             # Not provably ours: report it for an explicit user action.
             orphans.append(name)
             continue
+        survived = False
         for pid in pids:
             try:
-                stop(pid)
+                if not stop(pid):
+                    survived = True
             except (OSError, SessionError):
-                pass
+                # Could not verify the engine died: keep the output.
+                survived = True
+        if survived:
+            # A live engine still casts into this output: removing it would
+            # yank the display out from under the process (mirrors the active
+            # branch and `cmd_remove`). Report it instead of cleaning it.
+            orphans.append(name)
+            continue
         try:
             remove(name)
         except SessionError:
@@ -957,13 +1024,22 @@ def _validate_choice(args: argparse.Namespace) -> None:
         raise SessionError(f"invalid --scale {args.scale!r}")
 
 
-def _rollback_create(created_name: str) -> None:
-    """Undo this create's state without clobbering a concurrent session."""
+def _rollback_create(created_name: str, mine: dict | None = None) -> None:
+    """Undo this create's state without clobbering a concurrent session.
+
+    ``mine`` is the record this create persisted (None when it never got that
+    far, e.g. a spawn failure): only an on-disk record that is still this
+    create's incarnation may be cleared, mirroring `cmd_remove`/`cmd_cleanup`.
+    """
     with _state_lock():
         state = load()
         current = state.get("active")
-        if (not isinstance(current, dict) or not current
-                or str(current.get("name") or "") == created_name):
+        if mine is None:
+            # No record of ours is on disk, so any active record belongs to a
+            # concurrent writer: leave it alone.
+            pass
+        elif (not isinstance(current, dict) or not current
+                or _same_active(mine, current)):
             state["active"] = None
         state["version"] = STATE_VERSION
         state["ownedOutputs"] = [
@@ -997,8 +1073,23 @@ def _create(args: argparse.Namespace) -> int:
 
     created_name = ""
     pid = 0
+    saved_record: dict | None = None
     try:
         created_name, _monitors_after = create_headless_output(name)
+        # Register the output before spawning: between spawn_stream() and the
+        # locked save below, a concurrent reconcile would otherwise see a
+        # process-backed orphan (a fresh engine targeting an output no state
+        # owns yet) and stop it. The later full save remains the authority.
+        try:
+            with _state_lock():
+                fresh = load()
+                fresh_owned = owned_outputs(fresh)
+                if created_name not in fresh_owned:
+                    fresh_owned.append(created_name)
+                    fresh["ownedOutputs"] = fresh_owned
+                    _save_unlocked(fresh)
+        except OSError:
+            pass  # best effort: the authoritative save below registers it too
         try:
             apply_arrangement(created_name, mode, position, args.scale)
         except SessionError:
@@ -1071,6 +1162,10 @@ def _create(args: argparse.Namespace) -> int:
             fresh["active"] = active
             fresh["ownedOutputs"] = fresh_owned
             _save_unlocked(fresh)
+        # From here on the on-disk record is this create's incarnation: the
+        # rollback may clear it, but only while it still matches (identity
+        # check in `_rollback_create`).
+        saved_record = dict(active)
 
         # A missing pychromecast / bad port fails within this short window.
         time.sleep(CREATE_HEALTH_DELAY)
@@ -1093,7 +1188,7 @@ def _create(args: argparse.Namespace) -> int:
             except SessionError:
                 pass
         try:
-            _rollback_create(created_name)
+            _rollback_create(created_name, saved_record)
         except OSError:
             # Rollback is best effort; surface the original failure below.
             pass
@@ -1139,8 +1234,18 @@ def cmd_remove(args: argparse.Namespace) -> int:
 
     if name:
         try:
-            remove_output(name)
-        except SessionError as exc:
+            current = _locked_active()
+            if isinstance(current, dict) and current and \
+                    not _same_active(active, current):
+                # Output names are reused: while we stopped the old engine a
+                # concurrent create may have installed a new session under
+                # this name, and the display is its output now (mirrors the
+                # final save below).
+                warnings.append(f"{name} was claimed by a newer session")
+                removed = False
+            else:
+                remove_output(name)
+        except (SessionError, OSError) as exc:
             warnings.append(str(exc))
             removed = False
 
