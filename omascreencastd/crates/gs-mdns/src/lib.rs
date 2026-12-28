@@ -19,6 +19,14 @@
 //! dead host until the record's TTL runs out. Withdrawal is best-effort:
 //! failing to send a goodbye must not turn a clean daemon stop into an error.
 //!
+//! # Registration is watched, not assumed
+//!
+//! `register` only acknowledges the command; asynchronous failures (a name
+//! conflict, an interface loss) surface later on the daemon's monitor
+//! channel. A monitor thread keeps that receiver observed for the responder's
+//! lifetime and re-announces on error, because a silent failure would leave
+//! the daemon believing it advertises while Moonlight never discovers it.
+//!
 //! # Discovery is not advertised as a dependency
 //!
 //! Nothing here browses. The panel is the advertiser and the TV is the client,
@@ -28,9 +36,11 @@
 #![deny(missing_docs)]
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{DaemonEvent, Receiver, ServiceDaemon, ServiceInfo};
 
 /// One TXT record entry, in wire order.
 pub type TxtRecord = (String, String);
@@ -164,8 +174,10 @@ pub fn probe() -> Result<(), AdvertiseError> {
 ///
 /// Holds the responder alive; dropping the advertiser withdraws the service.
 pub struct Advertiser {
-    daemon: ServiceDaemon,
+    daemon: Arc<ServiceDaemon>,
     fullname: String,
+    /// The daemon-event monitor, joined on drop.
+    monitor: Option<JoinHandle<()>>,
     /// Guards against a double unregister from `shutdown` followed by `Drop`.
     withdrawn: Mutex<bool>,
 }
@@ -181,6 +193,10 @@ impl std::fmt::Debug for Advertiser {
 impl Advertiser {
     /// Start a responder and publish `advertisement`.
     ///
+    /// A monitor thread observes the responder's event channel for the
+    /// advertisement's lifetime, so asynchronous registration failures are
+    /// re-announced instead of silently leaving the host undiscoverable.
+    ///
     /// # Errors
     ///
     /// [`AdvertiseError`] when the responder cannot start or the service
@@ -188,14 +204,37 @@ impl Advertiser {
     pub fn start(advertisement: &Advertisement) -> Result<Self, AdvertiseError> {
         let info = advertisement.service_info()?;
         let fullname = info.get_fullname().to_owned();
-        let daemon =
-            ServiceDaemon::new().map_err(|error| AdvertiseError::Daemon(error.to_string()))?;
+        let daemon = Arc::new(
+            ServiceDaemon::new().map_err(|error| AdvertiseError::Daemon(error.to_string()))?,
+        );
         daemon
-            .register(info)
+            .register(info.clone())
             .map_err(|error| AdvertiseError::Register(error.to_string()))?;
+        // The daemon's own re-announce covers interface changes; what is left
+        // to observe here is the error channel, which `register` itself
+        // cannot report.
+        let monitor = match daemon.monitor() {
+            Ok(receiver) => {
+                let daemon = Arc::clone(&daemon);
+                let watched_name = fullname.clone();
+                Some(
+                    std::thread::Builder::new()
+                        .name(String::from("osc-mdns-watch"))
+                        .spawn(move || monitor_registration(receiver, daemon, info, watched_name))
+                        .map_err(|error| AdvertiseError::Daemon(error.to_string()))?,
+                )
+            }
+            Err(error) => {
+                // Monitoring is an enhancement, not a requirement: the
+                // advertisement itself is live either way.
+                eprintln!("omascreencastd: mdns event monitoring unavailable: {error}");
+                None
+            }
+        };
         Ok(Self {
             daemon,
             fullname,
+            monitor,
             withdrawn: Mutex::new(false),
         })
     }
@@ -228,7 +267,67 @@ impl Advertiser {
 impl Drop for Advertiser {
     fn drop(&mut self) {
         self.shutdown();
+        // Shutting the responder down closes its event channel, which ends
+        // the monitor; join it so no thread outlives the advertiser.
         let _ = self.daemon.shutdown();
+        if let Some(monitor) = self.monitor.take() {
+            let _ = monitor.join();
+        }
+    }
+}
+
+/// How many times a failed advertisement is re-announced before giving up
+/// until the next error event.
+const REREGISTER_ATTEMPTS: u32 = 3;
+
+/// The backoff before the first re-announce attempt; each further attempt
+/// waits twice as long.
+const REREGISTER_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Whether an mDNS daemon event calls for a re-announce.
+///
+/// Only an error does: the daemon re-announces on its own when interfaces
+/// change (`IpAdd`/`IpDel`), and resolves name conflicts by renaming, so
+/// everything else is informational.
+fn event_needs_reregister(event: &DaemonEvent) -> bool {
+    matches!(event, DaemonEvent::Error(_))
+}
+
+/// Observe the responder's event channel for the advertisement's lifetime.
+///
+/// On an error the advertisement is withdrawn and published again, a few
+/// times with backoff — a name conflict or an interface loss otherwise
+/// silently leaves the daemon advertising nothing while believing it does.
+/// The loop ends when the responder shuts down and closes the channel.
+///
+/// This crate has no logging dependency, so the events an operator must see
+/// go to stderr with the daemon's prefix; informational events are dropped.
+fn monitor_registration(
+    receiver: Receiver<DaemonEvent>,
+    daemon: Arc<ServiceDaemon>,
+    info: ServiceInfo,
+    fullname: String,
+) {
+    while let Ok(event) = receiver.recv() {
+        if !event_needs_reregister(&event) {
+            continue;
+        }
+        let DaemonEvent::Error(error) = &event else {
+            continue;
+        };
+        eprintln!("omascreencastd: mdns reported an error ({error}); re-announcing the service");
+        for attempt in 1..=REREGISTER_ATTEMPTS {
+            std::thread::sleep(REREGISTER_BACKOFF * 2u32.pow(attempt - 1));
+            // Withdraw first so a half-updated record set is not left behind;
+            // the goodbye is best-effort, exactly as on shutdown.
+            let _ = daemon.unregister(&fullname);
+            match daemon.register(info.clone()) {
+                Ok(()) => break,
+                Err(error) => {
+                    eprintln!("omascreencastd: mdns re-announce failed: {error}");
+                }
+            }
+        }
     }
 }
 
@@ -357,5 +456,27 @@ mod tests {
         advertisement.hostname = String::new();
         let info = advertisement.service_info().unwrap();
         assert_eq!(info.get_fullname(), format!(".{SERVICE_TYPE}"));
+    }
+
+    #[test]
+    fn only_an_error_event_calls_for_a_re_announce() {
+        assert!(event_needs_reregister(&DaemonEvent::Error(
+            mdns_sd::Error::Msg(String::from("name conflict"))
+        )));
+        // The responder handles interface changes and name conflicts itself;
+        // those events are informational.
+        assert!(!event_needs_reregister(&DaemonEvent::IpAdd(
+            std::net::IpAddr::from([192, 168, 1, 2])
+        )));
+        assert!(!event_needs_reregister(&DaemonEvent::IpDel(
+            std::net::IpAddr::from([192, 168, 1, 2])
+        )));
+        assert!(!event_needs_reregister(&DaemonEvent::Announce(
+            String::from("host._nvstream._tcp.local."),
+            String::from("192.168.1.2:47989")
+        )));
+        assert!(!event_needs_reregister(&DaemonEvent::Respond(
+            String::from("wlan0")
+        )));
     }
 }
