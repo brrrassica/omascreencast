@@ -62,6 +62,22 @@ const DIR_MODE: u32 = 0o700;
 /// buffering more would convert a panel bug into daemon memory growth.
 pub const SUBSCRIBER_QUEUE: usize = 64;
 
+/// How many connection attempts a bind makes before declaring a socket stale.
+///
+/// One refused connect is not proof a socket is dead: a live daemon can
+/// briefly refuse while its backlog is full.
+const STALE_PROBE_ATTEMPTS: usize = 3;
+
+/// How long to wait between those connection attempts.
+const STALE_PROBE_RETRY: Duration = Duration::from_millis(50);
+
+/// How long a subscriber write may block before the subscriber is treated as
+/// disconnected.
+///
+/// A reader-stopped subscriber wedges `write_all` on a full socket buffer
+/// otherwise, and the writer thread would never return.
+const SUBSCRIBER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Why the IPC socket could not be set up or used.
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
@@ -211,13 +227,23 @@ impl IpcServer {
         }
 
         if path.exists() {
-            match UnixStream::connect(&path) {
+            match probe_socket(&path) {
                 // Something answered: refuse to steal a live socket.
-                Ok(_) => return Err(IpcError::AlreadyRunning(path)),
+                Ok(true) => return Err(IpcError::AlreadyRunning(path)),
                 // Nothing is listening: the file is stale and safe to replace.
-                Err(_) => {
+                // Re-check before binding anyway — if another process bound a
+                // fresh socket in between, the race must end in
+                // `AlreadyRunning`, not in a stolen socket.
+                Ok(false) => {
                     std::fs::remove_file(&path)?;
+                    if path.exists() {
+                        return Err(IpcError::AlreadyRunning(path));
+                    }
                 }
+                // A condition this bind knows nothing about (permissions,
+                // resource exhaustion) against a socket that may well be live:
+                // refuse rather than delete a file two daemons would race for.
+                Err(error) => return Err(IpcError::Io(error)),
             }
         }
 
@@ -277,6 +303,29 @@ impl Drop for IpcServer {
     }
 }
 
+/// Probe the socket at `path`.
+///
+/// Returns `Ok(true)` when something answered (a live daemon owns the path),
+/// `Ok(false)` when repeated connects were refused (nothing is listening, so
+/// the file is stale), and the error for anything else: a transient condition
+/// against a socket that may be live must not delete the file.
+fn probe_socket(path: &Path) -> Result<bool, std::io::Error> {
+    for attempt in 0..STALE_PROBE_ATTEMPTS {
+        match UnixStream::connect(path) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                if attempt + 1 < STALE_PROBE_ATTEMPTS {
+                    thread::sleep(STALE_PROBE_RETRY);
+                } else {
+                    return Ok(false);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 /// Accept connections until the shutdown flag is set.
 fn accept_loop(listener: &UnixListener, hub: &IpcHub, shutdown: &AtomicBool) {
     while !shutdown.load(Ordering::SeqCst) {
@@ -308,7 +357,13 @@ fn accept_loop(listener: &UnixListener, hub: &IpcHub, shutdown: &AtomicBool) {
 /// a kernel buffer and stall the daemon while it writes.
 fn serve_connection(stream: UnixStream, receiver: Receiver<IpcEvent>) {
     let mut writer = match stream.try_clone() {
-        Ok(writer) => writer,
+        Ok(writer) => {
+            // A subscriber that stopped reading fills its socket buffer and
+            // wedges `write_all` forever; the timeout turns that stall into a
+            // disconnect so the thread can end.
+            let _ = writer.set_write_timeout(Some(SUBSCRIBER_WRITE_TIMEOUT));
+            writer
+        }
         Err(_) => return,
     };
     let _reader = thread::Builder::new()
@@ -326,6 +381,8 @@ fn serve_connection(stream: UnixStream, receiver: Receiver<IpcEvent>) {
             continue;
         };
         line.push(b'\n');
+        // A write timeout surfaces as an error (WouldBlock on Unix), so it is
+        // handled the same way as a dead socket: the subscriber is dropped.
         if writer.write_all(&line).is_err() || writer.flush().is_err() {
             return;
         }
@@ -475,6 +532,8 @@ mod tests {
         let (_dir, server, path) = temp_server();
         let result = IpcServer::bind(path.clone(), IpcHub::new());
         assert!(matches!(result, Err(IpcError::AlreadyRunning(_))));
+        // The refusal must not touch the live daemon's socket file.
+        assert!(path.exists());
         drop(server);
     }
 
@@ -492,6 +551,71 @@ mod tests {
         assert!(path.exists());
         let server = IpcServer::bind(path.clone(), IpcHub::new()).unwrap();
         assert_eq!(server.path(), path);
+        // The stale file was replaced by a served socket, not left in place.
+        assert!(UnixStream::connect(&path).is_ok());
+    }
+
+    #[test]
+    fn a_socket_that_cannot_be_probed_is_not_stolen() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = socket_path_for(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let _listener = UnixListener::bind(&path).unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Under root the mode does not block the connect, and the error kind
+        // the bind must refuse to act on never appears.
+        let blocked = UnixStream::connect(&path).is_err();
+        if !blocked {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            eprintln!("skipping: connect is not blocked by the socket mode here");
+            return;
+        }
+        // A connect error that is not a refusal may mean a live daemon behind
+        // a transient condition: the bind must fail without deleting the
+        // socket file, or two daemons would race for the path.
+        let result = IpcServer::bind(path.clone(), IpcHub::new());
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        assert!(matches!(result, Err(IpcError::Io(_))));
+        assert!(path.exists(), "the socket file must survive a failed probe");
+    }
+
+    #[test]
+    fn a_stalled_subscriber_writer_disconnects_instead_of_wedging() {
+        use gs_proto::ipc::phase;
+        use std::sync::mpsc;
+
+        let (daemon, _subscriber) = UnixStream::pair().unwrap();
+        let (sender, receiver) = mpsc::sync_channel(SUBSCRIBER_QUEUE);
+        let worker = thread::spawn(move || serve_connection(daemon, receiver));
+        // The peer never reads, and each event is large enough that the
+        // writes run past the kernel's socket buffer: without the write
+        // timeout, `write_all` would block here forever.
+        let detail = "x".repeat(64 * 1024);
+        for _ in 0..SUBSCRIBER_QUEUE {
+            let _ = sender.send(IpcEvent::session_phase(
+                "HEADLESS-1",
+                phase::CASTING,
+                Some(detail.clone()),
+            ));
+        }
+        drop(sender);
+        let (done, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(worker.join());
+        });
+        // `write_all` may partially fill the buffer before the attempt that
+        // times out, so the disconnect can take about twice the timeout;
+        // anything past that means the writer wedged forever.
+        assert!(
+            done_rx
+                .recv_timeout(SUBSCRIBER_WRITE_TIMEOUT * 3 + Duration::from_secs(5))
+                .is_ok(),
+            "the subscriber writer must end instead of wedging inside write_all"
+        );
     }
 
     #[test]
