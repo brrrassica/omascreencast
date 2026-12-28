@@ -76,6 +76,10 @@ Item {
   // A trial requested while another is active waits here until its revert
   // finishes, so the new baseline never includes an unconfirmed layout.
   property var pendingTrial: null
+  // An apply requested while the previous apply process is still winding
+  // down (its exit can precede its stdout) waits here; displayApplyProc's
+  // onExited drains it so the caller's request is not silently dropped.
+  property var pendingApply: null
   property int trialSeconds: 15
   readonly property bool trialActive: trialLayout !== null
   // --- Google TV remote (tv_remote.py / cast_engine.py remote) -----------
@@ -96,6 +100,11 @@ Item {
   // while it still belongs to the drop that launched it.
   property int sessionOp: 0
   property int keepOp: -1
+  // Reconcile/rearrange carry the generation they were spawned under, so a
+  // slow result from before a create/remove cannot clobber the new session
+  // state (a stale reconcile would null activeSession mid-start).
+  property int reconcileOp: 0
+  property int rearrangeOp: 0
   readonly property bool disconnected: activeSession !== null
     && String(activePhase) === "disconnected"
   // Manually entered receivers survive every watcher snapshot; the engine
@@ -575,6 +584,12 @@ Item {
     if (!payload) return
     if (displayApplyProc.running) {
       if (force) pendingRevertPayload = payload
+      // The previous run's stdout may not have been processed yet (its exit
+      // clears `running` first), so a plain apply here could be dropped.
+      // Queue it; the process's onExited applies it once displayBusy
+      // settles. A trial that already owns the display keeps the old
+      // behaviour of dropping the underneath request.
+      else if (pendingTrial === null && trialLayout === null) pendingApply = payload
       return
     }
     if (displayBusy && force !== true) return
@@ -703,6 +718,7 @@ Item {
     // the daemon's output.
     if (!legacyTransport) return
     if (sessionBusy || reconcileProc.running) return
+    reconcileOp = sessionOp
     reconcileProc.command = [pythonPath, sessionScript, "reconcile"]
     reconcileProc.running = true
   }
@@ -1060,6 +1076,7 @@ Item {
   function runRearrange() {
     if (!legacyTransport) return
     if (rearrangeProc.running) return
+    rearrangeOp = sessionOp
     rearrangeProc.command = [pythonPath, sessionScript, "rearrange"]
     rearrangeProc.running = true
   }
@@ -1399,6 +1416,10 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // A newer create/remove owns the session now; applying this older
+        // reconcile would overwrite its record with a stale (often empty)
+        // one and blank the session card mid-start.
+        if (root.reconcileOp !== root.sessionOp) return
         var r = Model.parseSession(text)
         root.activeSession = r.active
         root.sessionOrphans = r.orphans
@@ -1423,6 +1444,7 @@ Item {
   Process {
     id: createProc
     stdout: StdioCollector {
+      id: createStdout
       waitForEnd: true
       onStreamFinished: {
         var r = Model.parseSession(text)
@@ -1444,17 +1466,22 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
-    onExited: if (root.sessionBusy) {
-      // No parsable result (spawn failure, crash before printing JSON):
-      // run the same cleanup as the ok:false branch.
-      root.sessionBusy = false
-      root.handleCreateFailed("")
+    onExited: {
+      // Exit can fire before the stdout collector finishes, so a result may
+      // already be parsed and handled: only a run without any stdout is a
+      // real failure (spawn failure, crash before printing JSON), and it
+      // runs the same cleanup as the ok:false branch.
+      if (root.sessionBusy && createStdout.text.trim() === "") {
+        root.sessionBusy = false
+        root.handleCreateFailed("")
+      }
     }
   }
 
   Process {
     id: removeProc
     stdout: StdioCollector {
+      id: removeStdout
       waitForEnd: true
       onStreamFinished: {
         var r = Model.parseSession(text)
@@ -1494,15 +1521,19 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
     }
-    onExited: if (root.sessionBusy) {
-      // No parsable result: treat the stop as failed as well.
-      root.sessionBusy = false
-      if (root.handlingDrop && root.pendingReconnectDevice !== null)
-        root.handleDropRemoveFailed("")
-      else
-        root.handleStopFailed("")
-      root.refreshMonitors()
-      root.reconcileSession()
+    onExited: {
+      // Same ordering race as createProc: a stop whose result was already
+      // parsed by the stdout collector must not be re-reported as a failure.
+      if (root.sessionBusy && removeStdout.text.trim() === "") {
+        // No parsable result: treat the stop as failed as well.
+        root.sessionBusy = false
+        if (root.handlingDrop && root.pendingReconnectDevice !== null)
+          root.handleDropRemoveFailed("")
+        else
+          root.handleStopFailed("")
+        root.refreshMonitors()
+        root.reconcileSession()
+      }
     }
   }
 
@@ -1641,7 +1672,14 @@ Item {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") root.displayError = text.trim()
     }
-    onExited: if (root.displayBusy) root.displayBusy = false
+    onExited: {
+      if (root.displayBusy) root.displayBusy = false
+      // Drain an apply queued while this run was still winding down; force
+      // bypasses the (possibly not yet cleared) displayBusy gate.
+      var queued = root.pendingApply
+      root.pendingApply = null
+      if (queued !== null) root.applyDisplayRule(queued, true)
+    }
   }
 
   // M6 layout trial countdown (auto-revert when it reaches zero).
@@ -1719,6 +1757,9 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // Same staleness guard as the reconcile result: a rearrange that was
+        // spawned before a create/remove must not overwrite the new session.
+        if (root.rearrangeOp !== root.sessionOp) return
         var r = Model.parseSession(text)
         if (r.ok && r.active) root.activeSession = r.active
         else if (r.error !== "") root.lastError = r.error
