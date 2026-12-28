@@ -583,6 +583,38 @@ impl Connection {
         // A fresh flag is needed if PLAY comes again after TEARDOWN.
         self.stop_capture = Arc::new(AtomicBool::new(false));
     }
+
+    /// Reap a capture run that already ended on its own, keeping the rest of
+    /// the stream state.
+    ///
+    /// A capture thread that finished — a compositor error ended the run, or
+    /// the session was cancelled through `/cancel` or IPC without any client
+    /// sending `TEARDOWN` — still occupies the slot, and a `PLAY` that saw
+    /// `Some` would answer `200 OK` without ever starting an encoder: the
+    /// client hangs on a black stream. The dead run is joined and its
+    /// ping-learned addresses are cleared, while the sockets and the
+    /// SETUP-negotiated settings stay: a reconnecting client reuses the same
+    /// preferred media ports on its next `SETUP`, so the next `PLAY` can
+    /// start a fresh pipeline without one.
+    fn reap_finished_capture(&mut self) {
+        let finished = self
+            .capture_thread
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+            || self
+                .audio_thread
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished);
+        if finished {
+            // This stops the run's ping readers with the same flag and joins
+            // every thread of it, live or not: an audio thread that outlived
+            // a dead capture would otherwise compete with the next run's
+            // readers for the same socket's pings.
+            self.stop_capture();
+            self.client_video_addr = None;
+            self.client_audio_addr = None;
+        }
+    }
 }
 
 fn serve_connection(
@@ -874,6 +906,10 @@ fn play_with(
     let Some(active) = connection.sessions.active() else {
         return Response::new(404, "Not Found");
     };
+    // A capture run that ended on its own still occupies the slot; reap it
+    // so this PLAY starts a fresh pipeline instead of answering `200 OK`
+    // with nothing behind it.
+    connection.reap_finished_capture();
     if connection.capture_thread.is_none() {
         // A reconnecting client clears the window as soon as it plays again.
         connection.sessions.clear_disconnected();
@@ -1906,6 +1942,102 @@ mod tests {
             other => panic!("unexpected IPC event: {other:?}"),
         }
         assert!(events.try_recv().is_err());
+    }
+
+    /// A capture spawner that stands in for a run which finishes at once: the
+    /// compositor-error or cancelled-session shape the `PLAY` path must
+    /// recover from.
+    fn spawn_instant_run(pipeline: Pipeline) -> io::Result<JoinHandle<()>> {
+        thread::Builder::new()
+            .name(String::from("osc-capture-test"))
+            .spawn(move || {
+                let _ = pipeline;
+            })
+    }
+
+    /// A capture spawner whose run stays alive until its stop flag flips, so
+    /// a running pipeline can be told apart from a dead one.
+    fn spawn_parked_run(pipeline: Pipeline) -> io::Result<JoinHandle<()>> {
+        thread::Builder::new()
+            .name(String::from("osc-capture-test"))
+            .spawn(move || {
+                while !pipeline.stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+    }
+
+    #[test]
+    fn play_after_a_finished_capture_reaps_the_dead_run_and_starts_a_new_one() {
+        let (sessions, mut connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
+        setup
+            .headers
+            .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5000-5001");
+        assert_eq!(handle_request(&mut connection, &setup).status, 200);
+
+        let first = play_with(&mut connection, |response| response, spawn_instant_run);
+        assert_eq!(first.status, 200);
+        // The run ends on its own (a compositor error, or the session was
+        // cancelled through /cancel or IPC, which never touch the
+        // Connection): the slot stays filled but the thread is done.
+        loop {
+            if connection
+                .capture_thread
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // What a finished run leaves behind: an address learned from its
+        // pings, and the slot a naive PLAY would refuse to start.
+        connection.client_video_addr =
+            Some(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 9), 5000)));
+
+        let second = play_with(&mut connection, |response| response, spawn_parked_run);
+        assert_eq!(second.status, 200);
+        // The slot now holds a live run, not the finished one: a fresh
+        // pipeline started instead of answering `200 OK` with nothing behind
+        // it.
+        assert!(
+            !connection.capture_thread.as_ref().unwrap().is_finished(),
+            "the dead run must be reaped, not answered with a black stream"
+        );
+        // The stale address is cleared, so the fresh run learns it from the
+        // reconnecting client's pings instead.
+        assert_eq!(connection.client_video_addr, None);
+        // Join the fresh run so the test leaves no thread behind.
+        connection.reset();
+    }
+
+    #[test]
+    fn play_while_a_capture_is_running_keeps_it() {
+        let (sessions, mut connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
+        setup
+            .headers
+            .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5000-5001");
+        assert_eq!(handle_request(&mut connection, &setup).status, 200);
+        assert_eq!(
+            play_with(&mut connection, |response| response, spawn_parked_run).status,
+            200
+        );
+        let stop_of_the_run = Arc::clone(&connection.stop_capture);
+        assert_eq!(
+            play_with(&mut connection, |response| response, spawn_parked_run).status,
+            200
+        );
+        // A duplicate PLAY must not tear the live run down: the stop flag the
+        // run holds is still the one the connection holds, and the learned
+        // address is untouched.
+        assert!(Arc::ptr_eq(&connection.stop_capture, &stop_of_the_run));
+        assert!(!connection.capture_thread.as_ref().unwrap().is_finished());
+        // Join the parked run so the test leaves no thread behind.
+        connection.reset();
     }
 
     #[test]

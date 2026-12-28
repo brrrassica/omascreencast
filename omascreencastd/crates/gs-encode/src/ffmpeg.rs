@@ -12,9 +12,24 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::annexb::{AccessUnitAssembler, AnnexBSplitter};
 use crate::{EncodeError, Encoder, EncoderConfig};
+
+/// How long [`Encoder::stop`] waits for the child to exit on its own before
+/// killing it.
+///
+/// `stop` runs while the caller's locks are held — the RTSP connection mutex
+/// on the daemon path, which every request of the stream plane waits on — so a
+/// child that ignores a closed stdin must not be able to freeze the whole
+/// plane. Two seconds is far longer than a healthy `ffmpeg` needs to flush and
+/// exit, and far shorter than a client's patience.
+const ENCODER_EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// How often [`Encoder::stop`] checks whether the child exited during the
+/// grace window.
+const ENCODER_EXIT_POLL: Duration = Duration::from_millis(10);
 
 /// The `ffmpeg` child encoder.
 ///
@@ -249,9 +264,38 @@ impl Encoder for FfmpegChild {
     }
 
     fn stop(&mut self) -> Result<(), EncodeError> {
+        // Closing the input asks `ffmpeg` to flush and exit on its own. The
+        // wait is bounded: if the grace expires the child is killed and
+        // waited for, exactly as `Drop` does, so a wedged encoder cannot
+        // deadlock the thread that calls this.
         drop(self.stdin.take());
         let status = match self.child.take() {
-            Some(mut child) => Some(child.wait().map_err(EncodeError::Io)?),
+            Some(mut child) => {
+                let deadline = Instant::now() + ENCODER_EXIT_GRACE;
+                let mut exited = None;
+                while exited.is_none() && Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(status)) => exited = Some(status),
+                        Ok(None) => thread::sleep(ENCODER_EXIT_POLL),
+                        Err(error) => {
+                            // The wait itself failed; make sure the child
+                            // cannot outlive the encoder before reporting it.
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            self.join_reader();
+                            self.config = None;
+                            return Err(EncodeError::Io(error));
+                        }
+                    }
+                }
+                match exited {
+                    Some(status) => Some(status),
+                    None => {
+                        let _ = child.kill();
+                        Some(child.wait().map_err(EncodeError::Io)?)
+                    }
+                }
+            }
             None => None,
         };
         self.join_reader();
@@ -446,5 +490,51 @@ mod tests {
             encoder.write_frame(&[0; 4]),
             Err(EncodeError::FrameSize { .. })
         ));
+    }
+
+    #[test]
+    fn stop_returns_a_child_that_exits_on_a_closed_input() {
+        use std::process::Stdio;
+        let mut encoder = FfmpegChild::new();
+        // `cat` exits as soon as its input ends, which is the healthy shape:
+        // stop must reap it through the bounded wait, not the kill path.
+        encoder.child = Some(
+            Command::new("cat")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let started = Instant::now();
+        assert!(encoder.stop().is_ok());
+        assert!(started.elapsed() < ENCODER_EXIT_GRACE);
+    }
+
+    #[test]
+    fn stop_kills_a_child_that_ignores_the_closed_input() {
+        use std::process::Stdio;
+        let mut encoder = FfmpegChild::new();
+        // `sleep` never reads its input and ignores the closed stdin: the
+        // wedged-encoder shape. The unbounded wait this test replaces would
+        // block for the full 30 seconds inside the connection mutex.
+        encoder.child = Some(
+            Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let started = Instant::now();
+        let result = encoder.stop();
+        // The kill is reported as a failed child, not a hang.
+        assert!(matches!(result, Err(EncodeError::ChildFailed(_))));
+        assert!(started.elapsed() >= ENCODER_EXIT_GRACE);
+        assert!(
+            started.elapsed() < ENCODER_EXIT_GRACE + Duration::from_secs(5),
+            "the grace must end in a kill, not an unbounded wait"
+        );
     }
 }
