@@ -1163,6 +1163,21 @@ Item {
     }
   }
 
+  // A daemon that never replies would latch gsControlBusy and stop the whole
+  // command queue from draining. Give an in-flight command 90 s, then requeue
+  // it and tell the operator why nothing moved.
+  Timer {
+    id: gsControlWatchdog
+    interval: 90000
+    repeat: false
+    running: root.gsControlBusy
+    onTriggered: {
+      if (!root.gsControlBusy) return
+      root.gsResetControl()
+      root.gsNotice = "daemon did not respond"
+    }
+  }
+
   Timer {
     interval: 3000
     repeat: true
@@ -1623,6 +1638,24 @@ Item {
     onExited: if (root.sessionBusy) root.sessionBusy = false
   }
 
+  // A helper that hangs would latch sessionBusy forever, disabling every row
+  // and button. Give each serialized session operation 90 s, then kill the
+  // process so its normal exit path runs the failure cleanup. The bindings
+  // re-arm on every new run and cancel themselves when the operation ends.
+  Timer {
+    id: createWatchdog
+    interval: 90000
+    running: root.sessionBusy && createProc.running
+    onTriggered: if (createProc.running) createProc.signal("SIGKILL")
+  }
+
+  Timer {
+    id: removeWatchdog
+    interval: 90000
+    running: root.sessionBusy && removeProc.running
+    onTriggered: if (removeProc.running) removeProc.signal("SIGKILL")
+  }
+
   // --- monitor arranger (M4) --------------------------------------------
   Process {
     id: displayRulesProc
@@ -1680,6 +1713,15 @@ Item {
       root.pendingApply = null
       if (queued !== null) root.applyDisplayRule(queued, true)
     }
+  }
+
+  // Same watchdog as the session ops: a hung hyprctl apply would latch
+  // displayBusy and freeze every layout control.
+  Timer {
+    id: displayApplyWatchdog
+    interval: 90000
+    running: displayApplyProc.running
+    onTriggered: if (displayApplyProc.running) displayApplyProc.signal("SIGKILL")
   }
 
   // M6 layout trial countdown (auto-revert when it reaches zero).
