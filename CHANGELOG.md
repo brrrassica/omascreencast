@@ -6,6 +6,96 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-29
+
+Hardening release from three complete self-audit passes: 44 fixes across
+the plugin UI, the legacy Chromecast engine, and the GameStream daemon,
+each with regression tests (341 Python, 9 Node, 444 Rust). No new
+features; a healthy stream behaves as before.
+
+### GameStream daemon
+
+- **A wedged or dead encoder no longer freezes a session forever.** The
+  capture thread now drains the encoder with a bounded teardown, a stall
+  watchdog kills and restarts an encoder that stops producing frames
+  (staying armed through slow starts), and a finished pipeline is treated
+  as absent instead of blocking reconnects.
+
+- **Stuck and hostile clients recover.** A client that accepts RTSP but
+  never connects is detected and its session freed; idle control
+  connections are capped; lost frames are recovered with a bounded
+  IDR-restart and media re-pinning after a disconnect; RTP timestamps stay
+  monotonic across reconnects.
+
+- **Pairing and crypto tightened.** The client certificate is anchored
+  only after the proof verifies, salts are capped, a client may only
+  unpair itself, control-channel replays are rejected, and a failed
+  pairing proof now tells the panel instead of failing silently.
+
+- **Housekeeping.** mDNS registration is observed and re-announced with
+  backoff on failure, FEC counters and control payload lengths are
+  clamped, the IPC layer no longer steals a live socket and bounds
+  subscriber writes, HTTP requests are method-validated, and the
+  stale-probe window arithmetic is documented correctly.
+
+### Plugin UI (Service/Panel/Model)
+
+- **Operations can no longer latch forever.** Watchdogs bound session,
+  display and pairing operations (90 s ops, 380 s pairing, 30 s remote
+  keys) and kill wedged helper processes; silent process deaths recover;
+  stdout/exit result races are ordered explicitly.
+
+- **The bar and panel tell the truth.** An active Moonlight session now
+  drives the bar state and elapsed timer instead of rendering as idle;
+  remote key sends that cannot complete surface a notice instead of
+  dropping presses; discovery failures retry with a bounded series that
+  manual restarts cannot accidentally lift.
+
+- **Pairing requests are honest.** The pending list refreshes on a 30 s
+  cadence against the 300 s TTL, approved-but-uncompleted requests show
+  "Waiting for TV…", a rejected PIN clears the field with an error, and
+  list refreshes no longer steal focus or typed PINs.
+
+- **Settings and first-run are protected.** A popup's first save can no
+  longer write a partial entry over the user's tuned settings, a crashed
+  dependency check no longer blocks the panel forever, setup failures are
+  surfaced explicitly, the daemon respawn loop is bounded, and switching
+  away from the legacy transport stops a live cast instead of orphaning
+  it.
+
+- **The TV remote is resilient.** The remote is transport-gated, an
+  in-flight pairing is cancelled before switching targets, pairing and
+  key sends are cancellable, and typed fields no longer double-handle
+  keys.
+
+### Legacy Chromecast engine
+
+- **Pipeline failures are terminal and diagnosable.** A corrupt or
+  truncated fMP4 box now raises a terminal error (error phase + encoder
+  terminate) instead of silently stopping the drain and wedging the
+  capture; capture stderr is kept in `capture.log` and surfaced in the
+  error detail; a missing Wayland environment fails fast with a clear
+  message.
+
+- **Resource bounds.** HLS keep-alive connections time out and error
+  responses (including 404s) carry CORS headers; a stop during the ~50 s
+  startup is honoured instead of leaking the pipeline; a receiver whose
+  Cast channel dies is noticed via connection status instead of encoding
+  into the void.
+
+- **Corrections.** `wl-screenrec --bitrate` is now converted to the
+  bytes/s unit it expects (it was passing bits/s values, capping at an
+  eighth of the intent); the blocked-reload wait path is covered by
+  tests; the stream log is bounded and truncation-safe; session identity
+  and ownership checks run ahead of destructive steps; failures report
+  honestly as `stopped` or `error`.
+
+### Packaging and docs
+
+- Manifest, README and packaging aligned with shipped behavior; the
+  smoke harness and test suites no longer touch real user state or the
+  network.
+
 ## [0.2.3] - 2026-12-17
 
 TV capability release: 1440p60 and 4K30 ceilings with per-mode bitrate
