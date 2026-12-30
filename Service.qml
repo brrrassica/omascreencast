@@ -597,6 +597,18 @@ Item {
     if (legacyTransport && !legacyActive) {
       legacyActive = true
       runDoctor()
+      // A reconnect promised before a transport round-trip survives the
+      // trip: re-arm it with the normal backoff when its target is still
+      // listed (discovery may have swept it away meanwhile), otherwise
+      // drop the stale intent instead of reconnecting to a ghost.
+      if (pendingReconnectDevice !== null) {
+        if (autoReconnect && deviceStillListed(pendingReconnectDevice))
+          scheduleReconnect()
+        else {
+          pendingReconnectDevice = null
+          reconnectAttempts = 0
+        }
+      }
       // When a daemon session is still live, the queued gameStream shutdown
       // has not finished yet: reconciling now would classify the daemon's
       // own HEADLESS output as an orphan (unknown pid, not a cast_engine
@@ -608,11 +620,11 @@ Item {
     }
     if (legacyTransport || !legacyActive) return
     legacyActive = false
-    // Leaving legacy also disarms any promised auto-reconnect: its
-    // reconnectTimer would fire into connectDevice (now transport-gated),
-    // and a refused disconnect must not be able to leave it armed.
+    // Leaving legacy also disarms the promised auto-reconnect's timer: its
+    // next firing would hit connectDevice's transport gate and be refused.
+    // The pending target itself survives the round-trip so returning to
+    // the Chromecast transport can re-arm it (see the re-entry branch).
     reconnectTimer.stop()
-    pendingReconnectDevice = null
     // Leaving the Chromecast transport orphans a live cast: the engine that
     // owns the session is being stopped, so stop the cast through the
     // normal disconnect path instead of leaving a frozen fictitious
@@ -631,6 +643,20 @@ Item {
     if (statusProc.running) statusProc.running = false
     if (rearrangeProc.running) rearrangeProc.running = false
     stopEvents()
+  }
+
+  // True when the device is still in the live discovery list, matched the
+  // way sessions match devices: by uuid, or by host for a manual entry
+  // (which carries none).
+  function deviceStillListed(target) {
+    if (!target) return false
+    var uuid = String(target.uuid || "")
+    var host = String(target.host || "")
+    for (var i = 0; i < devices.length; i++) {
+      if (uuid !== "" && String(devices[i].uuid || "") === uuid) return true
+      if (host !== "" && String(devices[i].host || "") === host) return true
+    }
+    return false
   }
 
   function connectOptions() {
@@ -956,7 +982,13 @@ Item {
   // by an early-return guard (no device, busy, or an active session). The IPC
   // start handler relies on this to report failure instead of a false success.
   function connectDevice(device, options, retry) {
-    if (!legacyTransport) return false
+    if (!legacyTransport) {
+      // The gate used to return before setting lastError, so the IPC start
+      // handler answered with whatever stale error was standing. Record
+      // the refusal like the other guarded paths record theirs.
+      lastError = "Chromecast transport not active"
+      return false
+    }
     if (!device || sessionBusy) return false
     if (casting) {
       lastError = "Disconnect the active session first"
