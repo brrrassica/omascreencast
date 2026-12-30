@@ -29,6 +29,7 @@ use gs_crypto::certificate_fingerprint;
 use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
 
 use crate::handlers::{self, Peer, Response};
+use crate::limiter::{ConnectionLimiter, MAX_HTTP_CONNECTIONS};
 use crate::request::read_request;
 use crate::state::DaemonState;
 
@@ -137,16 +138,35 @@ fn accept_loop(
     state: DaemonState,
     shutdown: Arc<AtomicBool>,
 ) {
+    // Live connection count, so a dribbling client cannot pin an unbounded
+    // number of threads or file descriptors. Shared with the plaintext
+    // discovery listener only through each listener's own limiter; the cap
+    // mirrors the RTSP listener's per-listener accounting.
+    let limiter = ConnectionLimiter::new(MAX_HTTP_CONNECTIONS);
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, address)) => {
+                // Refuse, and close at once, when the cap is full: the
+                // fresh connection releases its fd immediately and the
+                // listener stays responsive.
+                let Some(guard) = limiter.try_acquire() else {
+                    tracing::warn!(
+                        cap = MAX_HTTP_CONNECTIONS,
+                        "too many HTTP connections; closing the new one"
+                    );
+                    drop(stream);
+                    continue;
+                };
                 let state = state.clone();
                 let acceptor = Arc::clone(&acceptor);
                 // A failure to spawn must not take the listener down; the next
                 // connection will try again.
                 let _ = thread::Builder::new()
                     .name(String::from("osc-https-conn"))
-                    .spawn(move || serve_connection(stream, address, &acceptor, &state));
+                    .spawn(move || {
+                        serve_connection(stream, address, &acceptor, &state);
+                        drop(guard);
+                    });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(POLL_INTERVAL);

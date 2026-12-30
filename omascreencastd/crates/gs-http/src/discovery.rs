@@ -31,6 +31,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::handlers::{self, Peer, Response};
+use crate::limiter::{ConnectionLimiter, MAX_HTTP_CONNECTIONS};
 use crate::request::read_request;
 use crate::route::Route;
 use crate::state::DaemonState;
@@ -117,13 +118,30 @@ impl Drop for DiscoveryServer {
 }
 
 fn accept_loop(listener: TcpListener, state: DaemonState, shutdown: Arc<AtomicBool>) {
+    // Same connection cap as the trusted listener: discovery is reachable
+    // by every LAN host with no certificate at all, so it is exactly where
+    // an unbounded accept would be cheapest to exploit.
+    let limiter = ConnectionLimiter::new(MAX_HTTP_CONNECTIONS);
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, address)) => {
+                // Over the cap: close immediately so the fd is released
+                // and the listener stays responsive.
+                let Some(guard) = limiter.try_acquire() else {
+                    tracing::warn!(
+                        cap = MAX_HTTP_CONNECTIONS,
+                        "too many discovery connections; closing the new one"
+                    );
+                    drop(stream);
+                    continue;
+                };
                 let state = state.clone();
                 let _ = thread::Builder::new()
                     .name(String::from("osc-discovery-conn"))
-                    .spawn(move || serve_connection(stream, address, &state));
+                    .spawn(move || {
+                        serve_connection(stream, address, &state);
+                        drop(guard);
+                    });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(POLL_INTERVAL);

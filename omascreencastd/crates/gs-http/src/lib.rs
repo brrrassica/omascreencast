@@ -52,6 +52,7 @@
 
 mod discovery;
 mod handlers;
+mod limiter;
 mod query;
 mod request;
 mod route;
