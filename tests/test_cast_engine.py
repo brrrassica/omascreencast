@@ -1246,8 +1246,10 @@ class StreamTerminalPhaseTest(unittest.TestCase):
         self._run(cap_exit=True, state=state, wait_raises=True)
         ff = state["ff"]
         ff.send_signal.assert_called_once_with(signal.SIGINT)
-        ff.wait.assert_called_once_with(timeout=5)
+        ff.wait.assert_any_call(timeout=5)
         ff.kill.assert_called_once()
+        # kill() alone leaves a zombie: the forced kill is reaped afterwards.
+        ff.wait.assert_any_call(timeout=2)
 
     def test_missing_capture_backend_fails_before_binding(self):
         args = argparse.Namespace(

@@ -1219,6 +1219,12 @@ def _teardown(cap, ff, srv, mc, run_dir: Path | None, log: logging.Logger,
                 proc.kill()
             except Exception:  # noqa: BLE001
                 pass
+            # kill() alone leaves a zombie: reap it with a short wait. Best
+            # effort — after SIGKILL the kernel owns the process anyway.
+            try:
+                proc.wait(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
     if srv is not None:
         try:
             srv.shutdown()
