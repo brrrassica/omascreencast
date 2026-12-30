@@ -1363,6 +1363,27 @@ class EngineIdentityGuardTest(unittest.TestCase):
         self.assertTrue(self.state.mark_stopped_if(snapshot, "stopped"))
         self.assertEqual(self.state.load()["active"]["phase"], "stopped")
 
+    def test_guarded_writers_refuse_an_absent_record(self):
+        # No record on disk at all: both helpers must return False and write
+        # nothing — a guarded update must not resurrect a record from a
+        # snapshot of a session that is already gone.
+        snapshot = {"pid": 111, "name": "HEADLESS-1", "phase": "starting"}
+        self.assertFalse(self.state.STATE_FILE.exists())
+        self.assertFalse(self.state.update_active_if(
+            snapshot, {"phase": "casting"}))
+        self.assertFalse(self.state.mark_stopped_if(snapshot, "stopped"))
+        self.assertFalse(self.state.STATE_FILE.exists())
+        self.assertIsNone(self.state.load().get("active"))
+
+    def test_guarded_writers_refuse_an_empty_record(self):
+        # A present-but-empty record is just as absent for identity purposes.
+        self.state.save({"version": 1, "active": {}})
+        snapshot = {"pid": 111, "name": "HEADLESS-1", "phase": "starting"}
+        self.assertFalse(self.state.update_active_if(
+            snapshot, {"phase": "casting"}))
+        self.assertFalse(self.state.mark_stopped_if(snapshot, "stopped"))
+        self.assertEqual(self.state.load().get("active"), {})
+
 
 class CmdStopIdentityGuardTest(unittest.TestCase):
     """cmd_stop must stamp only the record it read before stopping the pid.
@@ -1414,6 +1435,18 @@ class CmdStopIdentityGuardTest(unittest.TestCase):
         self.assertIsNone(active["pid"])
         self.assertEqual(active["phase"], "stopped")
         self.assertTrue(any(e.get("phase") == "idle" for e in emitted))
+
+
+    def test_stop_with_no_record_reports_idle_and_writes_nothing(self):
+        # A stop with no active record must tear down cleanly: idle event,
+        # nothing stopped, and no record resurrected onto disk.
+        def _unexpected_stop(pid):
+            self.fail(f"nothing to stop (pid {pid})")
+
+        code, emitted = self._run_stop(_unexpected_stop)
+        self.assertEqual(code, 0)
+        self.assertTrue(any(e.get("phase") == "idle" for e in emitted))
+        self.assertFalse(self.state.STATE_FILE.exists())
 
 
 class CastRemoteCommandTest(unittest.TestCase):
