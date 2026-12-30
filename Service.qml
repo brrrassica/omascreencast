@@ -1826,8 +1826,20 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         if (text.trim() === "") return
-        root.lastError = text.trim()
-        root.discoveryErrorText = text.trim()
+        var output = text.trim()
+        // A run that survived the ten-second health window was healthy: a
+        // warning it printed during shutdown must not pin the user-facing
+        // error — nothing would clear it, because the healthy exit path
+        // below does not restart discovery, and a recovery snapshot only
+        // clears what discovery itself recorded. Mirror onExited's health
+        // criterion exactly; healthy-run output is logged, not surfaced.
+        if (root.discoveryStartedAt > 0
+            && Date.now() - root.discoveryStartedAt > 10000) {
+          console.warn("omascreencast: discovery stderr: " + output)
+          return
+        }
+        root.lastError = output
+        root.discoveryErrorText = output
       }
     }
     onExited: {
