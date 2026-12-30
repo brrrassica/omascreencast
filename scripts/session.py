@@ -44,6 +44,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -1438,7 +1439,13 @@ def cmd_keep(args: argparse.Namespace) -> int:
     if not isinstance(active, dict) or not active:
         _emit({"ok": True, "active": None, "kept": False})
         return 0
-    mark_stopped("disconnected")
+    try:
+        mark_stopped("disconnected")
+    except OSError as exc:
+        # A disk-full/EACCES save must still answer as one JSON line with the
+        # command's usual reply shape, not a bare stderr traceback.
+        _emit({"ok": False, "error": str(exc), "active": active, "kept": False})
+        return 1
     _emit({"ok": True, "active": load().get("active"), "kept": True})
     return 0
 
@@ -1816,20 +1823,29 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     except SessionError as exc:
         _emit({"ok": False, "error": str(exc), "name": name})
         return 1
-    with _state_lock():
-        state = load()
-        current = state.get("active")
-        # cleanup owns the output it just removed: drop the record that pointed
-        # at it, but never a newer session that reused the name (same identity
-        # check as remove/reconcile), nor an active record for another output.
-        if (isinstance(current, dict) and current
-                and str(current.get("name") or "") == name
-                and _same_active(active_before, current)):
-            state["active"] = None
-        state["ownedOutputs"] = [
-            item for item in owned_outputs(state) if item != name
-        ]
-        _save_unlocked(state)
+    try:
+        with _state_lock():
+            state = load()
+            current = state.get("active")
+            # cleanup owns the output it just removed: drop the record that pointed
+            # at it, but never a newer session that reused the name (same identity
+            # check as remove/reconcile), nor an active record for another output.
+            if (isinstance(current, dict) and current
+                    and str(current.get("name") or "") == name
+                    and _same_active(active_before, current)):
+                state["active"] = None
+            state["ownedOutputs"] = [
+                item for item in owned_outputs(state) if item != name
+            ]
+            _save_unlocked(state)
+    except OSError as exc:
+        # The output is already gone; a failing state save must still answer
+        # as one JSON line with the command's usual reply shape.
+        _emit({
+            "ok": False, "error": str(exc), "name": name, "removed": True,
+            "stopped": sorted(set(stopped)),
+        })
+        return 1
     payload: dict = {"ok": True, "removed": True, "name": name}
     if stopped:
         payload["stopped"] = stopped
@@ -1891,7 +1907,22 @@ def main() -> int:
         "events": cmd_events,
         "cleanup": cmd_cleanup,
     }
-    return handlers[args.command](args)
+    try:
+        return handlers[args.command](args)
+    except (SessionError, OSError) as exc:
+        # Command handlers usually catch these themselves; a straggler must
+        # still answer as one JSON line instead of a stderr traceback.
+        _emit({"ok": False, "error": str(exc)})
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        # Catch-all: a disk-full/EACCES or any other unexpected error must
+        # still emit one JSON line (cast_engine.main has the same contract) —
+        # zero JSON plus a traceback would break every JSONL consumer. Set
+        # OMASCREENCAST_DEBUG=1 to additionally get the traceback on stderr.
+        if os.environ.get("OMASCREENCAST_DEBUG"):
+            traceback.print_exc()
+        _emit({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        return 1
 
 
 if __name__ == "__main__":

@@ -496,6 +496,63 @@ class CleanupTest(_TempPaths):
         self.assertEqual(self.session.load()["active"]["name"], "HEADLESS-1")
 
 
+class ErrorReplyTest(_TempPaths):
+    """Save failures must answer as one JSON error line, not a traceback."""
+
+    def test_keep_reports_a_failing_save_as_json(self):
+        self.session.save({"version": 1, "active": {
+            "name": "HEADLESS-1", "pid": 7, "phase": "casting"}})
+        with mock.patch.object(self.session, "mark_stopped",
+                               side_effect=OSError(28, "No space left on device")):
+            payload = self.emit_command(
+                self.session.cmd_keep, argparse.Namespace())
+        self.assertFalse(payload["ok"])
+        self.assertIn("No space", payload["error"])
+        self.assertFalse(payload["kept"])
+        self.assertEqual(payload["active"]["name"], "HEADLESS-1")
+
+    def test_cleanup_reports_a_failing_save_as_json(self):
+        self.session.list_monitors = lambda: [{"name": "HEADLESS-7"}]
+        self.session.find_stream_processes = lambda name: []
+        self.session.remove_output = lambda name: None
+        with mock.patch.object(self.session, "_save_unlocked",
+                               side_effect=OSError(28, "No space left on device")):
+            payload = self.emit_command(
+                self.session.cmd_cleanup, argparse.Namespace(name="HEADLESS-7"))
+        self.assertFalse(payload["ok"])
+        self.assertIn("No space", payload["error"])
+        self.assertTrue(payload["removed"])
+        self.assertEqual(payload["name"], "HEADLESS-7")
+
+    def test_main_reports_unexpected_errors_as_json(self):
+        with mock.patch.object(
+                self.session, "parse_args",
+                return_value=argparse.Namespace(command="status")), \
+                mock.patch.object(self.session, "cmd_status",
+                                  side_effect=RuntimeError("boom")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = self.session.main()
+        self.assertEqual(code, 1)
+        payload = json.loads(out.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertIn("boom", payload["error"])
+
+    def test_main_reports_a_straggler_oserror_as_json(self):
+        with mock.patch.object(
+                self.session, "parse_args",
+                return_value=argparse.Namespace(command="status")), \
+                mock.patch.object(self.session, "cmd_status",
+                                  side_effect=OSError(13, "Permission denied")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = self.session.main()
+        self.assertEqual(code, 1)
+        payload = json.loads(out.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertIn("Permission denied", payload["error"])
+
+
 class StreamCommandTest(_TempPaths):
     def test_device_command(self):
         cmd = self.session.stream_command(
