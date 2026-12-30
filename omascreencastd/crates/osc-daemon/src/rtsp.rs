@@ -639,10 +639,24 @@ fn handle_control_event(
     match event {
         Event::Connect { peer, data } => {
             tracing::debug!(connect_data = data, "control channel connected");
-            // The control channel is the only disconnect signal, so any event
-            // on it proves the client is there (session.rs never-connected
-            // detection counts from `PLAY`).
-            sessions.mark_control_activity(Instant::now());
+            let peer_ip = peer.address().and_then(peer_ipv4);
+            let pinned = connection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .client_ip;
+            // The control channel is the only disconnect signal, so a
+            // pinned client's connect proves it is there (session.rs
+            // never-connected detection counts from `PLAY`). A connect from
+            // any other host says nothing about the client and must not
+            // keep a dead session pinned.
+            if disconnect_owner(pinned, peer_ip) {
+                sessions.mark_control_activity(Instant::now());
+            } else {
+                tracing::debug!(
+                    ?peer_ip,
+                    "ignoring a connect from a host that is not the session's client"
+                );
+            }
             // Match the client's own patience: a silent peer is gone.
             peer.set_timeout(2, 10_000, 10_000);
         }
@@ -666,10 +680,12 @@ fn handle_control_event(
                 );
             }
         }
-        Event::Receive { packet, .. } => {
-            // A datagram on the control channel proves the client is there,
-            // even one that fails to decrypt.
-            sessions.mark_control_activity(Instant::now());
+        Event::Receive { peer, packet, .. } => {
+            let peer_ip = peer.address().and_then(peer_ipv4);
+            let pinned = connection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .client_ip;
             let key = sessions
                 .active()
                 .and_then(|active| active.rikey)
@@ -691,7 +707,27 @@ fn handle_control_event(
                 return;
             };
             match decoder.decrypt(packet.data()) {
-                Ok(Some(message)) => handle_control_message(&message, sessions, connection),
+                Ok(Some(message)) => {
+                    // Liveness from authentic traffic only: the datagram
+                    // decrypted with the session rikey (the GCM tag
+                    // verified, so its sender holds the key) *and* its
+                    // source is the pinned client. Counting anything
+                    // earlier — any datagram, decrypted or not — let a
+                    // foreign host keep a dead client's session pinned
+                    // forever with undecryptable filler. `Ok(None)` does
+                    // not authenticate either: the decoder returns it for
+                    // an unsupported envelope before any tag check.
+                    if disconnect_owner(pinned, peer_ip) {
+                        sessions.mark_control_activity(Instant::now());
+                    } else {
+                        tracing::debug!(
+                            ?peer_ip,
+                            "decryptable control traffic from a host that is not the \
+                             session's client; not counted as liveness"
+                        );
+                    }
+                    handle_control_message(&message, sessions, connection);
+                }
                 Ok(None) => tracing::debug!("control envelope not supported"),
                 Err(error) => tracing::warn!(%error, "control message rejected"),
             }
@@ -3436,6 +3472,60 @@ mod tests {
         handle_control_disconnect(&sessions, &shared);
         assert!(!sessions.is_streaming());
         assert!(!sessions.is_disconnected());
+    }
+
+    #[test]
+    fn an_undecryptable_datagram_cannot_mark_liveness() {
+        // `Event`/`Peer` cannot be constructed outside the C event loop, so
+        // the Receive arm's inputs are asserted at their source: the mark
+        // happens only in the `Ok(Some)` arm (a successful decrypt) *and*
+        // only when `disconnect_owner` passes, so a datagram that fails the
+        // tag check — or one whose source is not the pinned client — can
+        // never reach `mark_control_activity`.
+        let decoder_key = ControlKey::from_hex(&"11".repeat(16)).unwrap();
+        let mut decoder = ControlDecoder::new(decoder_key);
+        // Encrypted-envelope-shaped garbage from a host without the launch
+        // key fails authentication.
+        let mut garbage = vec![0u8; 40];
+        garbage[0..2].copy_from_slice(&1u16.to_le_bytes());
+        assert!(decoder.decrypt(&garbage).is_err());
+        // An envelope this build does not speak returns `Ok(None)` before
+        // any tag check, which is exactly why the Receive arm must not
+        // count it as authenticated either.
+        let mut unknown_envelope = vec![0u8; 40];
+        unknown_envelope[0..2].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(decoder.decrypt(&unknown_envelope), Ok(None));
+    }
+
+    #[test]
+    fn decryptable_traffic_from_the_pinned_client_marks_liveness() {
+        // The both-conditions gate the Receive arm applies before marking:
+        // a decrypt success from the pinned client's IP is the one shape of
+        // traffic that counts, and the same shape from another IP does not.
+        let pinned = Some(Ipv4Addr::new(192, 168, 1, 40));
+        assert!(disconnect_owner(
+            pinned,
+            Some(Ipv4Addr::new(192, 168, 1, 40))
+        ));
+        assert!(!disconnect_owner(pinned, Some(Ipv4Addr::new(10, 9, 9, 9))));
+        assert!(!disconnect_owner(pinned, None));
+        // The client keeps its pinned IP across a reconnect (any source
+        // port), so the reconnect path still marks.
+        assert!(disconnect_owner(
+            pinned,
+            Some(Ipv4Addr::new(192, 168, 1, 40))
+        ));
+    }
+
+    #[test]
+    fn a_foreign_connect_does_not_mark_liveness() {
+        // The Connect arm uses the same gate: without a match against the
+        // pinned client IP a connect is noise, and with no pin yet there is
+        // nothing it could prove.
+        let pinned = Some(Ipv4Addr::new(192, 168, 1, 40));
+        assert!(!disconnect_owner(pinned, Some(Ipv4Addr::new(10, 9, 9, 9))));
+        assert!(!disconnect_owner(None, pinned));
+        assert!(disconnect_owner(pinned, pinned));
     }
 
     #[test]
