@@ -293,7 +293,16 @@ Panel {
   }
 
   readonly property string statusText: {
-    if (barState === "error") return lastError.toUpperCase()
+    if (barState === "error") {
+      // e77cc25 maps the daemon's terminal error phase to the error bar
+      // without ever setting lastError, so the reason lives in gsDetail.
+      // Prefer it, then a translated generic; only the legacy paths write
+      // lastError, and they already render it verbatim.
+      var reason = lastError !== ""
+        ? lastError
+        : (gsDetail !== "" ? gsDetail : Model.tr(uiLanguage, "cast_failed"))
+      return reason.toUpperCase()
+    }
     if (barState === "casting") {
       var target = activeTarget !== "" ? activeTarget : "TV"
       var line = Model.tr(uiLanguage, "casting_to") + " " + target
@@ -706,7 +715,7 @@ Panel {
               id: heroIcon
               textFormat: Text.PlainText
               text: root.stateIcon
-              color: root.lastError !== "" ? Color.urgent : root.foreground
+              color: root.barState === "error" ? Color.urgent : root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.display
               anchors.left: parent.left
@@ -735,7 +744,8 @@ Panel {
               Text {
                 textFormat: Text.PlainText
                 text: root.statusText
-                color: root.lastError !== "" ? Color.urgent : Qt.darker(root.foreground, 1.4)
+                color: root.barState === "error"
+                  ? Color.urgent : Qt.darker(root.foreground, 1.4)
                 font.family: root.fontFamily
                 font.pixelSize: root.captionSize
                 font.bold: true
