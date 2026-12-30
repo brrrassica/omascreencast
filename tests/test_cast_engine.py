@@ -1190,6 +1190,7 @@ class StreamTerminalPhaseTest(unittest.TestCase):
         emitted = []
         with mock.patch.object(self.cast, "setup_logging", return_value=mock.Mock()), \
                 mock.patch.dict(sys.modules, {"pychromecast": mock.Mock()}), \
+                mock.patch.object(self.cast.session_state, "update_active"), \
                 mock.patch.object(self.cast.session_state, "device_info",
                                   return_value={}), \
                 mock.patch.object(self.cast.session_state, "mark_stopped") as mark_stopped, \
@@ -1281,6 +1282,7 @@ class StreamEarlyFailureTerminalPhaseTest(unittest.TestCase):
     def _run(self, args):
         emitted = []
         with mock.patch.object(self.cast, "setup_logging", return_value=mock.Mock()), \
+                mock.patch.object(self.cast.session_state, "update_active"), \
                 mock.patch.object(self.cast.session_state,
                                   "mark_stopped") as mark_stopped, \
                 mock.patch.object(self.cast, "emit", side_effect=emitted.append):
@@ -1298,6 +1300,7 @@ class StreamEarlyFailureTerminalPhaseTest(unittest.TestCase):
         emitted = []
         with mock.patch.object(self.cast, "setup_logging", return_value=mock.Mock()), \
                 mock.patch.dict(sys.modules, {"pychromecast": None}), \
+                mock.patch.object(self.cast.session_state, "update_active"), \
                 mock.patch.object(self.cast.session_state,
                                   "mark_stopped") as mark_stopped, \
                 mock.patch.object(self.cast, "emit", side_effect=emitted.append):
