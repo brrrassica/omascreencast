@@ -133,6 +133,34 @@ fn play_without_control_expired(
     control_seen.is_none_or(|seen| seen < played_at)
 }
 
+/// The hook the streaming side registers to learn that a session was
+/// cancelled.
+///
+/// HTTP `/cancel`, IPC `SessionCancel` and the reaper all free the slot and
+/// remove the output without touching the RTSP [`Connection`], so the capture
+/// run would keep encoding against a destroyed output for up to a full
+/// teardown cycle — long enough for a relaunching client to get a `200 OK`
+/// behind a dying run and a permanently black stream. The hook bridges that
+/// gap by signalling the current run's stop flag; see `rtsp.rs` for what it
+/// does. It must never join threads or take the connection mutex: a cancel
+/// can arrive from a path that already holds it, and joining would trade the
+/// stall for a lock-order deadlock with the capture thread.
+#[derive(Default)]
+struct CancelHook(Mutex<Option<Box<dyn Fn() + Send + Sync>>>);
+
+impl std::fmt::Debug for CancelHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let registered = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        f.debug_struct("CancelHook")
+            .field("registered", &registered)
+            .finish()
+    }
+}
+
 /// Owns the single session slot and the output lifecycle.
 #[derive(Debug)]
 pub struct SessionManager {
@@ -149,6 +177,9 @@ pub struct SessionManager {
     /// The last instant anything arrived on the control channel, for the
     /// never-connected detection below.
     control_activity: Mutex<Option<Instant>>,
+    /// The hook the streaming side registered; invoked when the active
+    /// session is cancelled so the capture run can be signalled to stop.
+    cancel_hook: CancelHook,
     /// Where the on-disk record lives; `None` in tests that do not persist.
     state_path: Option<PathBuf>,
 }
@@ -185,7 +216,37 @@ impl SessionManager {
             drop_policy: Mutex::new(DropPolicy::Keep),
             played_at: Mutex::new(None),
             control_activity: Mutex::new(None),
+            cancel_hook: CancelHook::default(),
             state_path,
+        }
+    }
+
+    /// Register the hook invoked when the active session is cancelled.
+    ///
+    /// Called once by the RTSP server at bind time, before it can serve a
+    /// `PLAY`; a later registration replaces the previous hook.
+    pub(crate) fn set_cancel_hook(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        *self
+            .cancel_hook
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Signal the streaming side that the active session was cancelled.
+    ///
+    /// Runs with no session-slot lock held (both callers take the slot
+    /// first and release it), and a failing lock on the hook side is
+    /// tolerated: a cancelled session must still be torn down.
+    fn run_cancel_hook(&self) {
+        if let Some(hook) = self
+            .cancel_hook
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            hook();
         }
     }
 
@@ -408,6 +469,9 @@ impl SessionManager {
             }
             return false;
         };
+        // Same ordering as the public cancel: signal the run first, then
+        // remove the output.
+        self.run_cancel_hook();
         // A failed removal leaves an orphan for reconciliation, not a
         // stuck session, exactly as the public [`Self::cancel`] treats it.
         let _ = self.teardown(&active);
@@ -507,6 +571,10 @@ impl SessionController for SessionManager {
         let Some(active) = self.lock().take() else {
             return Ok(());
         };
+        // With the slot released, tell the streaming side before the
+        // (possibly slow) output removal: the capture run must start
+        // unwinding now, not after the compositor call returns.
+        self.run_cancel_hook();
         let removal = self.teardown(&active);
         removal.map_err(|error| {
             // The slot is already cleared above: a failed removal leaves an
@@ -893,6 +961,24 @@ mod tests {
         let (outputs, manager) = manager(false);
         manager.cancel().unwrap();
         assert!(outputs.removed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancel_signals_the_cancellation_hook_only_for_a_session() {
+        let (_outputs, manager) = manager(false);
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_cancelled = Arc::clone(&cancelled);
+        manager.set_cancel_hook(Box::new(move || {
+            hook_cancelled.store(true, Ordering::SeqCst);
+        }));
+        // No session: nothing to cancel, so the hook stays quiet.
+        manager.cancel().unwrap();
+        assert!(!cancelled.load(Ordering::SeqCst));
+        // A real cancellation reaches the hook, which is how the streaming
+        // side learns to signal its capture run.
+        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.cancel().unwrap();
+        assert!(cancelled.load(Ordering::SeqCst));
     }
 
     #[test]

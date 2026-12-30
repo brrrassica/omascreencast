@@ -404,6 +404,31 @@ impl RtspServer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .control_port = control_port;
+        // Cancellation wiring. HTTP /cancel, IPC SessionCancel and the
+        // reaper free the slot and remove the output without touching this
+        // module, so the capture run would keep encoding against a
+        // destroyed output for up to a full teardown cycle — and a client
+        // that relaunches and PLAYs inside that window would get a `200
+        // OK` behind a dying run. The hook only signals the current run's
+        // stop flag: it never joins threads and never takes the connection
+        // mutex, because a cancel can arrive from a TEARDOWN handler that
+        // already holds it (joining would trade the stall for a lock-order
+        // deadlock with the capture thread). The signalled run unwinds on
+        // its own, `reap_finished_capture` cleans it up, and the next
+        // `PLAY` starts a fresh pipeline.
+        let stop_signal = {
+            let state = connection.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(&state.stop_signal)
+        };
+        sessions.set_cancel_hook(Box::new(move || {
+            if let Some(stop) = stop_signal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                stop.store(true, Ordering::SeqCst);
+            }
+        }));
         let thread = {
             let shutdown = Arc::clone(&shutdown);
             let connection = Arc::clone(&connection);
@@ -800,6 +825,15 @@ struct Connection {
     last_idr_restart: Option<Instant>,
     stop_capture: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
+    /// The stop flag of the current capture run, visible to the session
+    /// cancellation hook.
+    ///
+    /// A `/cancel` may arrive from a path that already holds the connection
+    /// mutex (an RTSP `TEARDOWN` handler), so the hook must never take that
+    /// mutex; it signals the flag in this cell instead. `start_pipeline`
+    /// fills the cell when a run starts and `stop_capture` empties it, so
+    /// the hook can only ever signal a run that exists.
+    stop_signal: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl Connection {
@@ -824,6 +858,7 @@ impl Connection {
             last_idr_restart: None,
             stop_capture: Arc::new(AtomicBool::new(false)),
             capture_thread: None,
+            stop_signal: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -855,6 +890,13 @@ impl Connection {
         }
         // A fresh flag is needed if PLAY comes again after TEARDOWN.
         self.stop_capture = Arc::new(AtomicBool::new(false));
+        // The fresh flag belongs to no run yet, and the cancellation hook
+        // must not signal it: a PLAY after TEARDOWN would otherwise start
+        // a pipeline that is already told to stop.
+        *self
+            .stop_signal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Reap a capture run that already ended on its own, keeping the rest of
@@ -1542,6 +1584,12 @@ fn start_pipeline(
     };
     let thread = spawn(pipeline).map_err(StartError::Spawn)?;
     connection.capture_thread = Some(thread);
+    // The run is cancellable from now on: the session cancellation hook
+    // signals exactly this flag.
+    *connection
+        .stop_signal
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&stop));
     if let Some(socket) = connection.audio_socket.as_ref().map(Arc::clone) {
         let audio_client: ClientAddr = Arc::new(Mutex::new(connection.client_audio_addr));
         if let Err(error) = spawn_ping_reader(
@@ -3065,6 +3113,124 @@ mod tests {
             Some(Ipv4Addr::new(192, 168, 1, 40)),
             SocketAddr::from((Ipv4Addr::new(10, 0, 0, 9), 5000))
         ));
+    }
+
+    #[test]
+    fn a_cancelled_session_signals_the_run_and_the_next_play_starts_fresh() {
+        let (sessions, mut connection) = connection();
+        // Wire the hook exactly as RtspServer::bind does: it signals the
+        // run's stop flag through the shared cell and takes no locks the
+        // TEARDOWN path holds.
+        let stop_signal = Arc::clone(&connection.stop_signal);
+        sessions.set_cancel_hook(Box::new(move || {
+            if let Some(stop) = stop_signal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                stop.store(true, Ordering::SeqCst);
+            }
+        }));
+        sessions.launch(&params()).unwrap();
+        let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
+        setup
+            .headers
+            .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5000-5001");
+        assert_eq!(handle_request(&mut connection, &setup).status, 200);
+        assert_eq!(
+            play_with(&mut connection, |response| response, spawn_parked_run).status,
+            200
+        );
+        let run_stop = Arc::clone(&connection.stop_capture);
+
+        // Cancel through the session manager, as /cancel, IPC and the
+        // reaper do: the run is told to stop but is not joined here, so a
+        // slow unwind cannot stall the canceller.
+        sessions.cancel().unwrap();
+        assert!(
+            run_stop.load(Ordering::SeqCst),
+            "a cancelled session must signal its capture run"
+        );
+        assert!(
+            connection.capture_thread.is_some(),
+            "the canceller must not join the capture thread"
+        );
+
+        // The run unwinds on its own once the flag is set; the next PLAY
+        // reaps it and starts a fresh pipeline instead of answering `200
+        // OK` behind the dying run.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while connection
+            .capture_thread
+            .as_ref()
+            .is_some_and(|run| !run.is_finished())
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        sessions.launch(&params()).unwrap();
+        let second = play_with(&mut connection, |response| response, spawn_parked_run);
+        assert_eq!(second.status, 200);
+        // The fresh run must not have inherited the signalled flag: a
+        // stale `true` here would kill the new pipeline at once.
+        assert!(
+            !Arc::ptr_eq(&connection.stop_capture, &run_stop),
+            "a PLAY after cancel must get a fresh stop flag"
+        );
+        assert!(!connection.stop_capture.load(Ordering::SeqCst));
+        assert!(
+            !connection.capture_thread.as_ref().unwrap().is_finished(),
+            "a PLAY after cancel must start a fresh pipeline"
+        );
+        // Join the fresh run so the test leaves no thread behind.
+        connection.reset();
+    }
+
+    #[test]
+    fn a_reaped_session_signals_the_run_through_the_identity_check() {
+        // The reaper's cancellation path (cancel_matching) must reach the
+        // hook too: the expired session's run has to stop even though its
+        // teardown is not the public cancel.
+        let (sessions, mut connection) = connection();
+        let stop_signal = Arc::clone(&connection.stop_signal);
+        sessions.set_cancel_hook(Box::new(move || {
+            if let Some(stop) = stop_signal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                stop.store(true, Ordering::SeqCst);
+            }
+        }));
+        sessions.launch(&params()).unwrap();
+        let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
+        setup
+            .headers
+            .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5000-5001");
+        assert_eq!(handle_request(&mut connection, &setup).status, 200);
+        assert_eq!(
+            play_with(&mut connection, |response| response, spawn_parked_run).status,
+            200
+        );
+        let run_stop = Arc::clone(&connection.stop_capture);
+        // The reaper's path: past the played-without-control window the
+        // session is first marked for the reconnect window...
+        assert!(!sessions.reap(
+            Instant::now() + Duration::from_secs(40),
+            Duration::from_secs(30)
+        ));
+        // ...and a later reap tick inside that window expires it, whose
+        // identity-checked teardown must reach the hook too.
+        assert!(sessions.reap(
+            Instant::now() + Duration::from_secs(71),
+            Duration::from_secs(30)
+        ));
+        assert!(
+            run_stop.load(Ordering::SeqCst),
+            "a reaped session must signal its capture run"
+        );
+        // Join the parked run so the test leaves no thread behind.
+        connection.reset();
     }
 
     #[test]
