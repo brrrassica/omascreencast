@@ -408,6 +408,15 @@ Panel {
     pairingCodeField.text = ""
   }
 
+  // An explicit dismiss of the remote section closes the pairing row with
+  // it: drop any typed code so a later pairing starts empty instead of
+  // resubmitting stale digits to the new target. A pairing still in flight
+  // on the same target keeps its field (remoteOpen stays true).
+  onRemoteOpenChanged: {
+    if (remoteOpen) return
+    pairingCodeField.text = ""
+  }
+
   readonly property bool confirmDisconnectSelected:
     cursorActive && focusSection === "confirm" && selectedIndex === 0
   readonly property bool cancelDisconnectSelected:
@@ -493,6 +502,11 @@ Panel {
 
   // Refresh the display list and re-sweep discovery whenever the panel opens.
   onOpenedChanged: {
+    // The keyboard panel keeps its content loaded, so a PIN field's focus
+    // relay can survive a close/open cycle and leave the key-catcher
+    // blocked (Escape included). Clear it on both transitions: on reopen
+    // the field is rebuilt and grabs focus itself if it may.
+    root.gsPinFocusedId = ""
     if (!opened) {
       confirmDisconnect = false
       return
