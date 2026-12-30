@@ -34,6 +34,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -393,7 +394,12 @@ class _HlsServer(http.server.ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def make_handler(buf: HlsBuffer, log: logging.Logger):
+def make_handler(buf: HlsBuffer, log: logging.Logger, token: str = ""):
+    # A per-session path token is the access control for the stream. The
+    # receiver follows relative URIs, so every request carries the prefix.
+    # An empty token keeps the old open behaviour for unit tests only;
+    # cmd_stream always passes one.
+    prefix = f"/{token}/" if token else ""
     class _Handler(http.server.BaseHTTPRequestHandler):
         # HTTP/1.1 keep-alive: the receiver fetches a playlist and a new part
         # every few hundred ms; a fresh TCP connection per request adds latency
@@ -447,7 +453,15 @@ def make_handler(buf: HlsBuffer, log: logging.Logger):
             parsed = urllib.parse.urlparse(self.path)
             return urllib.parse.parse_qs(parsed.query)
 
+        def _authorized(self) -> bool:
+            return not prefix or self.path.startswith(prefix)
+
         def do_GET(self) -> None:  # noqa: N802
+            if not self._authorized():
+                # Do not disclose the playlist or even that a cast is live:
+                # an unguessable token is the only credential this server has.
+                self._error(404)
+                return
             name = os.path.basename(self.path.split("?")[0])
             if name == "stream.m3u8":
                 query = self._query()
@@ -475,6 +489,9 @@ def make_handler(buf: HlsBuffer, log: logging.Logger):
             self._write_body(body)
 
         def do_HEAD(self) -> None:  # noqa: N802
+            if not self._authorized():
+                self._error(404)
+                return
             name = os.path.basename(self.path.split("?")[0])
             result = buf.get(name)
             if result is None:
@@ -484,6 +501,9 @@ def make_handler(buf: HlsBuffer, log: logging.Logger):
             self._serve(body, ctype, name)
 
         def do_OPTIONS(self) -> None:  # noqa: N802
+            if not self._authorized():
+                self._error(404)
+                return
             self.send_response(204)
             self._cors()
             self.end_headers()
@@ -1845,8 +1865,13 @@ def cmd_stream(args: argparse.Namespace) -> int:
     # address first and bind the HTTP server to exactly that interface rather
     # than 0.0.0.0 (M3 [perf]).
     ip = lan_ip()
-    url = f"http://{ip}:{args.port}/stream.m3u8"
-    handler = make_handler(buf, log)
+    # The stream server has no other authentication. An unguessable token in
+    # the path keeps any web page the user visits from fetching the live
+    # screen through CORS, while the receiver simply follows the URL it was
+    # given. `token_urlsafe(24)` is 192 bits.
+    stream_token = secrets.token_urlsafe(24)
+    url = f"http://{ip}:{args.port}/{stream_token}/stream.m3u8"
+    handler = make_handler(buf, log, stream_token)
     srv = None
     run_dir = None
     cap = ff = None

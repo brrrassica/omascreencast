@@ -1074,6 +1074,43 @@ class CaptureDiagnosticsTest(unittest.TestCase):
         self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), "*")
         self.assertIn(b"seg0.m4s", body)
 
+    def test_stream_requires_the_session_token_prefix(self):
+        # Without the token any web page could fetch the live screen through
+        # the wildcard CORS header; the receiver follows relative URIs, so the
+        # prefix is transparent to it.
+        buf = self.cast.HlsBuffer(
+            part_dur=0.5, seg_parts=2, list_parts=4, keep_segments=2)
+        buf.set_init(b"INIT")
+        handler = self.cast.make_handler(
+            buf, logging.getLogger("test"), "s3cret-token")
+        server = self.cast._HlsServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(conn.close)
+
+        for method, path in (
+            ("GET", "/stream.m3u8"),
+            ("HEAD", "/init.mp4"),
+            ("GET", "/s3cret-tokenX/stream.m3u8"),
+        ):
+            conn.request(method, path)
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 404, f"{method} {path}")
+            resp.read()
+
+        for method, path in (
+            ("GET", "/s3cret-token/init.mp4"),
+            ("HEAD", "/s3cret-token/init.mp4"),
+            ("OPTIONS", "/s3cret-token/stream.m3u8"),
+        ):
+            conn.request(method, path)
+            resp = conn.getresponse()
+            self.assertIn(resp.status, (200, 204), f"{method} {path}")
+            resp.read()
+
 
 class StreamSetupUnwindTest(unittest.TestCase):
     """Setup failures inside cmd_stream must unwind the server and state (#80)."""
