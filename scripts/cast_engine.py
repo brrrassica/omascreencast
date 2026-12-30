@@ -2183,7 +2183,8 @@ def parse_args() -> argparse.Namespace:
                         help="VAAPI render node ('auto' enumerates /dev/dri/renderD*)")
     stream.add_argument("--backend", default="auto",
                         choices=("auto", "wf-recorder", "wl-screenrec"),
-                        help="capture backend (auto prefers wl-screenrec when installed)")
+                        help="capture backend (auto prefers wf-recorder while "
+                             "LL-HLS parts are enabled, wl-screenrec otherwise)")
     stream.add_argument("--experimental-av1", action="store_true",
                         help="allow AV1 negotiation (off by default)")
     stream.add_argument("--port", type=int, default=DEFAULT_PORT, help="local HTTP port")
