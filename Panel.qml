@@ -116,9 +116,13 @@ Panel {
   // first-party clock panel).
   // The first persist of a popup instance can outpace the service's
   // shell.json read: persisting then would write a lossy entry
-  // ({id, <one key>}) and wipe the tuned settings. The values wait here for
-  // one short retry before falling through to the fresh-install path.
+  // ({id, <one key>}) and wipe the tuned settings. The values wait here
+  // (merged with later changes) for up to three short retries before
+  // falling through to the fresh-install path.
+  // The values waiting for the settings to resolve, and how many short
+  // retries the deferral has already spent (see persistSettings).
   property var pendingPersist: null
+  property int persistRetries: 0
 
   Timer {
     id: persistRetry
@@ -127,11 +131,11 @@ Panel {
     onTriggered: {
       var values = root.pendingPersist
       root.pendingPersist = null
-      if (values !== null) root.persistSettings(values, true)
+      if (values !== null) root.persistSettings(values)
     }
   }
 
-  function persistSettings(values, delayed) {
+  function persistSettings(values) {
     // Merge into the newest known entry, not this instance's copy: settings are
     // delivered asynchronously and a popup instance may still see {}. The
     // service singleton watches shell.json, so it holds the authoritative one.
@@ -143,15 +147,19 @@ Panel {
     // service singleton's latestEntry is still loading, or the service
     // itself has not resolved during the popup's resolve-poll window: wait
     // briefly instead of writing the partial entry (a write from the empty
-    // fresh-install path would wipe every other tuned key). If it is still
-    // empty after the retry, this is a fresh install and today's path is
-    // correct. The bar-widget instance has non-empty settings and never
-    // waits, so its persist stays synchronous.
-    if (Object.keys(base).length === 0 && delayed !== true) {
-      root.pendingPersist = values
+    // fresh-install path would wipe every other tuned key). The values
+    // merge into whatever is already waiting, so two rapid changes during
+    // the deferral both land: the retry writes the newest value of every
+    // key, not just the last change. Bounded at three short retries; past
+    // that the entry is still empty, this is a fresh install, and the
+    // fallthrough below is correct — never an unbounded loop.
+    if (Object.keys(base).length === 0 && root.persistRetries < 3) {
+      root.pendingPersist = Object.assign({}, root.pendingPersist || {}, values)
+      root.persistRetries = root.persistRetries + 1
       persistRetry.restart()
       return
     }
+    root.persistRetries = 0
     var entry = { id: root.moduleName }
     for (var existing in base) {
       if (existing !== "id"
