@@ -22,25 +22,39 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Each connection is one thread. A real client issues a few requests per
 /// interaction; 32 leaves generous headroom for a client that retries while
 /// pairing, and bounds what a dribbling client can pin.
-pub(crate) const MAX_HTTP_CONNECTIONS: usize = 32;
+pub const MAX_HTTP_CONNECTIONS: usize = 32;
 
 /// Counts live connections and hands out guards for them.
 ///
 /// One limiter is shared by the plaintext and TLS accept loops so the two
-/// listeners together cannot exceed the cap.
+/// listeners together cannot exceed the cap: setup builds one instance with
+/// [`Self::shared`] and passes the same `Arc` into both `bind` calls, so
+/// the combined cap is exactly [`MAX_HTTP_CONNECTIONS`], not one cap per
+/// listener.
 #[derive(Debug)]
-pub(crate) struct ConnectionLimiter {
+pub struct ConnectionLimiter {
     live: Arc<AtomicUsize>,
     cap: usize,
 }
 
 impl ConnectionLimiter {
     /// A limiter that allows `cap` concurrent connections.
-    pub(crate) fn new(cap: usize) -> Self {
+    pub fn new(cap: usize) -> Self {
         Self {
             live: Arc::new(AtomicUsize::new(0)),
             cap,
         }
+    }
+
+    /// The one limiter both HTTP listeners share.
+    ///
+    /// [`HttpServer::bind`](crate::HttpServer) and
+    /// [`DiscoveryServer::bind`](crate::DiscoveryServer) must receive this
+    /// same instance, or each listener would enforce its own cap and the
+    /// two together could hold twice [`MAX_HTTP_CONNECTIONS`] connections.
+    #[must_use]
+    pub fn shared() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::new(MAX_HTTP_CONNECTIONS))
     }
 
     /// Reserve a slot for a new connection, or `None` when the cap is
@@ -49,7 +63,7 @@ impl ConnectionLimiter {
     /// `fetch_add` returns the previous count, so the check-and-reserve is
     /// atomic without a separate load; the reservation is undone before
     /// `None` is returned.
-    pub(crate) fn try_acquire(&self) -> Option<ConnectionGuard> {
+    pub fn try_acquire(&self) -> Option<ConnectionGuard> {
         if self.live.fetch_add(1, Ordering::SeqCst) >= self.cap {
             self.live.fetch_sub(1, Ordering::SeqCst);
             return None;
@@ -71,7 +85,7 @@ impl ConnectionLimiter {
 /// Every exit path of the per-connection workers drops this, so no path
 /// leaks a slot.
 #[derive(Debug)]
-pub(crate) struct ConnectionGuard {
+pub struct ConnectionGuard {
     live: Arc<AtomicUsize>,
 }
 

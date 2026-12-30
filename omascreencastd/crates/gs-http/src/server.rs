@@ -68,13 +68,23 @@ impl std::fmt::Debug for HttpServer {
 impl HttpServer {
     /// Bind `bind:port` and start serving `state`.
     ///
+    /// `limiter` must be the one instance
+    /// [`DiscoveryServer::bind`](crate::DiscoveryServer::bind) receives, so
+    /// the two listeners share the documented connection cap instead of
+    /// each enforcing its own.
+    ///
     /// Passing port `0` binds an ephemeral port; the actual address is
     /// available from [`Self::local_addr`], which is what tests use.
     ///
     /// # Errors
     ///
     /// [`HttpServerError`] when the socket or TLS context cannot be created.
-    pub fn bind(bind: Ipv4Addr, port: u16, state: DaemonState) -> Result<Self, HttpServerError> {
+    pub fn bind(
+        bind: Ipv4Addr,
+        port: u16,
+        state: DaemonState,
+        limiter: Arc<ConnectionLimiter>,
+    ) -> Result<Self, HttpServerError> {
         let acceptor = build_acceptor(&state)?;
         let listener = TcpListener::bind(SocketAddr::from((bind, port)))?;
         listener.set_nonblocking(true)?;
@@ -85,7 +95,9 @@ impl HttpServer {
             let shutdown = Arc::clone(&shutdown);
             thread::Builder::new()
                 .name(String::from("osc-https"))
-                .spawn(move || accept_loop(listener, Arc::new(acceptor), state, shutdown))?
+                .spawn(move || {
+                    accept_loop(listener, Arc::new(acceptor), state, shutdown, limiter)
+                })?
         };
 
         Ok(Self {
@@ -137,12 +149,12 @@ fn accept_loop(
     acceptor: Arc<SslAcceptor>,
     state: DaemonState,
     shutdown: Arc<AtomicBool>,
+    limiter: Arc<ConnectionLimiter>,
 ) {
     // Live connection count, so a dribbling client cannot pin an unbounded
-    // number of threads or file descriptors. Shared with the plaintext
-    // discovery listener only through each listener's own limiter; the cap
-    // mirrors the RTSP listener's per-listener accounting.
-    let limiter = ConnectionLimiter::new(MAX_HTTP_CONNECTIONS);
+    // number of threads or file descriptors. This is the same instance the
+    // plaintext discovery listener received, so the two listeners together
+    // enforce the one documented cap.
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, address)) => {

@@ -68,13 +68,23 @@ impl std::fmt::Debug for DiscoveryServer {
 impl DiscoveryServer {
     /// Bind `bind:port` and serve discovery for `state`.
     ///
+    /// `limiter` must be the one instance
+    /// [`HttpServer::bind`](crate::HttpServer::bind) receives, so the two
+    /// listeners share the documented connection cap instead of each
+    /// enforcing its own.
+    ///
     /// Passing port `0` binds an ephemeral port; the actual address is available
     /// from [`Self::local_addr`].
     ///
     /// # Errors
     ///
     /// [`DiscoveryError`] when the socket cannot be created.
-    pub fn bind(bind: Ipv4Addr, port: u16, state: DaemonState) -> Result<Self, DiscoveryError> {
+    pub fn bind(
+        bind: Ipv4Addr,
+        port: u16,
+        state: DaemonState,
+        limiter: Arc<ConnectionLimiter>,
+    ) -> Result<Self, DiscoveryError> {
         let listener = TcpListener::bind(SocketAddr::from((bind, port)))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -84,7 +94,7 @@ impl DiscoveryServer {
             let shutdown = Arc::clone(&shutdown);
             thread::Builder::new()
                 .name(String::from("osc-discovery"))
-                .spawn(move || accept_loop(listener, state, shutdown))?
+                .spawn(move || accept_loop(listener, state, shutdown, limiter))?
         };
 
         Ok(Self {
@@ -117,11 +127,17 @@ impl Drop for DiscoveryServer {
     }
 }
 
-fn accept_loop(listener: TcpListener, state: DaemonState, shutdown: Arc<AtomicBool>) {
+fn accept_loop(
+    listener: TcpListener,
+    state: DaemonState,
+    shutdown: Arc<AtomicBool>,
+    limiter: Arc<ConnectionLimiter>,
+) {
     // Same connection cap as the trusted listener: discovery is reachable
     // by every LAN host with no certificate at all, so it is exactly where
-    // an unbounded accept would be cheapest to exploit.
-    let limiter = ConnectionLimiter::new(MAX_HTTP_CONNECTIONS);
+    // an unbounded accept would be cheapest to exploit. This is the same
+    // instance the trusted listener received, so the two listeners
+    // together enforce the one cap.
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, address)) => {
@@ -277,8 +293,14 @@ mod tests {
             Arc::new(NullEventSink),
             TrustStore::empty(),
         );
-        let server = DiscoveryServer::bind(Ipv4Addr::LOCALHOST, 0, state.clone()).unwrap();
+        let server =
+            DiscoveryServer::bind(Ipv4Addr::LOCALHOST, 0, state.clone(), limiter()).unwrap();
         (dir, server, state)
+    }
+
+    /// A fresh shared limiter for a harness that binds one listener.
+    fn limiter() -> Arc<ConnectionLimiter> {
+        ConnectionLimiter::shared()
     }
 
     fn get(server: &DiscoveryServer, path: &str) -> String {

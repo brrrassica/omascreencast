@@ -15,9 +15,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gs_crypto::{Identity, TrustStore, certificate_fingerprint};
-use gs_http::{DaemonState, HttpServer, ServerConfig};
+use gs_http::{ConnectionLimiter, DaemonState, HttpServer, ServerConfig};
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use tempfile::TempDir;
+
+/// A fresh shared limiter for a harness that binds one listener.
+fn limiter() -> std::sync::Arc<ConnectionLimiter> {
+    ConnectionLimiter::shared()
+}
 
 /// A running daemon for one test.
 struct Harness {
@@ -50,7 +55,8 @@ impl Harness {
             Arc::new(gs_http::NullEventSink),
             TrustStore::empty(),
         );
-        let server = HttpServer::bind(Ipv4Addr::new(127, 0, 0, 1), 0, state.clone()).unwrap();
+        let server =
+            HttpServer::bind(Ipv4Addr::new(127, 0, 0, 1), 0, state.clone(), limiter()).unwrap();
         Self {
             _dir: dir,
             state,
@@ -228,4 +234,107 @@ fn unknown_routes_and_unpaired_launch_are_protocol_status_codes() {
     let (status, body) = harness.request("GET", "/launch", None);
     assert_eq!(status, 200);
     assert_eq!(protocol_status(&body), "401");
+}
+
+#[test]
+fn both_listeners_share_one_connection_cap() {
+    // The two accept loops must enforce the documented cap together: the
+    // plaintext discovery listener is reachable by every LAN host, and two
+    // independent limiters would let the listeners hold twice the cap.
+    let dir = tempfile::tempdir().unwrap();
+    let paths = gs_crypto::paths_under(dir.path());
+    let identity = Identity::generate("test-host").unwrap();
+    let server_identity =
+        Identity::from_pem(identity.certificate_pem(), identity.key_pem()).unwrap();
+    let config = ServerConfig::new(
+        "test-host",
+        DaemonState::derive_uniqueid(&identity),
+        "00:11:22:33:44:55",
+        Ipv4Addr::new(127, 0, 0, 1),
+        47984,
+        47989,
+        48010,
+    );
+    let state = DaemonState::new(
+        server_identity,
+        paths,
+        config,
+        Arc::new(gs_http::NullEventSink),
+        TrustStore::empty(),
+    );
+    // Cap 1: the first connection of either listener takes the only slot,
+    // and the second of either is refused.
+    let limiter = Arc::new(ConnectionLimiter::new(1));
+    let https = gs_http::HttpServer::bind(
+        Ipv4Addr::new(127, 0, 0, 1),
+        0,
+        state.clone(),
+        Arc::clone(&limiter),
+    )
+    .unwrap();
+    let discovery =
+        gs_http::DiscoveryServer::bind(Ipv4Addr::new(127, 0, 0, 1), 0, state, limiter).unwrap();
+
+    // A silent plaintext connection is accepted and holds the slot.
+    let holder = std::net::TcpStream::connect(discovery.local_addr()).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+
+    // A second connection on the same shared limiter is closed at once.
+    let mut refused = std::net::TcpStream::connect(discovery.local_addr()).unwrap();
+    refused
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let closed = loop {
+        let mut buffer = [0u8; 16];
+        match refused.read(&mut buffer) {
+            Ok(0) => break true,
+            Ok(_) => break false,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break false,
+        }
+    };
+    drop(refused);
+    assert!(
+        closed,
+        "a connection over the shared cap must be closed at once"
+    );
+
+    // The TLS listener shares the same limiter instance, so its slot is
+    // gone too: the handshake is cut instead of served.
+    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+    builder.set_verify(SslVerifyMode::NONE);
+    let connector = builder.build();
+    let tcp = std::net::TcpStream::connect(https.local_addr()).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert!(
+        connector.connect("test-host", tcp).is_err(),
+        "the TLS listener must be refused the last shared slot"
+    );
+
+    // Dropping the holder lets its serve thread finish and release the
+    // slot; either listener can then serve again.
+    drop(holder);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut tls = loop {
+        let tcp = std::net::TcpStream::connect(https.local_addr()).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        match connector.connect("test-host", tcp) {
+            Ok(tls) => break tls,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("a freed slot must be usable again: {error}"),
+        }
+    };
+    tls.write_all(b"GET /serverinfo HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let mut response = Vec::new();
+    let _ = tls.read_to_end(&mut response);
+    let (status, _body) = parse_response(&response);
+    assert_eq!(status, 200);
 }

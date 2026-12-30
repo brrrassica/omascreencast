@@ -65,6 +65,7 @@ pub mod session;
 
 pub use discovery::{DiscoveryError, DiscoveryServer};
 pub use handlers::parse_pin;
+pub use limiter::{ConnectionGuard, ConnectionLimiter, MAX_HTTP_CONNECTIONS};
 pub use route::Route;
 pub use server::{HttpServer, HttpServerError, local_ipv4};
 pub use session::{LaunchOutcome, NullSessions, SessionController, SessionError};

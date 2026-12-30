@@ -224,11 +224,14 @@ fn serve(
     // Events first, so the panel can see the phase as soon as anything moves.
     let mut ipc = IpcServer::bind(osc_daemon::socket_path()?, event_hub)?;
     let mut control = ControlServer::bind(control_path()?, command_handler(state.clone()))?;
-    let mut https = HttpServer::bind(bind, https_port, state.clone())?;
+    // Both HTTP listeners share one connection limiter, so the two of them
+    // together enforce the one documented cap instead of one cap each.
+    let limiter = gs_http::ConnectionLimiter::shared();
+    let mut https = HttpServer::bind(bind, https_port, state.clone(), Arc::clone(&limiter))?;
     // Discovery is a separate plaintext socket. It serves `/serverinfo` and the
     // routes open to an unpaired client (including the pairing phases), but no
     // session route, mirroring the captured host.
-    let mut discovery = DiscoveryServer::bind(bind, http_port, state.clone())?;
+    let mut discovery = DiscoveryServer::bind(bind, http_port, state.clone(), limiter)?;
     let mut rtsp = RtspServer::bind(
         bind,
         rtsp_port,
