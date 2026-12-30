@@ -459,14 +459,28 @@ fn hostname() -> String {
 
 /// Block until the process is asked to stop.
 ///
-/// SIGINT/SIGTERM keep their default disposition, so a killed process leaves
-/// its listener sockets for the next bind to clear. The control socket's
-/// `shutdown` command instead lands here, which lets the daemon run its normal
-/// teardown: withdraw mDNS, cancel the session (removing its output), and drop
-/// the listeners.
+/// The control socket's `shutdown` command and SIGINT/SIGTERM both land here,
+/// which lets the daemon run its normal teardown: withdraw mDNS, cancel the
+/// session (removing its output), and drop the listeners. Before signals were
+/// caught, a killed process left its output and record for the next start to
+/// reconcile; the signal path now converges immediately.
 fn wait_for_shutdown() {
+    // SIGTERM/SIGINT take the same path as the control `shutdown` command.
+    // Without this, `pkill`, a shell killed by the desktop, or logout left
+    // `session.json` and a `HEADLESS-*` output behind for the next start to
+    // reconcile. The handler only sets a flag; the teardown below it runs on
+    // the normal thread.
+    let signalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        // The handler only sets an atomic (signal-hook does this internally),
+        // so the teardown below still runs on the normal thread.
+        let _ = signal_hook::flag::register(signal, std::sync::Arc::clone(&signalled));
+    }
+
     loop {
-        if osc_daemon::take_shutdown_request() {
+        if signalled.load(std::sync::atomic::Ordering::SeqCst)
+            || osc_daemon::take_shutdown_request()
+        {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));

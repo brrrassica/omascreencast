@@ -27,6 +27,7 @@ gs-proto = { workspace = true }
 gs-rtsp = { path = "../gs-rtsp" }
 gs-stream = { path = "../gs-stream" }
 nix = { version = "0.32", features = ["time", "poll"] }
+signal-hook = "0.3"
 openssl = { workspace = true }
 rusty_enet = { workspace = true }
 rustix = { version = "1", features = ["process"] }
