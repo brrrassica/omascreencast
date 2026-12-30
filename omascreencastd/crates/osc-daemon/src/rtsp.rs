@@ -158,6 +158,19 @@ fn peer_ipv4(peer: SocketAddr) -> Option<Ipv4Addr> {
     }
 }
 
+/// Whether a peer that produced a control event is the pinned client itself.
+///
+/// The control channel is one UDP port any LAN host may send datagrams to, so
+/// an `Event::Disconnect` (which tears the whole live stream down) is only
+/// honoured when it comes from the host the session was pinned to at
+/// `SETUP`; anything else is noise from a foreign host. With no pin yet —
+/// before any session or `SETUP` — nothing is owned and no peer qualifies,
+/// which leaves the event harmless exactly when there is nothing to tear
+/// down.
+fn disconnect_owner(pinned: Option<Ipv4Addr>, peer: Option<Ipv4Addr>) -> bool {
+    matches!((pinned, peer), (Some(pinned), Some(peer)) if pinned == peer)
+}
+
 /// Drain pings from a media socket and remember where they came from.
 ///
 /// Only sources from the session's pinned peer IP are adopted; anything else
@@ -594,7 +607,10 @@ fn control_loop(
 /// release the media pin.
 ///
 /// The client may be reconnecting: keep the output for the grace window
-/// instead of tearing the session down immediately.
+/// instead of tearing the session down immediately. Only the pinned
+/// client's own disconnect may reach this — see [`disconnect_owner`] —
+/// because a foreign host connecting to the control port and leaving must
+/// not abort a live session.
 ///
 /// The pin is released with the mark. With the `keep` drop policy a pinned
 /// client IP would survive a client IP change (DHCP renewal, Wi-Fi to
@@ -630,9 +646,25 @@ fn handle_control_event(
             // Match the client's own patience: a silent peer is gone.
             peer.set_timeout(2, 10_000, 10_000);
         }
-        Event::Disconnect { data, .. } => {
-            tracing::info!(data, "control channel disconnected");
-            handle_control_disconnect(sessions, connection);
+        Event::Disconnect { peer, data } => {
+            let peer_ip = peer.address().and_then(peer_ipv4);
+            let pinned = connection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .client_ip;
+            // Tearing the stream down is a state change any LAN host could
+            // otherwise trigger by connecting to the control port and
+            // disconnecting; only the pinned client's disconnect counts.
+            if disconnect_owner(pinned, peer_ip) {
+                tracing::info!(data, "control channel disconnected");
+                handle_control_disconnect(sessions, connection);
+            } else {
+                tracing::debug!(
+                    ?peer_ip,
+                    data,
+                    "ignoring a disconnect from a host that is not the session's client"
+                );
+            }
         }
         Event::Receive { packet, .. } => {
             // A datagram on the control channel proves the client is there,
@@ -3313,6 +3345,97 @@ mod tests {
             state.client_video_addr,
             Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 5000)))
         );
+    }
+
+    #[test]
+    fn only_the_pinned_client_may_end_the_stream_by_disconnecting() {
+        // ENet `Event` and `Peer` cannot be constructed outside the C
+        // library's event loop, so the ownership decision is the pure
+        // `disconnect_owner` helper the `Event::Disconnect` arm calls; the
+        // torn-down state after a matching disconnect is covered by
+        // `a_disconnect_releases_the_pin_so_a_new_ip_can_reattach`.
+        let pinned = Some(Ipv4Addr::new(192, 168, 1, 40));
+        // The pinned client disconnects (any source port): the stream ends.
+        assert!(disconnect_owner(
+            pinned,
+            Some(Ipv4Addr::new(192, 168, 1, 40))
+        ));
+        // A foreign host disconnects: the stream stays up.
+        assert!(!disconnect_owner(pinned, Some(Ipv4Addr::new(10, 9, 9, 9))));
+        // A non-IPv4 peer address cannot match a pinned IPv4 client.
+        assert!(!disconnect_owner(pinned, None));
+        // Before any `SETUP` pinned a client there is nothing to tear down,
+        // so no peer qualifies.
+        assert!(!disconnect_owner(None, pinned));
+        assert!(!disconnect_owner(None, None));
+    }
+
+    #[test]
+    fn a_foreign_disconnect_leaves_the_session_and_the_pin_alone() {
+        // Handler-level simulation of the two-peer case: with the pinned
+        // client's IP in the connection state, a disconnect reported for a
+        // foreign peer must not run the teardown, while the same decision
+        // path honours the pinned client.
+        let (sessions, connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        let request =
+            b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
+        serve_stream(
+            &mut MemoryStream::new(request),
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
+            Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
+        );
+
+        let pinned = shared.lock().unwrap().client_ip;
+        let foreign = Some(Ipv4Addr::new(10, 9, 9, 9));
+        if disconnect_owner(pinned, foreign) {
+            handle_control_disconnect(&sessions, &shared);
+        }
+        assert!(
+            !sessions.is_disconnected(),
+            "a foreign disconnect must not start the reconnect countdown"
+        );
+        assert!(
+            sessions.is_streaming(),
+            "a foreign disconnect must not free the session slot"
+        );
+        assert_eq!(
+            shared.lock().unwrap().client_ip,
+            pinned,
+            "a foreign disconnect must not release the media pin"
+        );
+
+        // The pinned peer's disconnect still marks the reconnect window and
+        // releases the pin; the session itself survives for the grace window
+        // exactly as the real handler intends.
+        if disconnect_owner(pinned, pinned) {
+            handle_control_disconnect(&sessions, &shared);
+        }
+        assert!(sessions.is_disconnected());
+        let state = shared.lock().unwrap();
+        assert_eq!(
+            state.client_ip, None,
+            "the pinned client's disconnect must release the media pin"
+        );
+        assert_eq!(
+            state.pinned_session, None,
+            "the pinned client's disconnect must drop the session pin"
+        );
+    }
+
+    #[test]
+    fn a_disconnect_before_any_pin_exists_is_harmless() {
+        // No session, no pin: a disconnect from anywhere must be ignored.
+        let (sessions, connection) = connection();
+        let shared = Arc::new(Mutex::new(connection));
+        assert!(!disconnect_owner(None, Some(Ipv4Addr::LOCALHOST)));
+        handle_control_disconnect(&sessions, &shared);
+        assert!(!sessions.is_streaming());
+        assert!(!sessions.is_disconnected());
     }
 
     #[test]
