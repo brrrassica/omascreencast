@@ -6,6 +6,79 @@ All notable changes to omascreencast are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-30
+
+Hardening release from the third self-audit pass: DBus/system integration,
+cross-system trust boundaries, and the authorization matrix. Fifteen fixes,
+each with regression tests (378 Python, 11 Node, 489 Rust). Two operator
+surfaces change deliberately (see **Breaking changes**).
+
+### GameStream daemon
+
+- **A session belongs to the client that launched it.** `/launch` over the
+  paired HTTPS API records the launcher's address, and while the session
+  lives every RTSP method from another address (`OPTIONS`, `DESCRIBE`,
+  `SETUP`, `PLAY`, `ANNOUNCE`, `TEARDOWN`) gets the same `404` an idle host
+  answers with; control-channel pings and the media peer are only adopted
+  from the owner's address. An unpaired host can no longer win the first-
+  request pin and `PLAY` into the live screen.
+- **Control commands are owner-gated.** Drop policy, reconnect and shutdown
+  requests over the control channel are refused for anything but the
+  session's owner.
+- **Revocation is immediate.** `omascreencastd unpair` now reaches the
+  running daemon over its IPC socket (falling back to the trust store when
+  it is down), and removing a client cancels its live session.
+- **The pairing PIN is not an online oracle.** The final pairing proof is
+  capped at 5 wrong attempts before that pairing is rejected (8 pairings
+  can be pending at once, each with a TTL).
+- The daemon's state record is written `0600` and preserves unknown fields
+  (`pid`, `updatedAt`) across daemon rewrites, so the panel no longer reads
+  a record the daemon stripped.
+- The control socket now uses the same stale-probe rule as the event
+  socket, so a daemon restart cannot strand the panel on a dead socket.
+- `omascreencastd doctor` reports *why* `hyprctl` failed instead of calling
+  it missing.
+- SIGTERM and SIGINT run the normal teardown (unmounting the output,
+  clearing the session record) instead of dying mid-write. New dependency:
+  `signal-hook`.
+
+### Legacy Chromecast engine
+
+- **The stream is served under a per-session token.** The HLS server keeps
+  its wildcard CORS header (the receiver requires it), but every request
+  must now carry a fresh unguessable 192-bit token in the path
+  (`/<token>/stream.m3u8`); any other path is a bare `404`. A web page the
+  user visits can no longer pull the live screen through CORS.
+- **Private state.** `~/.local/state/omascreencast/` is created `0700` and
+  the files in it (session records, stream/engine logs, debug dumps, lock
+  file) `0600`; they carry receiver addresses and device names.
+
+### CLI and IPC
+
+- **Pairing secrets never appear in argv.** `omascreencastd pair --pin` is
+  now a flag that reads the four-digit PIN from stdin (prompting on a TTY);
+  `tv_remote.py pair` reads the code from stdin and its `--code` option is
+  gone. argv is world-readable through `/proc`.
+- **The Quickshell IPC target is namespaced.** `IpcHandler` moves from
+  `omascreencast` to `tech.alatcerdas.omascreencast`, so it cannot collide
+  with another plugin's target in the same shell.
+
+### Panel
+
+- The daemon transport now notifies on cast start, failure, and TV drop,
+  matching what the legacy engine always did; the host daemon's stderr is
+  surfaced as the failure notice instead of a bare exit code.
+- **Casting inhibits idle and sleep.** While either transport reports a
+  live cast, a `systemd-inhibit --what=idle:sleep` process holds the
+  desktop's idle timer; hypridle no longer locks or suspends mid-cast.
+
+### Breaking changes
+
+- Keybinds and scripts must call the IPC target
+  `tech.alatcerdas.omascreencast` (was `omascreencast`).
+- `omascreencastd pair --pin` takes no value; the PIN is read from stdin.
+  `tv_remote.py pair --code` is removed for the same reason.
+
 ## [0.2.4] - 2026-12-29
 
 Hardening release from three complete self-audit passes: 44 fixes across
