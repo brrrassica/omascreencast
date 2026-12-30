@@ -139,12 +139,15 @@ Panel {
     if (root.service && root.service.latestEntry
         && Object.keys(root.service.latestEntry).length > 0)
       base = root.service.latestEntry
-    // Both copies empty and a service present means latestEntry has not
-    // loaded yet: wait briefly instead of writing the partial entry. If it
-    // is still empty after the retry, this is a fresh install and today's
-    // path is correct. The bar-widget instance has non-empty settings and
-    // never waits, so its persist stays synchronous.
-    if (Object.keys(base).length === 0 && root.service && delayed !== true) {
+    // Both copies empty means the settings have not resolved yet — the
+    // service singleton's latestEntry is still loading, or the service
+    // itself has not resolved during the popup's resolve-poll window: wait
+    // briefly instead of writing the partial entry (a write from the empty
+    // fresh-install path would wipe every other tuned key). If it is still
+    // empty after the retry, this is a fresh install and today's path is
+    // correct. The bar-widget instance has non-empty settings and never
+    // waits, so its persist stays synchronous.
+    if (Object.keys(base).length === 0 && delayed !== true) {
       root.pendingPersist = values
       persistRetry.restart()
       return
