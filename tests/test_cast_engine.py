@@ -40,6 +40,38 @@ def _load(name: str = "cast_engine"):
     return module
 
 
+_STATE_PATH_ATTRS = ("STATE_DIR", "STATE_FILE", "CONFIG_DIR",
+                     "LEGACY_RUNTIME_FILE", "DEVICE_CACHE", "STREAM_LOG")
+
+
+def _isolate_state_paths(test: unittest.TestCase, session_state) -> None:
+    """Point the shared session module's paths at a temp dir, and restore.
+
+    The re-pointing must be undone after every test: attributes left on a
+    cleaned-up temp dir would silently re-point the rest of the suite, and an
+    unpatched write would recreate the deleted directory instead of failing
+    loudly. Saving and restoring the originals makes that mistake visible.
+    """
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    base = Path(tmp.name)
+    originals = {name: getattr(session_state, name)
+                 for name in _STATE_PATH_ATTRS}
+
+    def _restore():
+        for name, value in originals.items():
+            setattr(session_state, name, value)
+
+    test.addCleanup(_restore)
+
+    session_state.STATE_DIR = base / "state"
+    session_state.STATE_FILE = session_state.STATE_DIR / "session.json"
+    session_state.CONFIG_DIR = base / "config"
+    session_state.LEGACY_RUNTIME_FILE = session_state.CONFIG_DIR / "runtime.json"
+    session_state.DEVICE_CACHE = session_state.STATE_DIR / "devices.json"
+    session_state.STREAM_LOG = session_state.STATE_DIR / "stream.log"
+
+
 class RenderNodeTest(unittest.TestCase):
     def setUp(self):
         self.cast = _load()
@@ -1290,15 +1322,7 @@ class EngineIdentityGuardTest(unittest.TestCase):
     def setUp(self):
         self.cast = _load()
         self.state = self.cast.session_state
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        base = Path(self._tmp.name)
-        self.state.STATE_DIR = base / "state"
-        self.state.STATE_FILE = self.state.STATE_DIR / "session.json"
-        self.state.CONFIG_DIR = base / "config"
-        self.state.LEGACY_RUNTIME_FILE = self.state.CONFIG_DIR / "runtime.json"
-        self.state.DEVICE_CACHE = self.state.STATE_DIR / "devices.json"
-        self.state.STREAM_LOG = self.state.STATE_DIR / "stream.log"
+        _isolate_state_paths(self, self.state)
 
     def test_cast_write_skips_a_record_taken_over_by_another_pid(self):
         snapshot = self.state.update_active(
@@ -1351,28 +1375,7 @@ class CmdStopIdentityGuardTest(unittest.TestCase):
     def setUp(self):
         self.cast = _load()
         self.state = self.cast.session_state
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        base = Path(self._tmp.name)
-        # Re-point and restore the shared session module's paths so a failure
-        # after cleanup surfaces loudly instead of writing real state.
-        originals = {
-            name: getattr(self.state, name)
-            for name in ("STATE_DIR", "STATE_FILE", "CONFIG_DIR",
-                         "LEGACY_RUNTIME_FILE", "DEVICE_CACHE", "STREAM_LOG")
-        }
-
-        def _restore():
-            for name, value in originals.items():
-                setattr(self.state, name, value)
-
-        self.addCleanup(_restore)
-        self.state.STATE_DIR = base / "state"
-        self.state.STATE_FILE = self.state.STATE_DIR / "session.json"
-        self.state.CONFIG_DIR = base / "config"
-        self.state.LEGACY_RUNTIME_FILE = self.state.CONFIG_DIR / "runtime.json"
-        self.state.DEVICE_CACHE = self.state.STATE_DIR / "devices.json"
-        self.state.STREAM_LOG = self.state.STATE_DIR / "stream.log"
+        _isolate_state_paths(self, self.state)
 
     def _run_stop(self, stop_process):
         emitted = []
