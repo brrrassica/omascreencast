@@ -51,6 +51,13 @@ use super::{PairingError, PairingEvent, Pin};
 /// making the store worth exhausting.
 pub const DEFAULT_MAX_PENDING: usize = 8;
 
+/// Wrong client proofs a pending pairing accepts before it is cancelled.
+///
+/// A four-digit PIN has only 10,000 values, so an unbounded retry loop after
+/// the operator approved a prompt is an online oracle. Five is well above a
+/// mistyped PIN and far below a feasible search.
+pub const MAX_PROOF_ATTEMPTS: u32 = 5;
+
 /// Bytes identifying a pairing session in URLs and IPC events.
 const PAIRING_ID_LEN: usize = 4;
 
@@ -173,6 +180,8 @@ pub struct PairingSession {
     /// (`clientcert=<hex DER>`). Used as a trust anchor when the transport
     /// cannot present a TLS peer certificate (#93).
     client_certificate_der: Option<Vec<u8>>,
+    /// Wrong final-proof attempts, capped at [`MAX_PROOF_ATTEMPTS`].
+    failed_proofs: u32,
 }
 
 impl std::fmt::Debug for PairingSession {
@@ -414,6 +423,7 @@ impl PairingManager {
             server_secret: None,
             client_proof_encrypted: None,
             client_certificate_der,
+            failed_proofs: 0,
         };
         let info = session.pending_info();
         self.sessions.insert(id, session);
@@ -764,6 +774,29 @@ impl PairingManager {
             name: session.client.name.clone(),
             address: session.client.address.clone(),
         })
+    }
+
+    /// Count a rejected client proof, cancelling the pairing after too many.
+    ///
+    /// A four-digit PIN is trivially small: without a cap, a client whose
+    /// prompt the operator approved can test every PIN online within the
+    /// session TTL, with a clean wrong/right oracle. Returns whether the
+    /// session was dropped because the limit was reached.
+    ///
+    /// # Errors
+    ///
+    /// [`PairingError::Expired`]/[`PairingError::Unknown`] for a session that
+    /// is already gone; callers treat that as "nothing left to cancel".
+    pub fn record_failed_proof(&mut self, id: &str, now: SystemTime) -> Result<bool, PairingError> {
+        let exhausted = {
+            let session = self.mutable(id, now)?;
+            session.failed_proofs = session.failed_proofs.saturating_add(1);
+            session.failed_proofs >= MAX_PROOF_ATTEMPTS
+        };
+        if exhausted {
+            self.sessions.remove(id);
+        }
+        Ok(exhausted)
     }
 
     /// Drop expired sessions and return the ids that were removed.

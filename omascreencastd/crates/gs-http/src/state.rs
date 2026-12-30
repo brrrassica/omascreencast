@@ -699,10 +699,19 @@ impl DaemonState {
                     // The proof does not verify — a wrong PIN derives the
                     // wrong secret and fails here. The session stays in
                     // `AwaitingClientSecret` so the client may retry with a
-                    // corrected PIN; only the panel is told, through the
-                    // same failed result every other rejection emits.
+                    // corrected PIN, but only up to a bounded number of
+                    // attempts: a four-digit PIN is an online oracle
+                    // otherwise. Only the panel is told, through the same
+                    // failed result every other rejection emits.
+                    let exhausted = shared.pairing.record_failed_proof(id, now).unwrap_or(false);
                     self.inner.events.pairing_result(id, false);
-                    return Err(PairingError::ChallengeRejected.into());
+                    return Err(if exhausted {
+                        HttpError::BadRequest(String::from(
+                            "too many failed pairing attempts; start over",
+                        ))
+                    } else {
+                        PairingError::ChallengeRejected.into()
+                    });
                 }
                 // A wrong phase, an expired or unknown session, or a crypto
                 // primitive failure is not a rejected proof: the panel is
@@ -1209,6 +1218,51 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, HttpError::BadRequest(_)));
         assert_eq!(*sink.results.lock().unwrap(), vec![(id, true)]);
+    }
+
+    #[test]
+    fn a_few_wrong_proofs_still_leave_the_pairing_retryable() {
+        // A mistyped PIN must not brick the prompt: the limit is above the
+        // realistic number of typos, and a correct proof still completes.
+        let (_dir, state) = state();
+        let (id, proof, der) = drive_to_awaiting_client_secret(&state);
+        for _ in 1..gs_crypto::MAX_PROOF_ATTEMPTS {
+            assert!(
+                state
+                    .accept_client_secret(&id, b"wrong", Some(&der))
+                    .is_err()
+            );
+        }
+        state.accept_client_secret(&id, &proof, Some(&der)).unwrap();
+        assert!(state.is_paired());
+    }
+
+    #[test]
+    fn too_many_wrong_proofs_cancel_the_pairing() {
+        // A four-digit PIN is small enough to enumerate online, so a pending
+        // session must not accept unlimited proofs after approval.
+        let (_dir, state) = state();
+        let (id, _proof, der) = drive_to_awaiting_client_secret(&state);
+        for _ in 1..gs_crypto::MAX_PROOF_ATTEMPTS {
+            assert!(
+                state
+                    .accept_client_secret(&id, b"wrong", Some(&der))
+                    .is_err()
+            );
+        }
+        let error = state
+            .accept_client_secret(&id, b"wrong", Some(&der))
+            .unwrap_err();
+        assert!(
+            matches!(&error, HttpError::BadRequest(message) if message.contains("too many")),
+            "{error:?}"
+        );
+        // The session is gone, not merely still retryable.
+        let error = state
+            .accept_client_secret(&id, b"wrong", Some(&der))
+            .unwrap_err();
+        assert!(matches!(error, HttpError::BadRequest(_)));
+        assert!(!state.is_paired());
     }
 
     #[derive(Debug)]

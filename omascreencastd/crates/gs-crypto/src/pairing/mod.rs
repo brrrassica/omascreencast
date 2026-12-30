@@ -33,8 +33,8 @@ mod session;
 
 pub use crypto::{GameStreamCrypto, PairingCrypto};
 pub use session::{
-    ClientInfo, DEFAULT_MAX_PENDING, PairedClient, PairingManager, PairingPhase, PairingSession,
-    PendingInfo, ServerChallenge,
+    ClientInfo, DEFAULT_MAX_PENDING, MAX_PROOF_ATTEMPTS, PairedClient, PairingManager,
+    PairingPhase, PairingSession, PendingInfo, ServerChallenge,
 };
 
 use gs_proto::PIN_LENGTH;
