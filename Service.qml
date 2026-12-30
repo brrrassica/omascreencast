@@ -2655,7 +2655,9 @@ Item {
 
   // --- IPC surface for keybinds and scripts (M5) ------------------------
   IpcHandler {
-    target: "omascreencast"
+    // Prefixed with the plugin id: a generic target collides with any other
+    // plugin defining the same name in this shell instance.
+    target: "tech.alatcerdas.omascreencast"
 
     function identify(): string {
       root.identify()

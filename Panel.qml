@@ -19,7 +19,7 @@ import "Model.js" as Model
 Panel {
   id: root
   moduleName: "tech.alatcerdas.omascreencast"
-  ipcTarget: "omascreencast"
+  ipcTarget: "tech.alatcerdas.omascreencast"
   manageIpc: false
 
   // The shared service singleton. The shell injects `service` only into
