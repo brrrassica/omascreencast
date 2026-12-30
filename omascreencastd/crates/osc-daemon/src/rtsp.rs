@@ -171,6 +171,29 @@ fn disconnect_owner(pinned: Option<Ipv4Addr>, peer: Option<Ipv4Addr>) -> bool {
     matches!((pinned, peer), (Some(pinned), Some(peer)) if pinned == peer)
 }
 
+/// Whether a request arriving on this connection may act on the stream.
+///
+/// RTSP is unauthenticated TCP, and one [`Connection`] is shared by every
+/// client, so a `PLAY` or `TEARDOWN` from any LAN host would start or kill
+/// the live stream. The session is pinned to its client's host in
+/// `client_ip` at `SETUP`, so afterwards only that host may drive the
+/// stream — the same rule the control channel applies with
+/// [`disconnect_owner`]. With no pin yet nothing is owned and no peer
+/// qualifies.
+fn request_is_owner(connection: &Connection) -> bool {
+    disconnect_owner(connection.client_ip, connection.peer.and_then(peer_ipv4))
+}
+
+/// The refusal a non-owner receives for a stream request.
+///
+/// `404 Not Found` matches what a `DESCRIBE` for a session the requester
+/// does not have gets: the live session is not this peer's, and nothing
+/// about it is revealed. Moonlight sends `PLAY` only for a session it
+/// launched itself and never sends `TEARDOWN`, so no real client sees this.
+fn refusal(wrap: impl FnOnce(Response) -> Response) -> Response {
+    wrap(Response::new(404, "Not Found"))
+}
+
 /// Drain pings from a media socket and remember where they came from.
 ///
 /// Only sources from the session's pinned peer IP are adopted; anything else
@@ -1111,11 +1134,34 @@ fn handle_request(connection: &mut Connection, request: &gs_rtsp::Request) -> Re
         }
         Method::Describe => describe(connection, with_cseq),
         Method::Setup => setup(connection, request, with_cseq),
-        Method::Play => play(connection, with_cseq),
+        Method::Play => {
+            if request_is_owner(connection) {
+                play(connection, with_cseq)
+            } else {
+                tracing::debug!(
+                    peer = ?connection.peer,
+                    "refusing a PLAY from a host that is not the session's client"
+                );
+                refusal(with_cseq)
+            }
+        }
         Method::Teardown => {
-            connection.reset();
-            let _ = connection.sessions.cancel();
-            with_cseq(Response::ok())
+            if request_is_owner(connection) {
+                connection.reset();
+                let _ = connection.sessions.cancel();
+                with_cseq(Response::ok())
+            } else {
+                // Tearing the stream down is a state change any LAN host
+                // with one TCP connection could otherwise trigger; only
+                // the host the session was pinned to may send it. Moonlight
+                // does not send TEARDOWN, so this cannot strand a real
+                // client's stream.
+                tracing::debug!(
+                    peer = ?connection.peer,
+                    "refusing a TEARDOWN from a host that is not the session's client"
+                );
+                refusal(with_cseq)
+            }
         }
         Method::Announce => {
             // Moonlight puts `x-nv-video[0].packetSize` in the ANNOUNCE SDP,
@@ -2633,6 +2679,11 @@ mod tests {
             .headers
             .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5000-5001");
         assert_eq!(handle_request(&mut connection, &setup).status, 200);
+        // The pin `serve_stream` records from the request peer: both the
+        // `PLAY` and the `TEARDOWN` below come from the session's client,
+        // which is the only peer the ownership gate lets through.
+        connection.peer = Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000)));
+        connection.client_ip = Some(Ipv4Addr::new(192, 168, 1, 40));
         let play = gs_rtsp::Request::new(Method::Play, "rtsp://host");
         let response = handle_request(&mut connection, &play);
         assert_eq!(response.status, 200);
@@ -2644,6 +2695,108 @@ mod tests {
         assert!(connection.capture_thread.is_none());
         // Teardown also cancels the session, freeing the slot.
         assert!(!sessions.is_streaming());
+    }
+
+    #[test]
+    fn only_the_session_owner_may_drive_the_stream() {
+        // The gate the `PLAY`/`TEARDOWN` arms share with the control
+        // channel: the request peer must match the session's pinned client
+        // host, which any source port of that host may present.
+        let (_sessions, mut connection) = connection();
+        let owner = Ipv4Addr::new(192, 168, 1, 40);
+        connection.client_ip = Some(owner);
+        connection.peer = Some(SocketAddr::from((owner, 40000)));
+        assert!(request_is_owner(&connection));
+        connection.peer = Some(SocketAddr::from((owner, 55555)));
+        assert!(request_is_owner(&connection), "a reconnect keeps ownership");
+        // A foreign host does not own the stream, and with no pin yet
+        // (nothing was set up from anywhere) no peer does either.
+        connection.peer = Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001)));
+        assert!(!request_is_owner(&connection));
+        connection.client_ip = None;
+        assert!(!request_is_owner(&connection));
+    }
+
+    #[test]
+    fn a_foreign_teardown_is_refused_and_the_owner_teardown_still_works() {
+        let (sessions, connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        let setup = b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
+        serve_stream(
+            &mut MemoryStream::new(setup),
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
+            Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
+        );
+
+        // A foreign host with one TCP connection must not be able to kill
+        // the live stream.
+        let mut foreign =
+            MemoryStream::new(b"TEARDOWN rtsp://host RTSP/1.0\r\nCSeq: 2\r\n\r\n".as_slice());
+        serve_stream(
+            &mut foreign,
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001))),
+            Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
+        );
+        let response = String::from_utf8(foreign.output).unwrap();
+        assert!(response.starts_with("RTSP/1.0 404"), "{response}");
+        assert!(
+            sessions.is_streaming(),
+            "a foreign TEARDOWN must not cancel the session"
+        );
+        assert_eq!(
+            shared.lock().unwrap().client_ip,
+            Some(Ipv4Addr::new(192, 168, 1, 40)),
+            "a foreign TEARDOWN must not release the pin"
+        );
+
+        // The pinned client's own TEARDOWN (any source port) tears it down.
+        let mut owner =
+            MemoryStream::new(b"TEARDOWN rtsp://host RTSP/1.0\r\nCSeq: 2\r\n\r\n".as_slice());
+        serve_stream(
+            &mut owner,
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 55555))),
+            Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
+        );
+        let response = String::from_utf8(owner.output).unwrap();
+        assert!(response.starts_with("RTSP/1.0 200"), "{response}");
+        assert!(!sessions.is_streaming(), "the owner's TEARDOWN must cancel");
+    }
+
+    #[test]
+    fn a_foreign_play_is_refused_without_starting_or_marking_the_stream() {
+        let (sessions, mut connection) = connection();
+        sessions.launch(&params()).unwrap();
+        // The pin `serve_stream` records from the owner's SETUP.
+        connection.client_ip = Some(Ipv4Addr::new(192, 168, 1, 40));
+        connection.video_socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()));
+        let play = gs_rtsp::Request::new(Method::Play, "rtsp://host");
+
+        // A foreign PLAY must not refresh the played clock (a dead client's
+        // session would otherwise never expire) nor start any pipeline for
+        // the foreign peer.
+        connection.peer = Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001)));
+        let response = handle_request(&mut connection, &play);
+        assert_eq!(response.status, 404);
+        assert!(connection.capture_thread.is_none());
+        assert!(!sessions.has_played());
+
+        // The pinned client itself (any source port) still plays.
+        connection.peer = Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000)));
+        let response = play_with(&mut connection, |response| response, spawn_parked_run);
+        assert_eq!(response.status, 200);
+        assert!(sessions.has_played());
+        // Join the parked run so the test leaves no thread behind.
+        connection.reset();
     }
 
     #[test]
