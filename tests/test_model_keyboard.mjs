@@ -12,7 +12,8 @@ const sandbox = {};
 vm.createContext(sandbox);
 vm.runInContext(
   `${source}\n;this.keyboardActivation = keyboardActivation;`
-  + `this.normalizePendingList = normalizePendingList;`,
+  + `this.normalizePendingList = normalizePendingList;`
+  + `this.barState = barState;`,
   sandbox,
 );
 
@@ -166,4 +167,26 @@ test("#audit: normalizePendingList keeps the first of duplicated ids", () => {
     plain(sandbox.normalizePendingList("nope")),
     [],
   );
+});
+
+test("barState maps a terminal daemon error phase to the error state", () => {
+  // barState is evaluated inside the sandbox (no cross-realm hazards: it
+  // only reads properties and returns a string).
+  const state = (s) => inSandbox(`barState(${JSON.stringify(s)})`);
+  // A GameStream session that ended in the daemon's error phase keeps the
+  // session object, and must show the bar's error state instead of idling.
+  assert.equal(state({ activeSession: { phase: "error" } }), "error");
+  // An explicit lastError already reports error; it still wins.
+  assert.equal(
+    state({ lastError: "boom", activeSession: { phase: "error" } }),
+    "error",
+  );
+  // Healthy phases and empty state keep their existing labels.
+  assert.equal(state({ activeSession: { phase: "casting" } }), "casting");
+  assert.equal(state({ activeSession: { phase: "starting" } }), "connecting");
+  assert.equal(
+    state({ activeSession: { phase: "disconnected" } }),
+    "disconnected",
+  );
+  assert.equal(state({}), "idle");
 });

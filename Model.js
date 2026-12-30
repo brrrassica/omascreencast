@@ -924,6 +924,10 @@ function barState(state) {
     if (phase === "casting") return "casting"
     if (phase === "starting") return "connecting"
     if (phase === "disconnected") return "disconnected"
+    // A terminal daemon phase (GameStream) keeps the session object alive:
+    // without this branch it fell through to idle instead of showing the
+    // error state.
+    if (phase === "error") return "error"
   }
   if (s.sessionBusy === true) return "connecting"
   if (s.discovering === true) return "discovering"

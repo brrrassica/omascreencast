@@ -1328,6 +1328,15 @@ Item {
         root.gsSentDropPolicy = ""
         root.gsSyncDropPolicy()
         root.gsRefreshHost()
+      } else {
+        // The event socket is gone (daemon exited, crashed, or the retry
+        // timer forced the socket closed). A terminal phase event may never
+        // arrive after that, so retire the session card instead of pinning
+        // a phantom "Stream session" until the next daemon startup.
+        root.gsSession = ""
+        root.gsPhase = ""
+        root.gsDetail = ""
+        root.gsSessionStartedAt = 0
       }
     }
     onError: {
