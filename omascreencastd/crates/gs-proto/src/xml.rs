@@ -18,6 +18,18 @@ use quick_xml::events::Event;
 
 use crate::packed::PackedError;
 
+/// How deeply elements may nest before a document is rejected.
+///
+/// The real protocol documents are a handful of levels deep. Without a cap, a
+/// ~45 KB body of unclosed `<a>` tags builds a tree tens of thousands of
+/// levels deep, and the recursive `Drop` glue for that tree overflows the
+/// parsing thread's default stack and aborts the whole daemon. The parse
+/// endpoints that read untrusted bodies (`/clientchallenge`,
+/// `/clientpairingsecret`) run before the client is trusted, so the overflow
+/// is an unauthenticated remote DoS, not a crash-by-misconfiguration. 64
+/// leaves every real document far behind.
+const MAX_XML_DEPTH: usize = 64;
+
 /// A single XML element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element {
@@ -110,6 +122,10 @@ impl Element {
 
     /// Parse an XML document and return its root element.
     ///
+    /// Nesting is bounded by [`MAX_XML_DEPTH`]: a deeper document is reported
+    /// as malformed instead of being built, because a tree deep enough to
+    /// overflow the stack in recursive `Drop` would abort the process.
+    ///
     /// # Errors
     ///
     /// Returns [`XmlError`] for malformed input, an empty document, or bytes
@@ -118,9 +134,19 @@ impl Element {
         let mut reader = quick_xml::Reader::from_str(document);
 
         let mut stack: Vec<Element> = Vec::new();
+        // Open elements seen so far. Only `Start` raises it and `End` lowers
+        // it: an `Empty` event is self-closing and cannot nest, and
+        // `Text`/`GeneralRef`/`CData` attach text to the innermost open
+        // element without opening one, so none of them can smuggle depth
+        // past the cap below.
+        let mut depth: usize = 0;
         loop {
             match reader.read_event().map_err(|_| XmlError::Malformed)? {
                 Event::Start(start) => {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(XmlError::Malformed);
+                    }
                     stack.push(start_to_element(&start)?);
                 }
                 Event::Empty(empty) => {
@@ -154,6 +180,12 @@ impl Element {
                     }
                 }
                 Event::End(_) => {
+                    // A close without a matching open is malformed, whether
+                    // quick-xml's own name check or the stack notices first.
+                    if depth == 0 {
+                        return Err(XmlError::Malformed);
+                    }
+                    depth -= 1;
                     let mut finished = stack.pop().ok_or(XmlError::Malformed)?;
                     // Trim once per element: formatting whitespace between
                     // children disappears, while spaces inside the text (for
@@ -348,6 +380,53 @@ mod tests {
         assert_eq!(Element::parse("<root>"), Err(XmlError::Malformed));
         assert_eq!(Element::parse(""), Err(XmlError::Empty));
         assert_eq!(Element::parse("   "), Err(XmlError::Empty));
+    }
+
+    #[test]
+    fn a_document_nested_well_past_the_cap_is_malformed_without_overflowing() {
+        // The shape the pre-fix DoS produced: thousands of unclosed starts
+        // whose tree's recursive `Drop` overflowed the stack on the error
+        // return path. The depth cap makes the parse fail while the tree is
+        // still shallow, so this runs on an ordinary test thread.
+        let document = "<a>".repeat(100 * MAX_XML_DEPTH);
+        assert_eq!(Element::parse(&document), Err(XmlError::Malformed));
+    }
+
+    #[test]
+    fn nesting_exactly_at_the_cap_still_parses() {
+        let opens = "<a>".repeat(MAX_XML_DEPTH);
+        let closes = "</a>".repeat(MAX_XML_DEPTH);
+        let parsed = Element::parse(&(opens + &closes)).unwrap();
+        // Walk the one-child chain down to the innermost element: the whole
+        // depth survived the cap.
+        let mut node = &parsed;
+        for _ in 1..MAX_XML_DEPTH {
+            node = node.children.first().unwrap();
+        }
+        assert!(node.children.is_empty());
+        assert_eq!(node.name, "a");
+    }
+
+    #[test]
+    fn self_closing_and_text_events_do_not_bypass_the_depth_cap() {
+        // An `Empty` event is self-closing and opens nothing, and
+        // `Text`/`GeneralRef`/`CData` attach to an open element, so padding a
+        // body with thousands of them stays at depth 1: the cap bounds
+        // nesting, not siblings, and this parses.
+        let body = "<a/>".repeat(100 * MAX_XML_DEPTH);
+        let document = format!("<root>{body}<![CDATA[payload]]></root>");
+        let parsed = Element::parse(&document).unwrap();
+        assert_eq!(parsed.children.len(), 100 * MAX_XML_DEPTH);
+        assert_eq!(parsed.text, "payload");
+    }
+
+    #[test]
+    fn a_mismatched_close_is_still_malformed() {
+        // The depth cap must not relax the structural checks: quick-xml's
+        // end-name check and the stack both reject this.
+        assert_eq!(Element::parse("<a><b></a></b>"), Err(XmlError::Malformed));
+        // A stray close under the cap fails the same way.
+        assert_eq!(Element::parse("</a>"), Err(XmlError::Malformed));
     }
 
     #[test]
