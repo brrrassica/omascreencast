@@ -1141,12 +1141,33 @@ def cmd_save(args: argparse.Namespace) -> int:
                         " no prior layout could be read)"
                     ) from exc
                 try:
+                    # The rollback obeys the same layout guard as the forward
+                    # path: a stale stored rule (disabled = true, a mirror of
+                    # the last display) must never blank the screen exactly
+                    # while the command is already failing (#81).
+                    guard_visible_layout(rollback, known)
                     apply_rule(rollback)
                 except (ConfigError, OSError) as rollback_exc:
-                    raise ConfigError(
-                        f"{exc} (rollback of the applied arrangement"
-                        f" failed: {rollback_exc})"
-                    ) from exc
+                    # The stored literals can be stale; retry with the live
+                    # snapshot values only. The forward apply already left the
+                    # output enabled, so geometry-only literals restore the
+                    # prior arrangement and the user is never left without a
+                    # visible display.
+                    fallback = dict(live or {})
+                    fallback["output"] = name
+                    if not fallback or set(fallback) == {"output"}:
+                        raise ConfigError(
+                            f"{exc} (rollback of the applied arrangement"
+                            f" failed: {rollback_exc})"
+                        ) from exc
+                    try:
+                        guard_visible_layout(fallback, known)
+                        apply_rule(fallback)
+                    except (ConfigError, OSError) as fallback_exc:
+                        raise ConfigError(
+                            f"{exc} (rollback of the applied arrangement"
+                            f" failed: {fallback_exc})"
+                        ) from exc
             raise
         _emit({
             "ok": True,

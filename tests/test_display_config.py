@@ -631,6 +631,35 @@ class CmdSaveRollbackTest(unittest.TestCase):
         self.assertEqual(rolled_back["position"], "0x0")
         self.assertEqual(rolled_back["scale"], 1.5)
 
+    def test_stale_stored_disabled_rule_cannot_blank_the_display(self):
+        # A stored disabled = true is stale: the display is visible right
+        # now, so the rollback that runs during a persistence failure obeys
+        # the same layout guard as the forward path and falls back to the
+        # live snapshot instead of disabling the last display mid-error.
+        self.path.write_text(
+            'hl.monitor({ output = "eDP-1", disabled = true })\n',
+            encoding="utf-8")
+        live = [
+            {"name": "eDP-1", "width": 1920, "height": 1080,
+             "refreshRate": 60, "x": 0, "y": 0, "scale": 1,
+             "transform": 0, "disabled": False, "mirrorOf": "none"},
+        ]
+        args = argparse.Namespace(
+            config=str(self.path),
+            rule='{"name": "eDP-1", "mode": "1280x720@60"}',
+        )
+        with mock.patch.object(self.dc, "load_monitors", return_value=live), \
+                mock.patch.object(self.dc, "save_rule",
+                                  side_effect=self.dc.ConfigError("disk full")):
+            code = self.dc.cmd_save(args)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.applies), 2, self.applies)
+        rolled_back = self.applies[1]
+        self.assertEqual(rolled_back["output"], "eDP-1")
+        # The display stays visible: the stale stored literals were dropped.
+        self.assertFalse(rolled_back.get("disabled"))
+        self.assertFalse(rolled_back.get("mirror"))
+
     def test_failure_before_apply_does_not_rollback(self):
         args = argparse.Namespace(
             config=str(self.path),
