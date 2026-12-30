@@ -1805,6 +1805,22 @@ Panel {
                 anchors.verticalCenter: parent.verticalCenter
               }
 
+              // No "close"/"cancel" translation key exists; the header
+              // already mixes hardcoded strings ("REMOTE", "Cancel"), so
+              // the dismiss button follows that style.
+              Button {
+                text: ""
+                iconText: "󰅙"
+                tooltipText: "Close the remote"
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.space(6)
+                anchors.verticalCenter: parent.verticalCenter
+                onClicked: if (root.service) root.service.closeRemote()
+              }
+
               Button {
                 // While a pairing is in flight the same button cancels it:
                 // the Android TV pairing exchange used to be uncancellable.

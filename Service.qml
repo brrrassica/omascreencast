@@ -997,6 +997,19 @@ Item {
     pairingCodeNeeded = false
   }
 
+  // Dismiss the remote section: an in-flight pairing belongs to the target
+  // being dismissed, so it is cancelled first; the target and notice clear,
+  // and both remote send processes are stopped the way cancelPairing stops
+  // pairProc (their watchdogs stop with them once the processes exit).
+  function closeRemote() {
+    cancelPairing()
+    if (keyProc.running) keyProc.signal("SIGTERM")
+    if (castRemoteProc.running) castRemoteProc.signal("SIGTERM")
+    remoteTargetHost = ""
+    remoteTargetName = ""
+    remoteNotice = ""
+  }
+
   // D-pad / Back / Home / Power over the Android TV Remote protocol.
   // One key at a time: keyProc is the busy gate, and a press arriving while
   // a send is in flight is dropped — say so instead of swallowing it.
