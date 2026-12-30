@@ -89,6 +89,15 @@ pub trait SessionController: std::fmt::Debug + Send + Sync {
     /// Whether a session is currently active.
     fn is_streaming(&self) -> bool;
 
+    /// The IP recorded for the active session's launcher, when one is known.
+    ///
+    /// Revocation uses it to decide whether removing a paired client must
+    /// also end that client's live stream. Protocol-only implementations
+    /// have no such notion and report `None`.
+    fn owner_ip(&self) -> Option<IpAddr> {
+        None
+    }
+
     /// Apply the client-drop policy (`"keep"` or `"remove"`).
     ///
     /// The default does nothing, so a protocol-only implementation needs no

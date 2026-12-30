@@ -392,6 +392,29 @@ fn clients(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn unpair(cli: &Cli, id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    // A running daemon keeps its trust store in memory, so editing
+    // clients.json behind its back would leave the "removed" client fully
+    // trusted until restart. Ask the daemon when one answers; only a
+    // daemon-less host edits the store directly.
+    if let Ok(path) = control_path() {
+        match send_command(&path, &IpcCommand::Unpair { id: id.to_owned() }) {
+            Ok(CommandReply::Ack { ok, detail }) => {
+                println!(
+                    "{}",
+                    detail.unwrap_or_else(|| if ok {
+                        format!("unpaired {id}")
+                    } else {
+                        format!("failed to unpair {id}")
+                    })
+                );
+                return Ok(());
+            }
+            Ok(CommandReply::Error { detail }) => return Err(detail.into()),
+            Ok(other) => return Err(format!("unexpected reply: {other:?}").into()),
+            // No daemon listening: fall through to the file edit.
+            Err(_) => {}
+        }
+    }
     let paths = resolved_paths(cli)?;
     let mut store = TrustStore::load(&paths)?;
     if store.remove(id, &paths)? {

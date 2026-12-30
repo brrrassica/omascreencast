@@ -611,6 +611,10 @@ impl SessionController for SessionManager {
         self.active().is_some()
     }
 
+    fn owner_ip(&self) -> Option<IpAddr> {
+        self.active().and_then(|active| active.owner_ip)
+    }
+
     fn has_played(&self) -> bool {
         self.active().is_some_and(|active| active.played)
     }

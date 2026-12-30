@@ -14,7 +14,7 @@
 //! clock in exactly one place ([`DaemonState::now`]). Tests use
 //! [`DaemonState::with_clock`] to pin or advance time deterministically.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
@@ -730,15 +730,42 @@ impl DaemonState {
 
     /// Remove a paired client by id, persisting the change.
     ///
+    /// If the removed client is the active stream's owner, the session is
+    /// cancelled: a revocation must take effect immediately, and the RTSP and
+    /// control gates are IP- and key-based, so a client that keeps the rikey
+    /// and its address could otherwise finish the stream it already started.
+    ///
     /// # Errors
     ///
     /// [`HttpError`] when the store cannot be written.
     pub fn unpair(&self, id: &str) -> Result<bool, HttpError> {
-        let mut shared = self.shared();
-        shared
-            .trust
-            .remove(id, &self.inner.paths)
-            .map_err(|error| HttpError::Internal(error.to_string()))
+        let removed = {
+            let mut shared = self.shared();
+            let address = shared
+                .trust
+                .clients()
+                .iter()
+                .find(|client| client.id == id)
+                .map(|client| client.address.clone());
+            let removed = shared
+                .trust
+                .remove(id, &self.inner.paths)
+                .map_err(|error| HttpError::Internal(error.to_string()))?;
+            (removed, address)
+        };
+        let (removed, address) = removed;
+        if removed
+            && address.is_some_and(|address| {
+                address
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| self.sessions().owner_ip() == Some(address))
+            })
+        {
+            if let Err(error) = self.sessions().cancel() {
+                tracing::warn!(%error, "revoking the stream owner failed to end its session");
+            }
+        }
+        Ok(removed)
     }
 
     /// Drop expired pairing sessions and emit a rejected result for each.
@@ -874,6 +901,7 @@ impl DaemonState {
 mod tests {
     use super::*;
     use gs_proto::PAIR_STATUS_UNPAIRED;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -1181,5 +1209,90 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, HttpError::BadRequest(_)));
         assert_eq!(*sink.results.lock().unwrap(), vec![(id, true)]);
+    }
+
+    #[derive(Debug)]
+    struct RevocableSessions {
+        owner: Option<IpAddr>,
+        cancelled: AtomicUsize,
+    }
+
+    impl SessionController for RevocableSessions {
+        fn launch(
+            &self,
+            _params: &gs_proto::dto::LaunchParams,
+            _owner_ip: Option<IpAddr>,
+        ) -> Result<crate::LaunchOutcome, crate::SessionError> {
+            Err(crate::SessionError::Unavailable(String::from("stub")))
+        }
+
+        fn cancel(&self) -> Result<(), crate::SessionError> {
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_streaming(&self) -> bool {
+            self.owner.is_some()
+        }
+
+        fn owner_ip(&self) -> Option<IpAddr> {
+            self.owner
+        }
+    }
+
+    fn state_with_client(
+        address: &str,
+        owner: &str,
+    ) -> (TempDir, DaemonState, Arc<RevocableSessions>) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gs_crypto::paths_under(dir.path());
+        let identity = Identity::generate("host").unwrap();
+        let config = ServerConfig::new(
+            "host",
+            DaemonState::derive_uniqueid(&identity),
+            "aa:bb:cc:dd:ee:ff",
+            Ipv4Addr::new(192, 168, 1, 2),
+            47984,
+            47989,
+            48010,
+        );
+        let mut trust = TrustStore::empty();
+        trust
+            .add(
+                TrustedClient::new(
+                    "client-a",
+                    "TV A",
+                    address,
+                    "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                    0,
+                ),
+                &paths,
+            )
+            .unwrap();
+        let sessions = Arc::new(RevocableSessions {
+            owner: owner.parse().ok(),
+            cancelled: AtomicUsize::new(0),
+        });
+        let state = DaemonState::new(identity, paths, config, Arc::new(NullEventSink), trust)
+            .with_sessions(Arc::clone(&sessions) as Arc<dyn SessionController>);
+        (dir, state, sessions)
+    }
+
+    #[test]
+    fn revoking_the_stream_owner_cancels_its_session() {
+        // A removed client keeps its rikey and its IP, so revocation must end
+        // the live stream too; otherwise it keeps receiving media and driving
+        // the control channel until the operator cancels manually.
+        let (_dir, state, sessions) = state_with_client("10.0.0.2", "10.0.0.2");
+        assert!(state.unpair("client-a").unwrap());
+        assert_eq!(sessions.cancelled.load(Ordering::SeqCst), 1);
+        assert!(!state.is_paired());
+    }
+
+    #[test]
+    fn revoking_a_client_that_is_not_the_owner_leaves_the_stream_alone() {
+        let (_dir, state, sessions) = state_with_client("10.0.0.3", "10.0.0.2");
+        assert!(state.unpair("client-a").unwrap());
+        assert_eq!(sessions.cancelled.load(Ordering::SeqCst), 0);
     }
 }
