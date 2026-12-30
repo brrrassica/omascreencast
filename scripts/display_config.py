@@ -1213,8 +1213,16 @@ def cmd_save(args: argparse.Namespace) -> int:
                     except (ConfigError, OSError) as fallback_exc:
                         raise ConfigError(
                             f"{exc} (rollback of the applied arrangement"
-                            f" failed: {fallback_exc})"
+                            f" failed: {rollback_exc}; the live-snapshot"
+                            f" fallback failed too: {fallback_exc})"
                         ) from exc
+                    # The live arrangement is back on screen, but the save
+                    # still failed and the stored literals were skipped: the
+                    # command must not pretend the config is unchanged.
+                    raise ConfigError(
+                        f"{exc} (the applied arrangement was rolled back to"
+                        " the live snapshot; stored literals were skipped)"
+                    ) from exc
             raise
         _emit({
             "ok": True,

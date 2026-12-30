@@ -723,6 +723,82 @@ class CmdSaveRollbackTest(unittest.TestCase):
         # guard_visible_layout refuses the rule, so nothing was ever applied.
         self.assertEqual(self.applies, [])
 
+    def _error_payload(self, args, **patches):
+        """Run cmd_save and return the single emitted (failing) payload."""
+        payloads = []
+        with mock.patch.object(self.dc, "_emit", side_effect=payloads.append), \
+                mock.patch.object(self.dc, "load_monitors",
+                                  return_value=self.live), \
+                mock.patch.object(self.dc, "save_rule",
+                                  side_effect=self.dc.ConfigError("disk full")):
+            code = self.dc.cmd_save(args)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(payloads), 1)
+        self.assertFalse(payloads[0]["ok"])
+        return payloads[0]["error"]
+
+    def test_fallback_success_reports_the_restored_live_arrangement(self):
+        # The stale stored disabled = true fails the guarded rollback; the
+        # live snapshot restores the prior arrangement. The error must still
+        # name the persistence failure and admit the stored literals were
+        # skipped instead of reporting success or a bare "disk full".
+        self.path.write_text(
+            'hl.monitor({ output = "eDP-1", disabled = true })\n',
+            encoding="utf-8")
+        self.live = [
+            {"name": "eDP-1", "width": 1920, "height": 1080,
+             "refreshRate": 60, "x": 0, "y": 0, "scale": 1,
+             "transform": 0, "disabled": False, "mirrorOf": "none"},
+        ]
+        args = argparse.Namespace(
+            config=str(self.path),
+            rule='{"name": "eDP-1", "mode": "1280x720@60"}',
+        )
+        error = self._error_payload(args)
+        self.assertIn("disk full", error)
+        self.assertIn("rolled back to the live snapshot", error)
+        self.assertIn("stored literals were skipped", error)
+
+    def test_both_rollback_failures_are_reported(self):
+        # The guarded stored-rule rollback fails on the stale disabled rule
+        # and the live-snapshot fallback fails too: the final error must
+        # carry both reasons, not only the fallback's.
+        self.path.write_text(
+            'hl.monitor({ output = "eDP-1", disabled = true })\n',
+            encoding="utf-8")
+        self.live = [
+            {"name": "eDP-1", "width": 1920, "height": 1080,
+             "refreshRate": 60, "x": 0, "y": 0, "scale": 1,
+             "transform": 0, "disabled": False, "mirrorOf": "none"},
+        ]
+        args = argparse.Namespace(
+            config=str(self.path),
+            rule='{"name": "eDP-1", "mode": "1280x720@60"}',
+        )
+
+        def fake_apply(fields):
+            self.applies.append(dict(fields))
+            if len(self.applies) > 1:
+                # The forward apply succeeds; every rollback attempt fails.
+                raise self.dc.ConfigError("mode unavailable")
+            return {"ok": True, "rule": "hl.monitor({...})", "result": "ok"}
+
+        with mock.patch.object(self.dc, "apply_rule", fake_apply), \
+                mock.patch.object(self.dc, "_emit") as emit, \
+                mock.patch.object(self.dc, "load_monitors",
+                                  return_value=self.live), \
+                mock.patch.object(self.dc, "save_rule",
+                                  side_effect=self.dc.ConfigError("disk full")):
+            code = self.dc.cmd_save(args)
+        self.assertEqual(code, 1)
+        error = emit.call_args[0][0]["error"]
+        self.assertIn("disk full", error)
+        # The stored-literal rollback failure ...
+        self.assertIn("refusing to disable the last display", error)
+        # ... and the live-snapshot fallback failure are both reported.
+        self.assertIn("mode unavailable", error)
+        self.assertEqual(len(self.applies), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
