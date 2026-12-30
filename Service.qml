@@ -1460,6 +1460,18 @@ Item {
     }
   }
 
+  // Streaming must not be interrupted by the desktop's idle/sleep timer:
+  // hypridle locks or suspends after the idle timeout even though the user is
+  // watching the TV. systemd-inhibit holds idle:sleep for the lifetime of the
+  // command and releases it on any exit (including the shell being killed).
+  Process {
+    id: idleInhibitProc
+    command: ["systemd-inhibit", "--what=idle:sleep",
+              "--why=Omascreencast is casting", "--mode=block",
+              "sleep", "infinity"]
+    running: root.casting || root.gsActive && String(root.gsPhase) === "casting"
+  }
+
   // --- GameStream daemon sockets ---------------------------------------
   Socket {
     id: gsEventSocket
