@@ -255,6 +255,30 @@ def update_active(fields: dict) -> dict | None:
     return active
 
 
+def update_active_if(snapshot: dict, fields: dict) -> bool:
+    """Merge ``fields`` into the active record only while it is still ``snapshot``'s session.
+
+    The engine passes the record it registered at startup as ``snapshot``
+    (left side of the directional ``_same_active`` comparison) and the
+    freshly-read record as ``right``. The identity re-check and the save share
+    the state lock, so a record that changed hands between the engine's
+    startup registration and this write — a concurrent ``create`` — is never
+    clobbered by the older engine. Returns True when the record was written.
+    """
+    with _state_lock():
+        state = load()
+        active = state.get("active")
+        if not (isinstance(active, dict) and active
+                and _same_active(snapshot, active)):
+            return False
+        active.update(fields)
+        active["updatedAt"] = _now()
+        state["active"] = active
+        state["version"] = STATE_VERSION
+        _save_unlocked(state)
+    return True
+
+
 def mark_stopped(phase: str = "stopped") -> None:
     """Mark the session terminated but keep its name so the output can be removed.
 
@@ -272,6 +296,30 @@ def mark_stopped(phase: str = "stopped") -> None:
                        "stoppedAt": _now()})
         state["active"] = active
         _save_unlocked(state)
+
+
+def mark_stopped_if(snapshot: dict, phase: str = "stopped") -> bool:
+    """Mark the session terminated only while the record is still ``snapshot``'s.
+
+    Engine-side counterpart of ``mark_stopped`` for teardown paths that run
+    long after the startup registration: the on-disk record is re-read under
+    the state lock and compared directionally (``snapshot`` left, fresh
+    record right), so a newer create's fresh record is never stamped pid-less
+    "stopped" by an old engine — that would kill the new session's
+    follower/panel and let the next reconcile remove its output. Returns True
+    when the record was written.
+    """
+    with _state_lock():
+        state = load()
+        active = state.get("active")
+        if not (isinstance(active, dict) and active
+                and _same_active(snapshot, active)):
+            return False
+        active.update({"phase": str(phase or "stopped"), "pid": None, "url": "",
+                       "stoppedAt": _now()})
+        state["active"] = active
+        _save_unlocked(state)
+    return True
 
 
 def clear_active(remove_owned: str = "") -> None:

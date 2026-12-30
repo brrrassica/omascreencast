@@ -1753,13 +1753,18 @@ def cmd_stream(args: argparse.Namespace) -> int:
     # Write the output under `name`: that is the key every lifecycle consumer
     # in session.py reads (`reconcile`, `remove`, `status`); `output` is kept
     # for the frontend's `name || output` fallback.
-    session_state.update_active({
+    stream_record = session_state.update_active({
         "pid": os.getpid(),
         "name": args.output,
         "ownedBy": session_state.OWNER,
         "output": args.output,
         "phase": "starting",
-    })
+    }) or {}
+    # Snapshot of the record this engine registered, used by the identity-
+    # guarded writes below: a newer create's record must never be stamped by
+    # an old engine between the startup-abort checks and the cast/stop writes.
+    if not isinstance(stream_record, dict) or stream_record.get("pid") != os.getpid():
+        stream_record = {"pid": os.getpid(), "name": args.output}
 
     if not args.device and not args.host:
         emit({"type": "phase", "phase": "error", "detail": "one of --device or --host is required"})
@@ -2003,7 +2008,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
             failed = True
             return 1
 
-        session_state.update_active({
+        if not session_state.update_active_if(stream_record, {
             "pid": os.getpid(),
             "deviceUuid": args.device,
             "url": url,
@@ -2011,7 +2016,12 @@ def cmd_stream(args: argparse.Namespace) -> int:
             "codec": codec,
             "phase": "casting",
             "startedAt": _utc_now(),
-        })
+        }):
+            # The record changed hands during startup: a concurrent create
+            # owns the session file now. Stamping its fresh record would
+            # describe a session we do not own, so keep the writes off.
+            log.warning("session record changed hands; cast update skipped")
+            return 1
         emit({"type": "phase", "phase": "casting", "url": url, "device": args.device})
         log.info("casting %s", url)
 
@@ -2069,10 +2079,13 @@ def cmd_stream(args: argparse.Namespace) -> int:
                 pass
         _teardown(cap, ff, srv, mc, run_dir, log, browser=browser)
         if terminal_phase:
-            session_state.mark_stopped(terminal_phase)
+            # Identity-guarded: only stamp when the record still belongs to
+            # this engine (a newer create's record must never be marked
+            # pid-less "stopped" by an old engine's teardown).
+            session_state.mark_stopped_if(stream_record, terminal_phase)
             log.info("stream ended (%s); buffer stats=%s", terminal_phase, buf.stats())
         else:
-            session_state.mark_stopped()
+            session_state.mark_stopped_if(stream_record)
             log.info("stream stopped; buffer stats=%s", buf.stats())
             emit({"type": "phase", "phase": "idle", "detail": "stopped"})
     return 1 if failed else 0

@@ -1066,6 +1066,8 @@ class StreamSetupUnwindTest(unittest.TestCase):
                                   return_value={"host": "192.168.0.10"}), \
                 mock.patch.object(self.cast.session_state,
                                   "mark_stopped") as mark_stopped, \
+                mock.patch.object(self.cast.session_state,
+                                  "mark_stopped_if") as mark_stopped_if, \
                 mock.patch.object(self.cast, "resolve_codec", return_value="h264"), \
                 mock.patch.object(self.cast, "detect_render_node", return_value=""), \
                 mock.patch.object(self.cast, "detect_capture_backend",
@@ -1083,7 +1085,7 @@ class StreamSetupUnwindTest(unittest.TestCase):
         self.assertEqual(code, 1)
         server.shutdown.assert_called_once()
         server.server_close.assert_called_once()
-        mark_stopped.assert_called_once_with("error")
+        mark_stopped_if.assert_called_once_with(mock.ANY, "error")
         self.assertTrue(any(e.get("phase") == "error" for e in emitted))
 
 
@@ -1094,7 +1096,8 @@ class StreamTerminalPhaseTest(unittest.TestCase):
         self.cast = _load()
 
     def _run(self, *, ready=True, playback="PLAYING", select_cast="default",
-             cap_exit=False, stop_on_signal=False, wait_raises=False, state=None):
+             cap_exit=False, stop_on_signal=False, wait_raises=False, state=None,
+             takeover=False):
         emitted = []
         server = mock.Mock()
         cap = mock.Mock()
@@ -1130,10 +1133,13 @@ class StreamTerminalPhaseTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(self.cast.signal, "signal",
                                                   side_effect=_record_signal))
             stack.enter_context(mock.patch.object(self.cast.session_state, "update_active"))
+            stack.enter_context(mock.patch.object(
+                self.cast.session_state, "update_active_if",
+                return_value=not takeover))
             stack.enter_context(mock.patch.object(self.cast.session_state, "device_info",
                                                   return_value={"host": "192.168.0.10"}))
-            mark_stopped = stack.enter_context(
-                mock.patch.object(self.cast.session_state, "mark_stopped"))
+            mark_stopped_if = stack.enter_context(
+                mock.patch.object(self.cast.session_state, "mark_stopped_if"))
             stack.enter_context(mock.patch.object(self.cast, "resolve_codec",
                                                   return_value="h264"))
             stack.enter_context(mock.patch.object(self.cast, "detect_render_node",
@@ -1169,11 +1175,11 @@ class StreamTerminalPhaseTest(unittest.TestCase):
         if state is not None:
             state.update(cap=cap, ff=ff, server=server, receiver=receiver,
                          buf=buf, rmtree=rmtree)
-        return code, mark_stopped, emitted
+        return code, mark_stopped_if, emitted
 
-    def _assert_error_exit(self, code, mark_stopped, emitted):
+    def _assert_error_exit(self, code, mark_stopped_if, emitted):
         self.assertEqual(code, 1)
-        mark_stopped.assert_called_once_with("error")
+        mark_stopped_if.assert_called_once_with(mock.ANY, "error")
         self.assertTrue(any(e.get("phase") == "error" for e in emitted))
         self.assertFalse(any(e.get("phase") == "idle" for e in emitted))
 
@@ -1193,11 +1199,29 @@ class StreamTerminalPhaseTest(unittest.TestCase):
         # session.py SIGKILLs 6 s in; a stop arriving during the (tens of
         # seconds) startup must unwind via the finally with a "stopped" phase
         # instead of skipping teardown and freezing the record on "starting".
-        code, mark_stopped, emitted = self._run(stop_on_signal=True)
+        code, mark_stopped_if, emitted = self._run(stop_on_signal=True)
         self.assertEqual(code, 0)
-        mark_stopped.assert_called_once_with("stopped")
+        mark_stopped_if.assert_called_once_with(mock.ANY, "stopped")
         self.assertFalse(any(e.get("phase") == "error" for e in emitted))
         self.assertFalse(any(e.get("phase") == "idle" for e in emitted))
+
+    def test_record_taken_over_during_startup_is_never_stamped(self):
+        # A concurrent create replaced the record between the startup
+        # registration and the cast write: the engine must neither stamp the
+        # newer session's record nor report a casting phase for it.
+        code, mark_stopped_if, emitted = self._run(takeover=True)
+        self.assertEqual(code, 1)
+        self.assertFalse(any(e.get("phase") == "casting" for e in emitted))
+        self.assertFalse(any(e.get("phase") == "error" for e in emitted))
+        mark_stopped_if.assert_called_once_with(mock.ANY)
+
+    def test_guarded_writes_receive_this_engine_snapshot(self):
+        state = {}
+        code, mark_stopped_if, emitted = self._run(cap_exit=True, state=state)
+        self.assertEqual(code, 1)
+        snapshot = mark_stopped_if.call_args[0][0]
+        self.assertEqual(snapshot["pid"], self.cast.os.getpid())
+        self.assertEqual(snapshot["name"], "HEADLESS-1")
 
     def test_connection_listener_is_registered_alongside_media_status(self):
         # A receiver whose Cast channel dies produces no media-status
@@ -1249,6 +1273,67 @@ class StreamTerminalPhaseTest(unittest.TestCase):
         mark_stopped.assert_called_once_with("error")
         server.assert_not_called()
         self.assertTrue(any(e.get("phase") == "error" for e in emitted))
+
+
+class EngineIdentityGuardTest(unittest.TestCase):
+    """The engine must never stamp a newer session's record.
+
+    A stop landing between the startup-abort check and the cast/stop write
+    used to make an old engine merge pid-less "stopped" into a concurrent
+    create's fresh record, killing the new session's follower/panel.
+    """
+
+    def setUp(self):
+        self.cast = _load()
+        self.state = self.cast.session_state
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.state.STATE_DIR = base / "state"
+        self.state.STATE_FILE = self.state.STATE_DIR / "session.json"
+        self.state.CONFIG_DIR = base / "config"
+        self.state.LEGACY_RUNTIME_FILE = self.state.CONFIG_DIR / "runtime.json"
+        self.state.DEVICE_CACHE = self.state.STATE_DIR / "devices.json"
+        self.state.STREAM_LOG = self.state.STATE_DIR / "stream.log"
+
+    def test_cast_write_skips_a_record_taken_over_by_another_pid(self):
+        snapshot = self.state.update_active(
+            {"pid": 111, "name": "HEADLESS-1", "phase": "starting"})
+        # A concurrent create replaces the record between start and cast.
+        self.state.save({"version": 1, "active": {
+            "name": "HEADLESS-1", "pid": 222, "phase": "starting"}})
+        self.assertFalse(self.state.update_active_if(
+            snapshot, {"phase": "casting", "pid": 111}))
+        fresh = self.state.load()["active"]
+        self.assertEqual(fresh["pid"], 222)
+        self.assertEqual(fresh["phase"], "starting")
+
+    def test_stop_skips_a_record_taken_over_by_another_pid(self):
+        snapshot = self.state.update_active(
+            {"pid": 111, "name": "HEADLESS-1", "phase": "casting"})
+        self.state.save({"version": 1, "active": {
+            "name": "HEADLESS-1", "pid": 222, "phase": "starting"}})
+        self.assertFalse(self.state.mark_stopped_if(snapshot, "stopped"))
+        fresh = self.state.load()["active"]
+        self.assertEqual(fresh["pid"], 222)
+        self.assertEqual(fresh["phase"], "starting")
+
+    def test_stop_stamps_its_own_record(self):
+        snapshot = self.state.update_active(
+            {"pid": 111, "name": "HEADLESS-1", "phase": "casting"})
+        self.assertTrue(self.state.mark_stopped_if(snapshot, "stopped"))
+        active = self.state.load()["active"]
+        self.assertIsNone(active["pid"])
+        self.assertEqual(active["phase"], "stopped")
+
+    def test_stop_stamps_again_after_its_own_earlier_stop(self):
+        # guarded_segmenter already stamped "error" (pid cleared, terminal
+        # phase): the teardown stop is still the same incarnation.
+        snapshot = self.state.update_active(
+            {"pid": 111, "name": "HEADLESS-1", "phase": "starting"})
+        self.state.mark_stopped("error")
+        self.assertTrue(self.state.mark_stopped_if(snapshot, "stopped"))
+        self.assertEqual(self.state.load()["active"]["phase"], "stopped")
 
 
 class CastRemoteCommandTest(unittest.TestCase):
