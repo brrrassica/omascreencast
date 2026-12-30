@@ -823,14 +823,21 @@ fn handle_control_event(
                     // an unsupported envelope before any tag check.
                     if disconnect_owner(pinned, peer_ip) {
                         sessions.mark_control_activity(Instant::now());
+                        // Commands change shared state (`Termination` ends the
+                        // session, `RequestIdr` restarts capture), so they follow
+                        // the same owner rule as liveness. The rikey is
+                        // client-chosen and only delivered to the launcher over
+                        // HTTPS, which makes "holds the key" equivalent to
+                        // "owns the session" today; the explicit gate keeps
+                        // that true if key material ever leaks.
+                        handle_control_message(&message, sessions, connection);
                     } else {
                         tracing::debug!(
                             ?peer_ip,
                             "decryptable control traffic from a host that is not the \
-                             session's client; not counted as liveness"
+                             session's client; ignoring liveness and commands"
                         );
                     }
-                    handle_control_message(&message, sessions, connection);
                 }
                 Ok(None) => tracing::debug!("control envelope not supported"),
                 Err(error) => tracing::warn!(%error, "control message rejected"),
