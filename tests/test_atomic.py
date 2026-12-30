@@ -72,6 +72,22 @@ class WriteTextModeTest(unittest.TestCase):
         self.atomic.write_text(self.path, '{"version": 1}')
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
+    def test_secure_dir_creates_and_tightens(self):
+        target = self.path.parent / "state"
+        self.atomic.secure_dir(target)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+        target.chmod(0o755)
+        self.atomic.secure_dir(target)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+
+    def test_secure_file_tightens_and_never_raises(self):
+        self.path.write_text("{}", encoding="utf-8")
+        self.path.chmod(0o644)
+        self.atomic.secure_file(self.path)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        with mock.patch.object(self.atomic.os, "chmod", side_effect=OSError):
+            self.atomic.secure_file(self.path)
+
 
 if __name__ == "__main__":
     unittest.main()

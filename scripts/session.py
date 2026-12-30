@@ -212,8 +212,10 @@ def _state_lock():
     except ImportError:  # pragma: no cover - Linux-only project
         yield
         return
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(str(STATE_FILE) + ".lock", "a", encoding="utf-8") as handle:
+    _atomic.secure_dir(STATE_DIR)
+    lock_path = Path(str(STATE_FILE) + ".lock")
+    with open(lock_path, "a", encoding="utf-8") as handle:
+        _atomic.secure_file(lock_path)
         try:
             fcntl.flock(handle, fcntl.LOCK_EX)
             yield
@@ -222,7 +224,7 @@ def _state_lock():
 
 
 def _save_unlocked(state: dict) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    _atomic.secure_dir(STATE_DIR)
     state.setdefault("version", STATE_VERSION)
     state.setdefault("active", None)
     state["ownedOutputs"] = owned_outputs(state)
@@ -531,7 +533,7 @@ def stop_process(pid, timeout: float = STREAM_STOP_TIMEOUT) -> bool:
 
 def spawn_stream(command: list[str]) -> int:
     """Start the cast engine detached; return its pid."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    _atomic.secure_dir(STATE_DIR)
     try:
         oversized = STREAM_LOG.stat().st_size > STREAM_LOG_CAP
     except OSError:
@@ -541,7 +543,11 @@ def spawn_stream(command: list[str]) -> int:
         # and a fresh run must not inherit an unbounded log.
         with open(STREAM_LOG, "wb"):
             pass
-    with open(STREAM_LOG, "ab") as log:
+    descriptor = os.open(
+        STREAM_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
+    )
+    _atomic.secure_file(STREAM_LOG)
+    with os.fdopen(descriptor, "ab") as log:
         proc = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,

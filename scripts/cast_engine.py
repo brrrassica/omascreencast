@@ -120,7 +120,7 @@ def emit(payload: dict) -> None:
 
 def setup_logging(debug: bool = False) -> logging.Logger:
     """Configure file logging under ~/.local/state/omascreencast and return it."""
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _atomic.secure_dir(LOG_DIR)
     logger = logging.getLogger("omascreencast.cast_engine")
     logger.setLevel(logging.DEBUG if debug else logging.INFO)
     if not logger.handlers:
@@ -131,6 +131,9 @@ def setup_logging(debug: bool = False) -> logging.Logger:
         )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logger.addHandler(handler)
+        # RotatingFileHandler creates the file with the process umask (0644 on
+        # a default install); the log carries receiver IPs and device names.
+        _atomic.secure_file(LOG_FILE)
     return logger
 
 
@@ -591,6 +594,7 @@ def _debug_dump(path: Path, data: bytes, log: logging.Logger,
         return
     try:
         path.write_bytes(data)
+        _atomic.secure_file(path)
     except OSError as exc:
         state["ok"] = False
         log.warning("debug dump disabled (%s): %s", path.name, exc)
@@ -1918,7 +1922,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
         # session stuck in "starting" (#80).
         if args.debug:
             debug_dir = DEBUG_DIR
-            debug_dir.mkdir(parents=True, exist_ok=True)
+            _atomic.secure_dir(debug_dir)
 
         # Capture -> encode. The capture tool encodes; ffmpeg remuxes to
         # fragmented MP4. The FIFO is a pipe (not a buffer); segments

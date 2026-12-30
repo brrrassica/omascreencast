@@ -17,6 +17,30 @@ import tempfile
 from pathlib import Path
 
 
+def secure_dir(path: Path) -> None:
+    """Create ``path`` as a directory private to this user (0700).
+
+    State, logs and locks live here. A 0755 directory lets another local
+    user list it and read every file the process created without a mode,
+    so create it explicitly and tighten a pre-existing one.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        # A filesystem that cannot chmod must not break the command; the
+        # files written under it are still created 0600 where possible.
+        pass
+
+
+def secure_file(path: Path) -> None:
+    """Tighten an existing file to 0600, best-effort."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def write_text(path: Path, content: str) -> None:
     """Write ``content`` to ``path`` atomically and symlink-safe.
 
