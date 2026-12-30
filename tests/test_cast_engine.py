@@ -1343,6 +1343,12 @@ class CastRemoteCommandTest(unittest.TestCase):
 
     def setUp(self):
         self.cast = _load()
+        # setup_logging must never run for real: it would mkdir the XDG state
+        # dir and open the rotating cast_engine.log on every suite run.
+        log_patcher = mock.patch.object(self.cast, "setup_logging",
+                                        return_value=mock.Mock())
+        log_patcher.start()
+        self.addCleanup(log_patcher.stop)
 
     def test_unknown_command_is_reported(self):
         emitted = []
