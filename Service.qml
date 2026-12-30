@@ -126,6 +126,11 @@ Item {
   // Set by the phase:error handler for the current run and cleared on each
   // start, so an exit can tell a reported failure from a silent death.
   property bool discoveryHadError: false
+  // Exact lastError text recorded by discovery (phase:error detail or the
+  // browser's stderr), so a recovery snapshot only clears an error
+  // discovery itself wrote and never one from a concurrent create/session
+  // op that happens to follow.
+  property string discoveryErrorText: ""
   // Start timestamp of the current browser run; an exit after ten seconds
   // counts as a healthy run and resets both failure counters.
   property real discoveryStartedAt: 0
@@ -1659,8 +1664,18 @@ Item {
           if (!ev.browsing) root.discoveryFailures = 0
           root.devices = root.mergeManualHosts(ev.devices)
           root.discovering = ev.browsing
+          // The browser is healthy again: clear the error only when the
+          // text is still exactly what discovery recorded, so a failure
+          // belonging to a concurrent create/session op is never wiped
+          // (the stderr collector is a generic passthrough, which is why
+          // the exact recorded string is compared instead of clearing
+          // unconditionally).
+          if (root.discoveryErrorText !== ""
+              && root.lastError === root.discoveryErrorText) root.lastError = ""
+          root.discoveryErrorText = ""
         } else if (ev.type === "phase" && ev.phase === "error") {
           root.lastError = ev.detail
+          root.discoveryErrorText = ev.detail
           root.discoveryHadError = true
           root.discoveryFailures = root.discoveryFailures + 1
           root.discovering = false
@@ -1669,7 +1684,11 @@ Item {
     }
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
+      onStreamFinished: {
+        if (text.trim() === "") return
+        root.lastError = text.trim()
+        root.discoveryErrorText = text.trim()
+      }
     }
     onExited: {
       root.discovering = false
