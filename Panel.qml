@@ -259,6 +259,16 @@ Panel {
     }
     root.gsPins = copy
   }
+  onGsPairingRequestsChanged: {
+    // Defensive: if the refreshed list no longer contains the focused
+    // request, drop the stale keyboard lock (destruction may not have
+    // cleared it).
+    if (root.gsPinFocusedId === "") return
+    for (var i = 0; i < gsPairingRequests.length; ++i) {
+      if (String(gsPairingRequests[i].id) === root.gsPinFocusedId) return
+    }
+    root.gsPinFocusedId = ""
+  }
   readonly property var overlappingPairs: Model.overlappingDisplays(monitors)
   readonly property string barState: service
     ? service.barState
@@ -1599,6 +1609,15 @@ Panel {
                     onTextChanged: root.gsPins[modelData.id] = text
                     onAccepted: root.service.gsApprovePairing(
                       modelData.id, String(root.gsPins[modelData.id] || ""))
+                    Component.onDestruction: {
+                      // The list refresh destroys every row wholesale, and
+                      // Qt does not deliver activeFocusChanged during
+                      // destruction: without this, the relayed id sticks,
+                      // the key-catcher stays blocked and the autofocus
+                      // guard refuses to grab ever after.
+                      if (root.gsPinFocusedId === String(modelData.id))
+                        root.gsPinFocusedId = ""
+                    }
                   }
 
                   Button {
