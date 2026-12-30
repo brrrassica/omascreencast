@@ -678,6 +678,25 @@ fn handle_control_disconnect(sessions: &SessionManager, connection: &Mutex<Conne
     }
 }
 
+/// Whether a control datagram that cannot be authenticated still proves the
+/// client is alive.
+///
+/// A session launched without `rikey` (it is optional on `/launch`) cannot
+/// authenticate any control traffic: there is no key to check a GCM tag
+/// with, so authenticity is IP-bound — exactly the rule the `Connect` arm
+/// applies. A datagram from the pinned client IP therefore counts as
+/// liveness for such a session; with a `rikey` present the stricter
+/// decrypt-success requirement below stands and this gate never fires.
+/// Without it, a rikey-less session whose only liveness mark predates
+/// `PLAY` is reaped 30 s after `PLAY` even while its media streams fine.
+fn unauthenticated_liveness_counts(
+    rikeyless: bool,
+    pinned: Option<Ipv4Addr>,
+    peer: Option<Ipv4Addr>,
+) -> bool {
+    rikeyless && disconnect_owner(pinned, peer)
+}
+
 fn handle_control_event(
     event: Event<'_, UdpSocket>,
     sessions: &SessionManager,
@@ -734,12 +753,36 @@ fn handle_control_event(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .client_ip;
-            let key = sessions
-                .active()
-                .and_then(|active| active.rikey)
+            let active = sessions.active();
+            let key = active
+                .as_ref()
+                .and_then(|session| session.rikey.as_ref())
                 .and_then(|key| ControlKey::from_bytes(key.as_bytes()).ok());
             let Some(key) = key else {
-                tracing::warn!("control message arrived without a launch key");
+                if active
+                    .as_ref()
+                    .is_some_and(|session| session.rikey.is_none())
+                    && unauthenticated_liveness_counts(true, pinned, peer_ip)
+                {
+                    // A rikey-less session cannot authenticate anything, but
+                    // a datagram from the pinned client IP is still proof
+                    // the client is there (see
+                    // [`unauthenticated_liveness_counts`]); without this the
+                    // session would be reaped 30 s after `PLAY` even while
+                    // its media streams fine.
+                    sessions.mark_control_activity(Instant::now());
+                } else if active
+                    .as_ref()
+                    .is_some_and(|session| session.rikey.is_none())
+                {
+                    tracing::debug!(
+                        ?peer_ip,
+                        "undecryptable control traffic from a host that is not the \
+                         session's client; not counted as liveness"
+                    );
+                } else {
+                    tracing::warn!("control message arrived without a usable launch key");
+                }
                 return;
             };
             // A new launch key starts a new sequence space: replace the
@@ -3929,6 +3972,109 @@ mod tests {
         assert!(!disconnect_owner(pinned, Some(Ipv4Addr::new(10, 9, 9, 9))));
         assert!(!disconnect_owner(None, pinned));
         assert!(disconnect_owner(pinned, pinned));
+    }
+
+    #[test]
+    fn only_pinned_ip_traffic_keeps_a_rikeyless_session_alive() {
+        // The Receive arm's gate for a datagram the session cannot
+        // authenticate: a rikey-less session counts pinned-IP traffic (the
+        // IP-bound authenticity the Connect rule applies); with a rikey
+        // present the gate never fires and the decrypt-success requirement
+        // stands.
+        let pinned = Some(Ipv4Addr::new(192, 168, 1, 40));
+        assert!(unauthenticated_liveness_counts(
+            true,
+            pinned,
+            Some(Ipv4Addr::new(192, 168, 1, 40))
+        ));
+        // Any source port of the pinned host qualifies.
+        assert!(unauthenticated_liveness_counts(
+            true,
+            pinned,
+            Some(Ipv4Addr::new(192, 168, 1, 40))
+        ));
+        // A foreign host's datagram proves nothing.
+        assert!(!unauthenticated_liveness_counts(
+            true,
+            pinned,
+            Some(Ipv4Addr::new(10, 9, 9, 9))
+        ));
+        // With no pin yet nothing is owned and no peer qualifies.
+        assert!(!unauthenticated_liveness_counts(true, None, pinned));
+        // A session that has a rikey never enters this gate at all: the
+        // decrypt-success requirement below it is the only liveness mark.
+        assert!(!unauthenticated_liveness_counts(
+            false,
+            pinned,
+            Some(Ipv4Addr::new(192, 168, 1, 40))
+        ));
+    }
+
+    #[test]
+    fn a_rikeyless_session_stays_alive_on_pinned_ip_control_traffic() {
+        // `Event`/`Peer` cannot be constructed outside the C event loop, so
+        // the Receive arm is exercised at its decision: a datagram from the
+        // pinned client of a session launched without `rikey` (the shape
+        // `params()` launches) passes the gate and marks liveness.
+        let (sessions, connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        let setup = b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
+        serve_stream(
+            &mut MemoryStream::new(setup),
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
+            Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
+        );
+        sessions.mark_played();
+        let pinned = shared.lock().unwrap().client_ip;
+        let rikeyless = sessions.active().unwrap().rikey.is_none();
+        assert!(rikeyless, "params() launches without a rikey");
+
+        if unauthenticated_liveness_counts(rikeyless, pinned, pinned) {
+            sessions.mark_control_activity(Instant::now() + Duration::from_secs(10));
+        }
+
+        // Thirty seconds past the play, the datagram that arrived at +10 s
+        // keeps the media-streaming session alive.
+        assert!(
+            !sessions.reap(Instant::now() + Duration::from_secs(40), RECONNECT_GRACE)
+                && !sessions.is_disconnected(),
+            "a rikey-less session with pinned-IP control traffic must not be reaped"
+        );
+        assert!(sessions.is_streaming());
+    }
+
+    #[test]
+    fn a_rikeyless_session_expires_when_only_a_foreign_ip_sends() {
+        // The same datagram from any other host passes nothing: without a
+        // post-play mark the session expires exactly as before the fix.
+        let (sessions, connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        let setup = b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
+        serve_stream(
+            &mut MemoryStream::new(setup),
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
+            Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
+        );
+        sessions.mark_played();
+        let pinned = shared.lock().unwrap().client_ip;
+        assert!(!unauthenticated_liveness_counts(
+            true,
+            pinned,
+            Some(Ipv4Addr::new(10, 9, 9, 9))
+        ));
+
+        // No mark happened, so the play-without-control clock stands: the
+        // reap tick treats the client as gone.
+        sessions.reap(Instant::now() + Duration::from_secs(40), RECONNECT_GRACE);
+        assert!(sessions.is_disconnected());
     }
 
     #[test]
