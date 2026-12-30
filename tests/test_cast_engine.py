@@ -723,6 +723,32 @@ class GuardedSegmenterTest(unittest.TestCase):
         self._assert_terminal_error(io.BytesIO(ftyp + moov + oversized))
 
 
+class DeviceCacheWriteTest(unittest.TestCase):
+    """devices.json must be written atomically and symlink-safe."""
+
+    def setUp(self):
+        self.cast = _load()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.state_dir = base / "state"
+        self.state_dir.mkdir()
+        self.cast.STATE_DIR = self.state_dir
+        self.cast.DEVICE_CACHE = self.state_dir / "devices.json"
+
+    def test_cache_write_does_not_follow_a_pre_planted_symlink(self):
+        # Same attack surface as session.json's tmp path: a pre-planted
+        # symlink must never be followed by the cache write.
+        victim = self.state_dir / "victim.txt"
+        victim.write_text("do not touch", encoding="utf-8")
+        link = self.state_dir / "devices.json.tmp"
+        link.symlink_to(victim)
+        self.cast._save_cache({"dev-1": {"codecs": ["h264"]}})
+        self.assertEqual(victim.read_text(encoding="utf-8"), "do not touch")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.cast._load_cache(), {"dev-1": {"codecs": ["h264"]}})
+
+
 class ReadBoxValidationTest(unittest.TestCase):
     """Invalid ISO-BMFF box sizes must be rejected, not read to EOF (#147)."""
 

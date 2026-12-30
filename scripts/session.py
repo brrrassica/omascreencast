@@ -47,6 +47,15 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+# The atomic-write helper lives beside this script; the path bootstrap above
+# keeps the import working however the module is loaded (CLI, QML service,
+# unit tests). It never imports back into this module, so there is no cycle.
+import _atomic  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Paths and constants
 # ---------------------------------------------------------------------------
@@ -216,9 +225,9 @@ def _save_unlocked(state: dict) -> None:
     state.setdefault("version", STATE_VERSION)
     state.setdefault("active", None)
     state["ownedOutputs"] = owned_outputs(state)
-    tmp = STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    # mkstemp + os.replace: a pre-planted symlink at any predictable temp
+    # path must never be followed (see _atomic.write_text).
+    _atomic.write_text(STATE_FILE, json.dumps(state, indent=2) + "\n")
     # Unify: the old split-brain source is retired as soon as we write state.
     try:
         LEGACY_RUNTIME_FILE.unlink()

@@ -59,6 +59,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 # `session.py` and the QML service (M2 split-brain fix). It never imports this
 # module, so there is no cycle.
 import session as session_state  # noqa: E402
+import _atomic  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Paths. Logs and opt-in debug dumps live in the XDG state directory (M3
@@ -1458,9 +1459,9 @@ def _save_cache(cache: dict) -> None:
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         with _file_lock(DEVICE_CACHE):
-            tmp = DEVICE_CACHE.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(cache, indent=2) + "\n", encoding="utf-8")
-            tmp.replace(DEVICE_CACHE)
+            # Same symlink-safe atomic write as session.py's state file.
+            _atomic.write_text(
+                DEVICE_CACHE, json.dumps(cache, indent=2) + "\n")
     except OSError:
         pass
 

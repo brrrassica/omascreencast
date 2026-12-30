@@ -80,6 +80,21 @@ class StateFileTest(_TempPaths):
         self.assertIsNone(active["pid"])
         self.assertEqual(active["url"], "")
 
+    def test_save_does_not_follow_a_pre_planted_tmp_symlink(self):
+        # The write must never go through a predictable .json.tmp path: an
+        # attacker could pre-plant a symlink there in the 0755 state dir and
+        # clobber its target with attacker-influenced JSON. The save lands in
+        # a fresh mkstemp file instead and the link's target is untouched.
+        self.session.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        victim = self.session.STATE_DIR / "victim.txt"
+        victim.write_text("do not touch", encoding="utf-8")
+        link = self.session.STATE_DIR / "session.json.tmp"
+        link.symlink_to(victim)
+        self.session.save({"version": 1, "active": {"name": "HEADLESS-1"}})
+        self.assertEqual(victim.read_text(encoding="utf-8"), "do not touch")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.session.load()["active"]["name"], "HEADLESS-1")
+
     def test_clear_active(self):
         self.session.save({"version": 1, "active": {"name": "HEADLESS-1"}})
         self.session.clear_active()
