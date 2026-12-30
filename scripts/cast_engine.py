@@ -609,7 +609,12 @@ def segmenter(proc: subprocess.Popen, buf: HlsBuffer, log: logging.Logger,
         for _ in range(8):
             mtyp, mdat = read_box(proc.stdout)
             if mdat is None:
-                return
+                # EOF in the middle of the search is a truncated stream, not a
+                # clean stop: ffmpeg has not finished writing, so a silent
+                # return would leave the pipe undrained and the phase stuck
+                # on "casting" (M3 [#87] pattern). Route through the terminal
+                # error path like every other malformed stream.
+                raise MalformedStream("EOF before the mdat following moof")
             if mtyp == b"mdat":
                 break
             if mtyp == b"moof":
@@ -619,8 +624,12 @@ def segmenter(proc: subprocess.Popen, buf: HlsBuffer, log: logging.Logger,
                 # never parse, so stop through the malformed-stream path.
                 raise MalformedStream("moof followed by moof with no mdat")
         else:
-            log.warning("no mdat following moof; stopping segmenter")
-            return
+            # The bounded search is exhausted without an mdat: the stream is
+            # malformed. Returning cleanly would stop draining ffmpeg's
+            # stdout, wedge the capture behind the full pipe and freeze the
+            # phase on "casting"; guarded_segmenter reports the raised error,
+            # marks the session stopped and terminates ffmpeg.
+            raise MalformedStream("no mdat following moof")
         data = box + mdat
         idx = buf.add_part(data)
         if debug_dir is not None:

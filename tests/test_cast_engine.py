@@ -596,16 +596,34 @@ class SegmenterBoxSequenceTest(unittest.TestCase):
         self.assertEqual(buf.parts[0], moof + mdat)
         self.assertEqual(buf.get_parts([0]), moof + mdat)
 
-    def test_moof_without_mdat_stops_the_segmenter(self):
+    def test_eof_after_moof_is_terminal_not_a_clean_stop(self):
+        # A stream cut off right after a moof is truncated mid-part: ffmpeg
+        # has not finished writing, so this must surface through the terminal
+        # error path instead of a silent, phase-freezing stop.
         buf = self.cast.HlsBuffer(
             part_dur=0.5, seg_parts=1, list_parts=4, keep_segments=2)
         ftyp = self._box(b"ftyp", b"ftyp-data")
         moov = self._box(b"moov", b"moov-data")
         moof = self._box(b"moof", b"moof-data")
         proc = mock.Mock(stdout=io.BytesIO(ftyp + moov + moof))
-        self.cast.segmenter(proc, buf, logging.getLogger("test"))
+        with self.assertRaises(self.cast.MalformedStream):
+            self.cast.segmenter(proc, buf, logging.getLogger("test"))
         self.assertEqual(buf.init, ftyp + moov)
         self.assertEqual(buf.parts, {})
+
+    def test_search_exhausted_without_mdat_is_terminal_through_the_guard(self):
+        # More than the bounded number of interleaved boxes without an mdat is
+        # a malformed stream, not a clean stop: guarded_segmenter must report
+        # the error phase, mark the session stopped and terminate ffmpeg.
+        moof = self._box(b"moof", b"moof-data")
+        prfts = b"".join(self._box(b"prft", b"prft") for _ in range(8))
+        GuardedSegmenterTest._assert_terminal_error(
+            self, io.BytesIO(moof + prfts + self._box(b"moof", b"more")))
+
+    def test_eof_after_moof_is_terminal_through_the_guard(self):
+        moof = self._box(b"moof", b"moof-data")
+        GuardedSegmenterTest._assert_terminal_error(
+            self, io.BytesIO(moof + self._box(b"moof", b"trailing")))
 
     def test_eof_after_moov_exits_cleanly(self):
         # A genuine EOF after the init segment is a clean stop, not an error.
