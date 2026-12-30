@@ -20,14 +20,24 @@ from pathlib import Path
 def write_text(path: Path, content: str) -> None:
     """Write ``content`` to ``path`` atomically and symlink-safe.
 
-    Permissions follow the ``display_config._atomic_write`` pattern: an
-    existing target keeps its mode, a fresh one keeps mkstemp's 0600.
+    Permissions: a fresh target keeps mkstemp's 0600. A pre-existing target
+    keeps its mode — but when that preserved mode is group/world-readable it
+    is tightened to 0600: state written here (session.json, devices.json,
+    stream.log) is same-user information, and every reader is the same user
+    (the session.py CLI, cast_engine, the QML panel through the CLI and the
+    Rust daemon's direct read), so the loose bits only widen exposure.
+    The chmod itself is best-effort: on a chmod-hostile filesystem the save
+    must not abort where the pre-preservation code succeeded.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         mode = path.stat().st_mode & 0o777
     except OSError:
         mode = None
+    if mode is not None and mode & 0o077:
+        # A live install can carry session.json 0644; preserving that mode
+        # verbatim would keep it world-readable forever.
+        mode = 0o600
     handle, tmp_name = tempfile.mkstemp(
         prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
     )
@@ -38,7 +48,12 @@ def write_text(path: Path, content: str) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         if mode is not None:
-            os.chmod(tmp, mode)
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                # mkstemp already yielded 0600; a failing chmod must not
+                # turn the whole save into an error.
+                pass
         os.replace(tmp, path)
         try:
             dir_fd = os.open(path.parent, os.O_RDONLY)
