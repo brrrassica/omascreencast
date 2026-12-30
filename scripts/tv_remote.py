@@ -96,9 +96,31 @@ def _load_protocol():
     return androidtvremote2
 
 
+def _tighten_key_permissions(certfile: Path, keyfile: Path) -> None:
+    """Best-effort hardening of the key-material directory and files.
+
+    The state dir is 0755, so the per-host key directory is chmod 0700
+    explicitly, and an existing key file that is group/other readable is
+    tightened to 0600. Failures are ignored: an unwritable/chmod-hostile
+    filesystem must not break pairing, the files were likely created with
+    sane modes anyway.
+    """
+    try:
+        os.chmod(certfile.parent, 0o700)
+    except OSError:
+        pass
+    for path in (keyfile, certfile):
+        try:
+            if path.stat().st_mode & 0o077:
+                os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
 def _make_remote(protocol, host: str):
     certfile, keyfile = cert_paths(host)
     certfile.parent.mkdir(parents=True, exist_ok=True)
+    _tighten_key_permissions(certfile, keyfile)
     return protocol.AndroidTVRemote(
         client_name=CLIENT_NAME, certfile=str(certfile), keyfile=str(keyfile), host=host
     )
@@ -176,7 +198,15 @@ def cmd_pair(args: argparse.Namespace, stdin=None) -> int:
         emit({"type": "error", "reason": "missing_host",
               "detail": "pair requires --host"})
         return 1
-    remote = _make_remote(protocol, host)
+    try:
+        remote = _make_remote(protocol, host)
+    except OSError as exc:
+        # A pathological state dir (EACCES, ENOSPC, a name colliding with a
+        # regular file) must surface as the standard JSON error reply, not a
+        # raw traceback on stdout-less stderr.
+        emit({"type": "error", "reason": "setup_failed",
+              "detail": f"cannot prepare the remote key material for {host}: {exc}"})
+        return 1
 
     async def read_code():
         if args.code:
@@ -213,7 +243,12 @@ def cmd_key(args: argparse.Namespace) -> int:
         emit({"type": "error", "reason": "not_paired",
               "detail": f"no paired remote for {host}; run pair first"})
         return 2
-    remote = _make_remote(protocol, host)
+    try:
+        remote = _make_remote(protocol, host)
+    except OSError as exc:
+        emit({"type": "error", "reason": "setup_failed",
+              "detail": f"cannot prepare the remote key material for {host}: {exc}"})
+        return 1
 
     async def flow() -> int:
         try:

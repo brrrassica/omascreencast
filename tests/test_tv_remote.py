@@ -10,6 +10,7 @@ Run with:  python3 -m unittest discover -s tests -v
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import io
 import json
@@ -138,11 +139,19 @@ class PairCommandTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         FakeRemote.instances = []
 
-    def _run(self, args, stdin=None):
+    def _run(self, args, stdin=None, make_remote_error=None):
         emitted = []
         fake = _fake_module()
-        with mock.patch.dict(sys.modules, {"androidtvremote2": fake}), \
-                mock.patch.object(self.tv, "emit", side_effect=emitted.append):
+        patches = [
+            mock.patch.dict(sys.modules, {"androidtvremote2": fake}),
+            mock.patch.object(self.tv, "emit", side_effect=emitted.append),
+        ]
+        if make_remote_error is not None:
+            patches.append(mock.patch.object(
+                self.tv, "_make_remote", side_effect=make_remote_error))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
             code = self.tv.cmd_pair(args, stdin=stdin)
         return code, emitted, FakeRemote.instances
 
@@ -244,6 +253,22 @@ class PairCommandTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(emitted[0]["reason"], "missing_host")
 
+    def test_key_material_directory_is_private(self):
+        args = argparse.Namespace(host="192.168.0.10", code="1234")
+        self._run(args)
+        certfile, _keyfile = self.tv.cert_paths("192.168.0.10")
+        # The state dir is 0755; the key-material dir must not be.
+        self.assertEqual(certfile.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_setup_failure_is_reported_as_a_json_error_line(self):
+        args = argparse.Namespace(host="192.168.0.10", code="1234")
+        code, emitted, _ = self._run(
+            args, make_remote_error=OSError(13, "Permission denied"))
+        self.assertEqual(code, 1)
+        self.assertEqual(emitted[0]["type"], "error")
+        self.assertEqual(emitted[0]["reason"], "setup_failed")
+        self.assertIn("Permission denied", emitted[0]["detail"])
+
 
 class KeyCommandTest(unittest.TestCase):
     def setUp(self):
@@ -307,6 +332,19 @@ class KeyCommandTest(unittest.TestCase):
             code, emitted, _ = self._run(args)
         self.assertEqual(code, 2)
         self.assertEqual(emitted[0]["reason"], "unpaired")
+
+    def test_setup_failure_is_reported_as_a_json_error_line(self):
+        self._paired()
+        args = argparse.Namespace(host="192.168.0.10", key="up")
+        emitted = []
+        with mock.patch.dict(sys.modules, {"androidtvremote2": _fake_module()}), \
+                mock.patch.object(self.tv, "emit", side_effect=emitted.append), \
+                mock.patch.object(self.tv, "_make_remote",
+                                  side_effect=OSError(13, "Permission denied")):
+            code = self.tv.cmd_key(args)
+        self.assertEqual(code, 1)
+        self.assertEqual(emitted[0]["type"], "error")
+        self.assertEqual(emitted[0]["reason"], "setup_failed")
 
 
 class StatusCommandTest(unittest.TestCase):
