@@ -1129,8 +1129,11 @@ Item {
   }
 
   // M6: idempotent teardown for plugin disable/remove or a manual IPC call.
+  // Returns true when teardown actually started; false when refused because
+  // a session operation or the teardown itself is already in flight, so the
+  // IPC handler can report the refusal instead of a false success.
   function teardownSession() {
-    if (sessionBusy || teardownProc.running) return
+    if (sessionBusy || teardownProc.running) return false
     sessionOp = sessionOp + 1
     sessionBusy = true
     handlingDrop = false
@@ -1141,6 +1144,7 @@ Item {
     stopEvents()
     teardownProc.command = [pythonPath, sessionScript, "teardown"]
     teardownProc.running = true
+    return true
   }
 
   function cleanupOrphan(name) {
@@ -1359,6 +1363,12 @@ Item {
         root.gsSentDropPolicy = ""
         root.gsSyncDropPolicy()
         root.gsRefreshHost()
+        // Recovery from a failed connection clears the stale connectivity
+        // notices, the same way the control socket does. The daemon-exit
+        // notice carries an exit code, so it is matched by its prefix.
+        if (root.gsNotice === "event socket unavailable"
+            || String(root.gsNotice).indexOf("host daemon exited (") === 0)
+          root.gsNotice = ""
       } else {
         // The event socket is gone (daemon exited, crashed, or the retry
         // timer forced the socket closed). A terminal phase event may never
@@ -2531,7 +2541,8 @@ Item {
     }
 
     function teardown(): string {
-      root.teardownSession()
+      if (!root.teardownSession())
+        return JSON.stringify({ ok: false, error: "session busy" })
       return JSON.stringify({ ok: true, state: "tearing-down" })
     }
 
