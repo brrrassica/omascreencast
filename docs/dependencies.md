@@ -13,6 +13,8 @@ Omarchy/Arch system or provisioned lazily under your home directory.
 | `hyprctl` | `hyprland` | Enumerate/create/remove headless outputs, apply monitor rules |
 | `ffmpeg` | `ffmpeg` | VAAPI H.264/HEVC encode and fMP4 fragmentation |
 | `wf-recorder` **or** `wl-screenrec` | `wf-recorder` / `wl-screenrec` | Capture the virtual output for the legacy Chromecast transport |
+| `notify-send` | `libnotify` | Desktop notifications (cast started, failed, TV dropped) |
+| `systemd-inhibit` | `systemd` | Blocks idle/suspend for as long as a cast is live |
 | `python3` | `python` | Helper scripts (`scripts/*.py`) |
 | `qmllint` (development only) | `qt6-declarative` | `./scripts/lint.sh` |
 
@@ -90,6 +92,10 @@ default **7236**:
 sudo ufw allow 7236/tcp
 ```
 
+The stream path carries a fresh per-session token (`/<token>/stream.m3u8`);
+the port being open does not make the cast readable. See
+[SECURITY.md](../SECURITY.md).
+
 If that port is already open, or you prefer another one, keep the firewall
 untouched and point the engine at an allowed port (the panel's Doctor section
 shows the resolved port and rule). Outbound connections to the TV are ordinary
@@ -104,6 +110,9 @@ LAN traffic.
 | `~/.local/state/omascreencast/debug/` | Opt-in dumps (`stream --debug`) |
 | `~/.local/share/omascreencast/venv/` | Optional self-provisioned Python venv |
 | `~/.config/hypr/monitors.lua` | Arrangement persistence (backed up before writes) |
+
+The state directory is created `0700` and the files in it `0600`: session
+records and logs carry receiver addresses and device names.
 
 The HLS ring buffer lives **in RAM**; segments are never written to disk.
 

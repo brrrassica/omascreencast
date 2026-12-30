@@ -178,7 +178,7 @@ away.
   ```sh
   python3 scripts/session.py teardown
   # or through the IPC surface:
-  # omarchy-shell ipc call omascreencast teardown
+  # omarchy-shell ipc call tech.alatcerdas.omascreencast teardown
   ```
 
   A `HEADLESS-*` output the plugin did not create is never touched; remove it manually

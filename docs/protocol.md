@@ -217,12 +217,21 @@ response. The listener speaks plaintext RTSP/1.0.
 
 | Method | Host behaviour |
 |---|---|
-| `OPTIONS` | `200 OK` with `Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN`. |
-| `DESCRIBE` | `200 OK` with the SDP for the committed mode; `404` with no active session. |
+| `OPTIONS` | `200 OK` with `Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN`; `404` for a peer that is not the session owner (see below). |
+| `DESCRIBE` | `200 OK` with the SDP for the committed mode; `404` with no active session or for a non-owner. |
 | `SETUP` | Binds a UDP media socket (`streamid=0` video, `streamid=1` audio), returns `Transport` and `Session: 1`. |
 | `PLAY` | Starts capture, encode, and RTP; also starts the audio thread when the client set up `streamid=1`. |
-| `ANNOUNCE` | `200 OK`; input handling is out of scope. |
-| `TEARDOWN` | Stops the capture and cancels the session. |
+| `ANNOUNCE` | `200 OK` from the owning client; input handling is out of scope. |
+| `TEARDOWN` | Stops the capture and cancels the session; owner only. |
+
+While a session launched over the paired HTTPS API is live, every RTSP method
+is served only to the address that launched it. The session records its
+launcher's address at `/launch`; every other peer gets the same `404` an idle
+host answers with, `OPTIONS` included, and the UDP control channel adopts
+pings and the media peer only from that address. With no recorded owner the
+first parsed request pins the session, as before. Two clients behind the same
+NAT address are indistinguishable to the host; one client per address is the
+operating assumption.
 
 A `SETUP` response looks like:
 
@@ -413,6 +422,9 @@ Only one client streams at a time.
   becomes trusted only after the PIN-authorized pairing proof.
 - Discovery on `47989` is plaintext and unauthenticated, matching the reference
   host. It cannot start a session.
+- While a session is live, RTSP and the UDP control channel only accept
+  traffic from the address that launched it; other peers see the same `404`
+  as an idle host.
 - Input from the client is discarded.
 - Runtime sockets live under `${XDG_RUNTIME_DIR}/omascreencast/` with mode
   `0600`; the identity key and trust store are `0600` under the data directory.

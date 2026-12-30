@@ -22,6 +22,7 @@ optdepends=(
   'python-zeroconf: legacy Chromecast discovery'
   'wf-recorder: legacy Chromecast capture'
   'libva-mesa-driver: VAAPI H.264 encode'
+  'libnotify: desktop notifications'
 )
 install=omascreencast.install
 source=("$pkgname-$pkgver.tar.gz::https://github.com/brrrassica/omascreencast/archive/v$pkgver.tar.gz")
