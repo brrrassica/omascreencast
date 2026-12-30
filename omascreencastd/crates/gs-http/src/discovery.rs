@@ -28,11 +28,11 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::handlers::{self, Peer, Response};
 use crate::limiter::{ConnectionLimiter, MAX_HTTP_CONNECTIONS};
-use crate::request::read_request;
+use crate::request::{REQUEST_TIMEOUT, read_request};
 use crate::route::Route;
 use crate::state::DaemonState;
 
@@ -173,8 +173,9 @@ fn serve_connection(stream: TcpStream, address: SocketAddr, state: &DaemonState)
     let address_text = address.ip().to_string();
 
     let response = {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut reader = BufReader::new(&stream);
-        match read_request(&mut reader) {
+        match read_request(&mut reader, Some(deadline)) {
             Ok(request) => respond(state, &request, &address_text),
             Err(_) => Response::error(
                 Route::ServerInfo,

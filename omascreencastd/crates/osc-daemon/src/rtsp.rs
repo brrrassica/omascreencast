@@ -79,6 +79,18 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// N dribbling connections would otherwise pin N threads forever.
 const RTSP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long an RTSP connection may live in total, from accept.
+///
+/// The idle timeout above resets on every byte, so a client trickling one
+/// byte at a time never looks idle and could hold a connection slot and a
+/// thread forever. This server answers exactly one request per connection
+/// (Moonlight opens a fresh connection per request and waits for the
+/// close), so a connection that is still unfinished this long after accept
+/// is never a legitimate handshake: the whole OPTIONS → DESCRIBE → SETUP →
+/// PLAY chain happens on separate connections that each complete in
+/// milliseconds.
+const RTSP_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How many RTSP connections may be served at once.
 ///
 /// Each connection is one thread. The cap bounds a dribbling client's
@@ -604,6 +616,7 @@ fn serve_connection(
         peer,
         bind,
         RTSP_IDLE_TIMEOUT,
+        RTSP_TOTAL_TIMEOUT,
     );
 }
 
@@ -1065,6 +1078,15 @@ fn connection_idle(last_bytes_at: Instant, now: Instant, idle_timeout: Duration)
     now.duration_since(last_bytes_at) >= idle_timeout
 }
 
+/// Whether a connection has lived longer than its total deadline.
+///
+/// The idle clock resets on every byte, so a byte-by-byte trickling client
+/// never looks idle and could otherwise hold a slot and thread forever.
+/// The deadline is absolute: measured from accept, immune to trickling.
+fn connection_expired(accepted_at: Instant, now: Instant, total_timeout: Duration) -> bool {
+    now.duration_since(accepted_at) >= total_timeout
+}
+
 /// Serve one RTSP request on one TCP connection.
 ///
 /// Moonlight opens a fresh connection per request and reads the response
@@ -1075,7 +1097,10 @@ fn connection_idle(last_bytes_at: Instant, now: Instant, idle_timeout: Duration)
 ///
 /// A connection that delivers no bytes for `idle_timeout` is closed (F4):
 /// the read loop would otherwise spin on `WouldBlock` forever for an idle
-/// peer, pinning one thread per dribbling connection.
+/// peer, pinning one thread per dribbling connection. A connection that
+/// has lived `total_timeout` since accept is closed too: the idle clock
+/// resets on every byte, so only the total deadline bounds a client that
+/// trickles one byte at a time.
 fn serve_stream(
     stream: &mut (impl Read + Write),
     connection: &Arc<Mutex<Connection>>,
@@ -1083,15 +1108,24 @@ fn serve_stream(
     peer: Option<SocketAddr>,
     bind: Ipv4Addr,
     idle_timeout: Duration,
+    total_timeout: Duration,
 ) {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     // Bytes reset the idle clock; a connection that never delivered any is
     // idle from the moment it was accepted.
     let mut last_bytes_at = Instant::now();
+    // The total deadline is not reset by anything: a connection that is
+    // still unfinished this long after accept is a dribbler, not a client
+    // mid-request.
+    let accepted_at = Instant::now();
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        if connection_expired(accepted_at, Instant::now(), total_timeout) {
+            tracing::debug!(?peer, "closing an RTSP connection past its total deadline");
             return;
         }
         match stream.read(&mut chunk) {
@@ -2788,6 +2822,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
 
         // A foreign host with one TCP connection must not be able to kill
@@ -2801,6 +2836,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
         let response = String::from_utf8(foreign.output).unwrap();
         assert!(response.starts_with("RTSP/1.0 404"), "{response}");
@@ -2824,6 +2860,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 55555))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
         let response = String::from_utf8(owner.output).unwrap();
         assert!(response.starts_with("RTSP/1.0 200"), "{response}");
@@ -3096,6 +3133,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
             Ipv4Addr::LOCALHOST,
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
 
         let response = String::from_utf8(stream.output).unwrap();
@@ -3528,6 +3566,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
         let state = shared.lock().unwrap();
         assert_eq!(state.client_ip, Some(Ipv4Addr::new(192, 168, 1, 40)));
@@ -3546,6 +3585,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
         let state = shared.lock().unwrap();
         assert_eq!(
@@ -3569,6 +3609,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
         assert_eq!(
             shared.lock().unwrap().client_ip,
@@ -3586,6 +3627,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
         let state = shared.lock().unwrap();
         assert_eq!(state.client_ip, Some(Ipv4Addr::new(10, 9, 9, 9)));
@@ -3794,6 +3836,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
         assert_eq!(
             shared.lock().unwrap().client_ip,
@@ -3820,6 +3863,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
         let state = shared.lock().unwrap();
         assert_eq!(state.client_ip, Some(Ipv4Addr::new(10, 9, 9, 9)));
@@ -3870,6 +3914,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
 
         let pinned = shared.lock().unwrap().client_ip;
@@ -4027,6 +4072,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
         sessions.mark_played();
         let pinned = shared.lock().unwrap().client_ip;
@@ -4062,6 +4108,7 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 40), 40000))),
             Ipv4Addr::new(127, 0, 0, 2),
             RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
         );
         sessions.mark_played();
         let pinned = shared.lock().unwrap().client_ip;
@@ -4277,10 +4324,127 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
             Ipv4Addr::LOCALHOST,
             Duration::from_millis(50),
+            RTSP_TOTAL_TIMEOUT,
         );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "an idle connection must be closed, not spun on forever"
         );
+    }
+
+    #[test]
+    fn a_connection_expires_only_past_its_total_deadline() {
+        let accepted = Instant::now();
+        // Fresh connection: not expired, whatever its bytes are doing.
+        assert!(!connection_expired(accepted, accepted, RTSP_TOTAL_TIMEOUT));
+        // Alive within the deadline: not expired, even though the idle
+        // clock may have been reset many times by trickling bytes.
+        assert!(!connection_expired(
+            accepted - Duration::from_secs(1),
+            accepted,
+            RTSP_TOTAL_TIMEOUT
+        ));
+        // Past the deadline since accept: expired, whatever the last byte
+        // reset.
+        assert!(connection_expired(
+            accepted - RTSP_TOTAL_TIMEOUT - Duration::from_millis(1),
+            accepted,
+            RTSP_TOTAL_TIMEOUT
+        ));
+    }
+
+    /// A stream that delivers one byte per read, slowly: the byte-by-byte
+    /// trickler the idle timeout cannot catch, because every byte resets
+    /// the idle clock.
+    struct Trickle {
+        input: std::collections::VecDeque<u8>,
+        output: Vec<u8>,
+        pause: Duration,
+    }
+
+    impl Trickle {
+        fn new(request: &[u8], pause: Duration) -> Self {
+            Self {
+                input: request.iter().copied().collect(),
+                output: Vec::new(),
+                pause,
+            }
+        }
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.input.is_empty() {
+                return Ok(0);
+            }
+            thread::sleep(self.pause);
+            buf[0] = self.input.pop_front().unwrap();
+            Ok(1)
+        }
+    }
+
+    impl Write for Trickle {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_connection_that_trickles_past_the_total_deadline_is_closed() {
+        // Every byte resets the idle clock, so only the total deadline
+        // bounds this connection: it must be closed mid-request, with no
+        // answer written, instead of holding the slot forever.
+        let (_sessions, connection) = connection();
+        let shared = Arc::new(Mutex::new(connection));
+        let mut stream = Trickle::new(
+            b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n",
+            Duration::from_millis(30),
+        );
+        let started = Instant::now();
+        serve_stream(
+            &mut stream,
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
+            Ipv4Addr::LOCALHOST,
+            RTSP_IDLE_TIMEOUT,
+            Duration::from_millis(100),
+        );
+        assert!(
+            stream.output.is_empty(),
+            "a request that never completed must not be answered"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a trickling connection must be closed at its total deadline"
+        );
+    }
+
+    #[test]
+    fn a_normal_request_completes_within_the_total_deadline() {
+        // A legitimate one-request connection — what Moonlight always
+        // sends — is answered well inside the total deadline.
+        let (_sessions, connection) = connection();
+        let shared = Arc::new(Mutex::new(connection));
+        let mut stream = MemoryStream::new(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+        serve_stream(
+            &mut stream,
+            &shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
+            Ipv4Addr::LOCALHOST,
+            RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
+        );
+        let response = String::from_utf8(stream.output).unwrap();
+        assert!(response.starts_with("RTSP/1.0 200 OK"), "{response}");
     }
 }

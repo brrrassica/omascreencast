@@ -15,9 +15,19 @@
 //! path is percent-decoded for the small set of characters a query uses.
 
 use std::io::{BufRead, Read};
+use std::time::{Duration, Instant};
 
 /// Largest request line this server accepts.
 pub const MAX_REQUEST_LINE: usize = 8 * 1024;
+
+/// How long reading one request may take in total, from accept.
+///
+/// Each blocking read is bounded by the socket's read timeout, so a silent
+/// peer is already cheap to abandon — but a peer that trickles one byte at
+/// a time never looks silent, and would otherwise hold a connection slot
+/// and its thread forever. The deadline is absolute, checked between
+/// reads; a real client reads a request in microseconds.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Largest number of headers this server accepts.
 pub const MAX_HEADERS: usize = 64;
@@ -113,16 +123,32 @@ pub enum RequestError {
     /// The connection failed.
     #[error("request io: {0}")]
     Io(#[from] std::io::Error),
+    /// The request took longer than the connection's total deadline.
+    #[error("request exceeded the connection deadline")]
+    Deadline,
 }
 
-/// Read exactly one request from `reader`.
+/// Whether the connection has lived past its deadline.
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Read exactly one request from `reader`, giving up at `deadline`.
+///
+/// The deadline is absolute and checked between blocking reads: a single
+/// silent read is already bounded by the socket's read timeout, and this
+/// bounds their sum, so a byte-by-byte trickling client cannot hold a
+/// connection slot and thread forever. `None` (tests) means no deadline.
 ///
 /// # Errors
 ///
-/// Returns [`RequestError`] for a malformed, oversized, or truncated request.
-/// The connection should be closed after any error; there is no attempt to
-/// resynchronise.
-pub fn read_request<R: BufRead>(reader: &mut R) -> Result<Request, RequestError> {
+/// Returns [`RequestError`] for a malformed, oversized, truncated, or
+/// overdue request. The connection should be closed after any error; there
+/// is no attempt to resynchronise.
+pub fn read_request<R: BufRead>(
+    reader: &mut R,
+    deadline: Option<Instant>,
+) -> Result<Request, RequestError> {
     let mut line = String::new();
     let count = reader
         .by_ref()
@@ -130,6 +156,9 @@ pub fn read_request<R: BufRead>(reader: &mut R) -> Result<Request, RequestError>
         .read_line(&mut line)?;
     if count == 0 || count > MAX_REQUEST_LINE {
         return Err(RequestError::Line);
+    }
+    if expired(deadline) {
+        return Err(RequestError::Deadline);
     }
     let line = line.trim_end_matches(['\r', '\n']);
     let mut parts = line.split(' ');
@@ -157,6 +186,9 @@ pub fn read_request<R: BufRead>(reader: &mut R) -> Result<Request, RequestError>
             .read_line(&mut header)?;
         if count > MAX_HEADER_VALUE {
             return Err(RequestError::Headers);
+        }
+        if expired(deadline) {
+            return Err(RequestError::Deadline);
         }
         let header = header.trim_end_matches(['\r', '\n']);
         if header.is_empty() {
@@ -189,6 +221,9 @@ pub fn read_request<R: BufRead>(reader: &mut R) -> Result<Request, RequestError>
     let mut body = vec![0u8; length];
     if length > 0 {
         reader.read_exact(&mut body)?;
+        if expired(deadline) {
+            return Err(RequestError::Deadline);
+        }
     } else {
         body.clear();
     }
@@ -209,10 +244,38 @@ pub fn read_request<R: BufRead>(reader: &mut R) -> Result<Request, RequestError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufReader;
     use std::io::Cursor;
 
     fn parse(raw: &str) -> Result<Request, RequestError> {
-        read_request(&mut Cursor::new(raw.as_bytes().to_vec()))
+        read_request(&mut Cursor::new(raw.as_bytes().to_vec()), None)
+    }
+
+    /// A reader that yields one byte per call, slowly: the trickler the
+    /// socket read timeout cannot catch.
+    struct Trickle {
+        input: std::collections::VecDeque<u8>,
+        pause: Duration,
+    }
+
+    impl Trickle {
+        fn new(raw: &str, pause: Duration) -> Self {
+            Self {
+                input: raw.as_bytes().iter().copied().collect(),
+                pause,
+            }
+        }
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() || self.input.is_empty() {
+                return Ok(0);
+            }
+            std::thread::sleep(self.pause);
+            buf[0] = self.input.pop_front().unwrap();
+            Ok(1)
+        }
     }
 
     #[test]
@@ -290,5 +353,62 @@ mod tests {
                 (String::from("c"), String::new()),
             ]
         );
+    }
+
+    #[test]
+    fn a_request_with_a_future_deadline_parses_normally() {
+        let raw = "POST /clientchallenge HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcd";
+        let request = read_request(
+            &mut Cursor::new(raw.as_bytes().to_vec()),
+            Some(Instant::now() + Duration::from_secs(60)),
+        )
+        .unwrap();
+        assert_eq!(request.body, b"abcd");
+    }
+
+    #[test]
+    fn an_expired_deadline_refuses_even_a_well_formed_request() {
+        // The deadline is absolute: past it, the connection is dropped
+        // rather than served, whatever the bytes look like.
+        let deadline = Instant::now().checked_sub(Duration::from_secs(1));
+        let raw = "GET /serverinfo HTTP/1.1\r\n\r\n";
+        assert!(matches!(
+            read_request(&mut Cursor::new(raw.as_bytes().to_vec()), deadline),
+            Err(RequestError::Deadline)
+        ));
+    }
+
+    #[test]
+    fn a_trickling_request_is_cut_at_the_deadline() {
+        // One byte per read, each inside any sane socket read timeout:
+        // only the total deadline bounds this client.
+        let mut trickle = Trickle::new(
+            "GET /serverinfo HTTP/1.1\r\n\r\n",
+            Duration::from_millis(30),
+        );
+        let started = Instant::now();
+        let result = read_request(
+            &mut BufReader::new(&mut trickle),
+            Some(Instant::now() + Duration::from_millis(200)),
+        );
+        assert!(matches!(result, Err(RequestError::Deadline)));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a trickling request must be abandoned near its deadline, not served"
+        );
+    }
+
+    #[test]
+    fn a_trickling_request_within_the_deadline_is_served() {
+        // A slow-but-legal client is not punished: the deadline bounds the
+        // total, and this trickle finishes inside it.
+        let mut trickle =
+            Trickle::new("GET /serverinfo HTTP/1.1\r\n\r\n", Duration::from_millis(5));
+        let request = read_request(
+            &mut BufReader::new(&mut trickle),
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert_eq!(request.path, "/serverinfo");
     }
 }

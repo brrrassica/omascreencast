@@ -23,14 +23,14 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gs_crypto::certificate_fingerprint;
 use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
 
 use crate::handlers::{self, Peer, Response};
 use crate::limiter::{ConnectionLimiter, MAX_HTTP_CONNECTIONS};
-use crate::request::read_request;
+use crate::request::{REQUEST_TIMEOUT, read_request};
 use crate::state::DaemonState;
 
 /// How long the accept loop sleeps between polls while shutting down.
@@ -217,10 +217,12 @@ fn serve_connection(
     let address_text = address.ip().to_string();
 
     // The request must be read from the TLS stream, not the socket beneath it:
-    // the socket's bytes are still encrypted records.
+    // the socket's bytes are still encrypted records. The total deadline
+    // bounds a client that trickles bytes inside the per-read timeout.
     let response = {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut reader = BufReader::new(&mut tls);
-        match read_request(&mut reader) {
+        match read_request(&mut reader, Some(deadline)) {
             Ok(request) => {
                 let peer = Peer {
                     address: &address_text,
