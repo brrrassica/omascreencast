@@ -173,8 +173,18 @@ Item {
   property string gsDetail: ""
   onGsSessionChanged: {
     // A reconcile deferred because the daemon session was still live runs
-    // once that session clears (see syncTransport).
+    // once that session clears (see syncTransport) — but only once the
+    // daemon is really gone. A session the daemon ended itself, or one
+    // whose event socket dropped transiently, leaves the daemon (and its
+    // HEADLESS output) alive: reconciling then would classify that output
+    // as an orphan and offer a cleanup that yanks a live stream. The
+    // deferred flag is consumed instead; the next transport switch
+    // reconciles as before.
     if (gsSession !== "" || !deferredReconcile) return
+    if (gsDaemonConnected || daemonProc.running) {
+      deferredReconcile = false
+      return
+    }
     deferredReconcile = false
     reconcileSession()
   }
@@ -1148,6 +1158,14 @@ Item {
   }
 
   function cleanupOrphan(name) {
+    // GameStream owns its own HEADLESS outputs: a legacy cleanup would yank
+    // the daemon's live stream. Refuse like connectDevice's transport gate
+    // and record why, so the bar reports the refusal instead of leaving a
+    // stale error standing for the IPC caller to repeat.
+    if (!legacyTransport) {
+      lastError = "Chromecast transport not active"
+      return
+    }
     if (sessionBusy || !name) return
     lastError = ""
     sessionBusy = true

@@ -1367,7 +1367,14 @@ Panel {
             Row {
               width: parent.width
               spacing: Style.space(8)
-              visible: root.sessionOrphans.length > 0
+              // Orphans are a legacy-engine concern: session.py classifies
+              // and cleans them. Under GameStream the daemon owns its own
+              // HEADLESS outputs, so a stale list (recorded before a
+              // transport switch) must never offer a "Clean up" that would
+              // yank the daemon's live stream — same gating as the other
+              // Chromecast-only sections.
+              visible: root.transport === "chromecast"
+                && root.sessionOrphans.length > 0
 
               Text {
                 textFormat: Text.PlainText
