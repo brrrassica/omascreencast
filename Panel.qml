@@ -2609,7 +2609,14 @@ Panel {
       Text {
         id: codecText
         textFormat: Text.PlainText
-        text: Model.deviceCodecLabel(deviceRow.device)
+        // A row without probed codecs must not claim a codec set: this
+        // hides the "H.264" default for unverified manual hosts (offline,
+        // empty codec list) while real devices — which always carry their
+        // probed or cached codecs — keep the label.
+        visible: deviceRow.device.online
+          || (deviceRow.device.codecs instanceof Array
+              && deviceRow.device.codecs.length > 0)
+        text: visible ? Model.deviceCodecLabel(deviceRow.device) : ""
         color: Qt.darker(root.foreground, 1.3)
         font.family: root.fontFamily
         font.pixelSize: root.captionSize

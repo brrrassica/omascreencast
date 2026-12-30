@@ -1787,8 +1787,24 @@ Item {
           var host = String(ev.devices[i].host || "").trim()
           // Only refresh hosts that are still manually registered: a host
           // removed while its probe was running must not reappear.
-          if (host !== "" && Object.prototype.hasOwnProperty.call(copy, host))
-            copy[host] = ev.devices[i]
+          if (host !== "" && Object.prototype.hasOwnProperty.call(copy, host)) {
+            // cast_engine's manual_device never contacts the host: it
+            // always answers online=true with the default codec list. The
+            // probe's response must not overwrite the honest placeholder
+            // with that fabricated entry, so keep the row offline and
+            // codec-less; the connect action still works with the typed
+            // host because the engine is spawned with --host.
+            var entry = ev.devices[i]
+            copy[host] = {
+              uuid: String(entry.uuid || ""),
+              name: String(entry.name || host),
+              host: host,
+              port: Number(entry.port || 8009),
+              model: String(entry.model || ""),
+              online: false,
+              codecs: []
+            }
+          }
         }
         root.manualDevices = copy
         root.devices = root.mergeManualHosts(root.devices)
