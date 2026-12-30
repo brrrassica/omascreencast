@@ -379,7 +379,12 @@ function parseDaemonReply(raw) {
       return { kind: kind, ok: r.ok === true, detail: String(r.detail || "") }
     }
     if (kind === "error") return { kind: kind, detail: String(r.detail || "") }
-    if (kind === "status") return { kind: kind, status: r }
+    // The status reply carries flags and counts only — no output name or
+    // phase (the session identity lives in the daemon's persisted
+    // session.json record). Surface the streaming flag so an event-socket
+    // reconnect can restore the session card.
+    if (kind === "status")
+      return { kind: kind, streaming: r.streaming === true, status: r }
     return { kind: "invalid" }
   } catch (err) {
     return { kind: "invalid" }

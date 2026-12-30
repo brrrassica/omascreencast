@@ -347,6 +347,20 @@ Item {
     onFileChanged: reload()
   }
 
+  // The daemon persists its live session record (output name + phase) to
+  // session.json — the same file the legacy session.py owns, written by
+  // whichever transport is serving. The status reply carries only a
+  // `streaming` flag (no output name or phase), so a session restored after
+  // an event-socket reconnect takes its identity from this record.
+  FileView {
+    id: gsStateFile
+    path: (Quickshell.env("XDG_STATE_HOME")
+            || (Quickshell.env("HOME") + "/.local/state"))
+      + "/omascreencast/session.json"
+    watchChanges: true
+    printErrors: false
+  }
+
   // --- GameStream daemon client ----------------------------------------
   function gsConnect() {
     if (!gsActive) return
@@ -438,6 +452,28 @@ Item {
       gsRefreshHost()
     } else if (reply.kind === "error") {
       gsNotice = reply.detail
+    } else if (reply.kind === "status") {
+      // Sent after an event-socket reconnect: the event hub has no replay,
+      // so the phase events naming the live session are gone and the card,
+      // Disconnect button and bar casting state would stay wiped. The
+      // reply reports only `streaming` — no output name or phase — so the
+      // restored session identity comes from the daemon's persisted
+      // session.json record. A report without a live stream leaves the
+      // cleared state alone.
+      if (reply.streaming === true && String(gsSession) === "") {
+        var record = Model.parseSession(gsStateFile.text())
+        if (record.active !== null
+            && String(record.active.name || "") !== "") {
+          gsPhase = String(record.active.phase || "") !== ""
+            ? String(record.active.phase) : "casting"
+          gsDetail = ""
+          gsSession = String(record.active.name)
+          // The phase event that anchored the elapsed time is gone with
+          // the dropped connection, so the timer restarts from now (it
+          // will run short, never long).
+          gsSessionStartedAt = Date.now()
+        }
+      }
     }
     gsPumpControl()
   }
@@ -1381,6 +1417,10 @@ Item {
         root.gsSentDropPolicy = ""
         root.gsSyncDropPolicy()
         root.gsRefreshHost()
+        // The event hub has no replay: ask the daemon whether it is still
+        // streaming so a session interrupted by a transient drop is
+        // restored from the status reply (see gsHandleReply).
+        root.gsSendCommand({ command: "status" })
         // Recovery from a failed connection clears the stale connectivity
         // notices, the same way the control socket does. The daemon-exit
         // notice carries an exit code, so it is matched by its prefix.

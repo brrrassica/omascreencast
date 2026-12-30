@@ -13,7 +13,8 @@ vm.createContext(sandbox);
 vm.runInContext(
   `${source}\n;this.keyboardActivation = keyboardActivation;`
   + `this.normalizePendingList = normalizePendingList;`
-  + `this.barState = barState;`,
+  + `this.barState = barState;`
+  + `this.parseDaemonReply = parseDaemonReply;`,
   sandbox,
 );
 
@@ -167,6 +168,30 @@ test("#audit: normalizePendingList keeps the first of duplicated ids", () => {
     plain(sandbox.normalizePendingList("nope")),
     [],
   );
+});
+
+test("parseDaemonReply surfaces the status reply's streaming flag", () => {
+  // Strings are realm-safe, so feed raw JSONL instead of cross-realm objects.
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  const live = plain(sandbox.parseDaemonReply(
+    '{"reply":"status","hostname":"host","paired":true,'
+    + '"paired_clients":2,"pending":1,"streaming":true,"drop_policy":"keep"}'));
+  assert.equal(live.kind, "status");
+  assert.equal(live.streaming, true);
+  // An idle host reports streaming=false and must not restore a session.
+  assert.equal(
+    plain(sandbox.parseDaemonReply(
+      '{"reply":"status","streaming":false}')).streaming,
+    false,
+  );
+  // A missing flag is not a live session.
+  assert.equal(
+    plain(sandbox.parseDaemonReply('{"reply":"status"}')).streaming,
+    false,
+  );
+  // Malformed lines stay invalid instead of throwing in the caller.
+  assert.equal(plain(sandbox.parseDaemonReply("not json")).kind, "invalid");
+  assert.equal(plain(sandbox.parseDaemonReply("")).kind, "invalid");
 });
 
 test("barState maps a terminal daemon error phase to the error state", () => {
