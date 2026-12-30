@@ -8,6 +8,7 @@
 
 #![deny(missing_docs)]
 
+use std::io::IsTerminal as _;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -79,9 +80,12 @@ enum Command {
     },
     /// Show or approve a pending pairing request (M1-T7).
     Pair {
-        /// The four digits displayed on the TV. Omit to list pending requests.
-        #[arg(long, value_name = "PIN")]
-        pin: Option<String>,
+        /// Approve using the four digits read from stdin. Omit to list
+        /// pending requests. The PIN is not a flag value: argv is readable by
+        /// every local user through /proc, and the PIN is the only credential
+        /// gating the pairing proof.
+        #[arg(long)]
+        pin: bool,
         /// Pairing id, when more than one request is pending.
         #[arg(long, value_name = "ID")]
         id: Option<String>,
@@ -112,7 +116,7 @@ fn main() {
             rtsp_port,
             mac,
         } => serve(&cli, *bind, *https_port, *http_port, *rtsp_port, mac),
-        Command::Pair { pin, id } => pair(pin.as_deref(), id.as_deref()),
+        Command::Pair { pin, id } => pair(*pin, id.as_deref()),
         // Not yet implemented; keep the failure explicit rather than silently
         // exiting 0, so a half-built daemon is never mistaken for a working one.
         Command::Doctor => doctor(&cli),
@@ -309,7 +313,9 @@ fn serve(
     Ok(())
 }
 
-fn pair(pin: Option<&str>, id: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+fn pair(approve: bool, id: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let pin = if approve { Some(read_pin()?) } else { None };
+    let pin = pin.as_deref();
     let path = control_path()?;
     let command = match pin {
         None => IpcCommand::PairingList,
@@ -373,6 +379,22 @@ fn pair(pin: Option<&str>, id: Option<&str>) -> Result<(), Box<dyn std::error::E
         CommandReply::Error { detail } => return Err(detail.into()),
     }
     Ok(())
+}
+
+/// Read a pairing PIN from stdin, so it never appears in argv.
+fn read_pin() -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::{BufRead as _, Write as _};
+    if std::io::stdin().is_terminal() {
+        eprint!("PIN shown on the TV: ");
+        let _ = std::io::stderr().flush();
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let pin = line.trim().to_owned();
+    if pin.len() != 4 || !pin.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("the PIN must be exactly four decimal digits".into());
+    }
+    Ok(pin)
 }
 
 fn clients(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {

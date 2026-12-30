@@ -209,8 +209,12 @@ def cmd_pair(args: argparse.Namespace, stdin=None) -> int:
         return 1
 
     async def read_code():
-        if args.code:
-            return str(args.code)
+        # The code is never a command-line value: argv is world-readable
+        # through /proc, and the code is the pairing credential. Internal
+        # callers may still set `code`; the CLI always reads stdin.
+        code = getattr(args, "code", "")
+        if code:
+            return str(code)
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _read_line, stdin)
 
@@ -300,7 +304,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     pair = sub.add_parser("pair", help="pair with an Android/Google TV (code is shown on the TV)")
     pair.add_argument("--host", required=True, help="TV IP address")
-    pair.add_argument("--code", default="", help="pairing code (normally read from stdin)")
 
     key = sub.add_parser("key", help="send one key: " + ", ".join(sorted(KEYMAP)))
     key.add_argument("--host", required=True, help="TV IP address")
