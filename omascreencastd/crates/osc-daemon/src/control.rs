@@ -123,11 +123,20 @@ impl ControlServer {
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
         if path.exists() {
-            match UnixStream::connect(&path) {
-                Ok(_) => return Err(ControlError::AlreadyRunning(path)),
-                Err(_) => {
+            // Same rule as the event socket: a live daemon's accept loop can
+            // transiently refuse while its backlog is full, so a single
+            // refused connect must not delete a live socket. Retry briefly,
+            // refuse on conditions this bind knows nothing about, and
+            // re-check after removal so a race ends in `AlreadyRunning`.
+            match crate::ipc::probe_socket(&path) {
+                Ok(true) => return Err(ControlError::AlreadyRunning(path)),
+                Ok(false) => {
                     std::fs::remove_file(&path)?;
+                    if path.exists() {
+                        return Err(ControlError::AlreadyRunning(path));
+                    }
                 }
+                Err(error) => return Err(ControlError::Io(error)),
             }
         }
 
@@ -295,6 +304,23 @@ mod tests {
         let path = control_path_for(dir.path());
         let server = ControlServer::bind(path.clone(), handler).unwrap();
         (dir, server, path)
+    }
+
+    #[test]
+    fn a_live_control_socket_is_not_stolen() {
+        let (_dir, _server, path) = temp_server(Arc::new(|_| CommandReply::Ack {
+            ok: true,
+            detail: None,
+        }));
+        let second = ControlServer::bind(
+            path.clone(),
+            Arc::new(|_| CommandReply::Ack {
+                ok: true,
+                detail: None,
+            }),
+        );
+        assert!(matches!(second, Err(ControlError::AlreadyRunning(_))));
+        assert!(path.exists(), "the live daemon's socket must survive");
     }
 
     #[test]

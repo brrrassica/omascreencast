@@ -313,7 +313,7 @@ impl Drop for IpcServer {
 /// `Ok(false)` when repeated connects were refused (nothing is listening, so
 /// the file is stale), and the error for anything else: a transient condition
 /// against a socket that may be live must not delete the file.
-fn probe_socket(path: &Path) -> Result<bool, std::io::Error> {
+pub(crate) fn probe_socket(path: &Path) -> Result<bool, std::io::Error> {
     for attempt in 0..STALE_PROBE_ATTEMPTS {
         match UnixStream::connect(path) {
             Ok(_) => return Ok(true),
