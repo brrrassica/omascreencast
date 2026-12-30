@@ -315,6 +315,11 @@ impl SessionManager {
     /// into the same path first: [`Self::mark_disconnected`] starts the same
     /// reconnect countdown the ENet disconnect path uses, and a later call
     /// cancels it when the window expires.
+    ///
+    /// The teardown is identity-checked ([`Self::cancel_matching`]): a
+    /// launch that grabbed the slot between the expiry check and the cancel
+    /// step belongs to a different client, and neither its output nor its
+    /// clocks may be touched by this session's expiry.
     pub fn reap(&self, now: Instant, keep_grace: Duration) -> bool {
         if play_without_control_expired(
             *self
@@ -344,16 +349,28 @@ impl SessionManager {
         if !expired {
             return false;
         }
-        let output = self.active().map(|active| active.output);
-        let _ = self.cancel();
-        self.clear_disconnected();
-        if let Some(output) = output {
-            self.hub.emit(&IpcEvent::session_phase(
-                &output,
-                phase::ERROR,
-                Some(String::from("reconnect window expired; output removed")),
-            ));
+        // Name the exact session the expiry belongs to and cancel only
+        // that one: the ERROR event below must describe an output the
+        // current client actually had.
+        let Some(expected) = self.active().map(|active| active.output) else {
+            // The slot emptied between the expiry check and here: whoever
+            // took it also cleared the clocks, and there is no output left
+            // to report.
+            self.clear_disconnected();
+            return false;
+        };
+        if !self.cancel_matching(&expected) {
+            // A launch replaced the expired session before the teardown
+            // ran; cancelling the replacement or reporting the old
+            // session's terminal phase to it would be wrong. The next
+            // reap tick re-evaluates whoever owns the slot now.
+            return false;
         }
+        self.hub.emit(&IpcEvent::session_phase(
+            &expected,
+            phase::ERROR,
+            Some(String::from("reconnect window expired; output removed")),
+        ));
         true
     }
 
@@ -361,6 +378,61 @@ impl SessionManager {
         self.active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Cancel the session only when it is still the one named
+    /// `expected_output`.
+    ///
+    /// The reaper's teardown is identity-checked: [`Self::reap`] reads the
+    /// active session and then cancels, and a launch that grabbed the slot
+    /// in between must not be cancelled here, nor receive the expired
+    /// session's terminal phase. A different session — or an empty slot —
+    /// leaves the world untouched, apart from an emptied slot's clock
+    /// reset so a stale marker cannot outlive the session it belonged to.
+    ///
+    /// Returns whether the named session was cancelled.
+    fn cancel_matching(&self, expected_output: &str) -> bool {
+        let taken = {
+            let mut slot = self.lock();
+            match slot.as_ref() {
+                Some(active) if active.output == expected_output => slot.take(),
+                _ => None,
+            }
+        };
+        let Some(active) = taken else {
+            if !self.is_streaming() {
+                self.clear_disconnected();
+                *self
+                    .played_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+            return false;
+        };
+        // A failed removal leaves an orphan for reconciliation, not a
+        // stuck session, exactly as the public [`Self::cancel`] treats it.
+        let _ = self.teardown(&active);
+        true
+    }
+
+    /// Remove a session that has been taken out of the slot: reset the
+    /// clocks, drop its output, and report the cancellation.
+    ///
+    /// Shared by [`Self::cancel`] and [`Self::cancel_matching`]; both take
+    /// the slot under the session mutex first.
+    fn teardown(&self, active: &ActiveSession) -> Result<(), crate::output::OutputError> {
+        self.clear_disconnected();
+        *self
+            .played_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let removal = self.outputs.remove_output(&active.output);
+        self.persist(None, removal.is_ok().then_some(active.output.as_str()));
+        self.hub.emit(&IpcEvent::session_phase(
+            &active.output,
+            phase::DISCONNECTED,
+            Some(String::from("cancelled")),
+        ));
+        removal
     }
 }
 
@@ -432,22 +504,10 @@ impl SessionController for SessionManager {
     }
 
     fn cancel(&self) -> Result<(), SessionError> {
-        let active = self.lock().take();
-        self.clear_disconnected();
-        *self
-            .played_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let Some(active) = active else {
+        let Some(active) = self.lock().take() else {
             return Ok(());
         };
-        let removal = self.outputs.remove_output(&active.output);
-        self.persist(None, removal.is_ok().then_some(active.output.as_str()));
-        self.hub.emit(&IpcEvent::session_phase(
-            &active.output,
-            phase::DISCONNECTED,
-            Some(String::from("cancelled")),
-        ));
+        let removal = self.teardown(&active);
         removal.map_err(|error| {
             // The slot is already cleared above: a failed removal leaves an
             // orphan for reconciliation, not a stuck session.
@@ -663,6 +723,64 @@ mod tests {
         manager.launch(&params("1920x1080x60")).unwrap();
         assert!(!manager.reap(Instant::now(), Duration::from_secs(0)));
         assert!(manager.is_streaming());
+    }
+
+    #[test]
+    fn reaping_cancels_only_the_session_the_expiry_belongs_to() {
+        // The race the reaper can hit: the expired session A is read, then
+        // a new client launches B, and only then does the cancel step run.
+        // The identity-checked helper the reaper now uses must refuse to
+        // cancel B (or emit A's terminal phase for it) when the name does
+        // not match.
+        let (outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.mark_disconnected(Instant::now());
+        // A is gone and B owns the slot, exactly as the interleaving
+        // between reap's expiry check and cancel step would produce.
+        manager.cancel().unwrap();
+        manager.launch(&params("1920x1080x60")).unwrap();
+        assert_eq!(manager.active().unwrap().output, "HEADLESS-2");
+
+        assert!(!manager.cancel_matching("HEADLESS-1"));
+        assert!(
+            manager.is_streaming(),
+            "the replacement session must survive the expired one's reap"
+        );
+        assert_eq!(
+            outputs.removed.lock().unwrap().as_slice(),
+            [String::from("HEADLESS-1")],
+            "only A's output was ever removed, by A's own cancel"
+        );
+
+        // The same helper still cancels when the name matches.
+        assert!(manager.cancel_matching("HEADLESS-2"));
+        assert!(!manager.is_streaming());
+        assert_eq!(
+            outputs.removed.lock().unwrap().as_slice(),
+            [String::from("HEADLESS-1"), String::from("HEADLESS-2")]
+        );
+    }
+
+    #[test]
+    fn reaping_an_emptied_slot_is_a_no_op() {
+        // The session the window expired for was already cancelled: the
+        // reap must not report anything and must not leave the stale
+        // reconnect marker behind.
+        let (outputs, manager) = manager(false);
+        manager.launch(&params("1920x1080x60")).unwrap();
+        let now = Instant::now();
+        manager.mark_disconnected(now);
+        manager.cancel().unwrap();
+        assert!(!manager.reap(now + Duration::from_secs(31), Duration::from_secs(30)));
+        assert!(!manager.is_streaming());
+        assert_eq!(
+            outputs.removed.lock().unwrap().as_slice(),
+            [String::from("HEADLESS-1")]
+        );
+        assert!(
+            !manager.is_disconnected(),
+            "a stale marker must not outlive the session it belonged to"
+        );
     }
 
     #[test]
