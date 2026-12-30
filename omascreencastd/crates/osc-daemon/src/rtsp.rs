@@ -1153,21 +1153,58 @@ fn serve_stream(
             Ok((request, _consumed)) => {
                 let response = {
                     let mut state = connection.lock().unwrap_or_else(PoisonError::into_inner);
-                    state.peer = peer;
-                    state.bind = bind;
-                    // Pin the media peer for the session this request belongs
-                    // to. One Connection is shared by every RTSP client, so
-                    // the media address must only ever be learned from the
-                    // host the active session belongs to; a new session (a
-                    // fresh output) may come from a different host and
-                    // re-pins.
-                    if let Some(output) = state.sessions.active().map(|active| active.output) {
-                        if state.pinned_session.as_deref() != Some(output.as_str()) {
-                            state.pinned_session = Some(output);
-                            state.client_ip = peer.and_then(peer_ipv4);
+                    // Ownership gate, before any state mutation: a session
+                    // whose `/launch` recorded the launcher's IP belongs to
+                    // that launcher, not to whichever host sends the first
+                    // parsed RTSP request. An unpaired host polling the RTSP
+                    // port could otherwise win the pin after another client's
+                    // `/launch`, then `SETUP` and `PLAY` into the live screen
+                    // while the real client is refused. The refusal is the
+                    // same `404` a non-owner already gets for `PLAY` and
+                    // `TEARDOWN`; it applies to every method, `OPTIONS`
+                    // included, because a capability list reveals nothing the
+                    // refuser should not learn and answering it would still
+                    // single out a live session for a foreign peer.
+                    let owner = state.sessions.active().and_then(|active| active.owner_ip);
+                    let peer_is_owner = match owner {
+                        // No recorded owner: the historical first-request pin
+                        // below still applies, so every request is handled.
+                        None => true,
+                        Some(owner) => peer.is_some_and(|peer| peer.ip() == owner),
+                    };
+                    if !peer_is_owner {
+                        tracing::debug!(
+                            peer = ?peer,
+                            owner = ?owner,
+                            "refusing an RTSP request from a host that did not \
+                             launch the session"
+                        );
+                        let cseq = request.cseq();
+                        refusal(move |response| match cseq {
+                            Some(cseq) => response.with_cseq(cseq),
+                            None => response,
+                        })
+                    } else {
+                        state.peer = peer;
+                        state.bind = bind;
+                        // Pin the media peer for the session this request
+                        // belongs to. One Connection is shared by every RTSP
+                        // client, so the media address must only ever be
+                        // learned from the host the active session belongs to;
+                        // a new session (a fresh output) may come from a
+                        // different host and re-pins. With a recorded owner
+                        // only the owner passes the gate above, so the pin is
+                        // adopted from its IP on any source port — which is
+                        // what keeps a reconnect after the grace-window
+                        // release working.
+                        if let Some(output) = state.sessions.active().map(|active| active.output) {
+                            if state.pinned_session.as_deref() != Some(output.as_str()) {
+                                state.pinned_session = Some(output);
+                                state.client_ip = peer.and_then(peer_ipv4);
+                            }
                         }
+                        handle_request(&mut state, &request)
                     }
-                    handle_request(&mut state, &request)
                 };
                 let _ = stream.write_all(&response.serialize());
                 let _ = stream.flush();
@@ -2717,6 +2754,150 @@ mod tests {
         assert!(public.contains("PLAY"));
     }
 
+    /// A helper that serves one request and returns the response text.
+    fn serve_one(shared: &Arc<Mutex<Connection>>, request: &[u8], peer: SocketAddr) -> String {
+        let mut stream = MemoryStream::new(request);
+        serve_stream(
+            &mut stream,
+            shared,
+            Arc::new(AtomicBool::new(false)),
+            Some(peer),
+            Ipv4Addr::new(127, 0, 0, 2),
+            RTSP_IDLE_TIMEOUT,
+            RTSP_TOTAL_TIMEOUT,
+        );
+        String::from_utf8(stream.output).unwrap()
+    }
+
+    #[test]
+    fn the_recorded_owner_owns_the_rtsp_plane() {
+        // The session's owner is the HTTPS peer that launched it, recorded on
+        // `/launch`. The RTSP plane must pin the stream to that host and
+        // refuse every other one before any state mutation: an unpaired host
+        // that polls the port first must not win the pin from the real
+        // client.
+        let owner = Ipv4Addr::new(192, 168, 1, 40);
+        let (sessions, connection) = connection();
+        sessions.launch(&params(), Some(IpAddr::V4(owner))).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        let setup = b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
+
+        // A foreign host polling first: refused 404, nothing pinned, no
+        // media address adopted.
+        let response = serve_one(
+            &shared,
+            setup,
+            SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001)),
+        );
+        assert!(response.starts_with("RTSP/1.0 404"), "{response}");
+        let state = shared.lock().unwrap();
+        assert_eq!(
+            state.client_ip, None,
+            "a foreign first request must not pin the session"
+        );
+        assert_eq!(state.pinned_session, None);
+        assert_eq!(state.client_video_addr, None);
+        drop(state);
+
+        // The launcher itself, from any source port, is answered: DESCRIBE
+        // exposes the SDP only to the owner, and the owner's SETUP is
+        // honoured and pins the session.
+        let describe = b"DESCRIBE rtsp://host RTSP/1.0\r\nCSeq: 2\r\n\r\n";
+        let response = serve_one(&shared, describe, SocketAddr::from((owner, 40000)));
+        assert!(response.starts_with("RTSP/1.0 200"), "{response}");
+        let response = serve_one(&shared, setup, SocketAddr::from((owner, 40000)));
+        assert!(response.starts_with("RTSP/1.0 200"), "{response}");
+        let state = shared.lock().unwrap();
+        assert_eq!(state.client_ip, Some(owner));
+        assert_eq!(
+            state.client_video_addr,
+            Some(SocketAddr::from((owner, 5000)))
+        );
+        drop(state);
+
+        // The same foreign host still gets nothing, and cannot re-pin: the
+        // owner's pin and media address survive.
+        for request in [
+            describe.as_slice(),
+            b"ANNOUNCE rtsp://host RTSP/1.0\r\nCSeq: 3\r\n\r\n",
+            setup.as_slice(),
+        ] {
+            let response = serve_one(
+                &shared,
+                request,
+                SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001)),
+            );
+            assert!(response.starts_with("RTSP/1.0 404"), "{response}");
+        }
+        let state = shared.lock().unwrap();
+        assert_eq!(state.client_ip, Some(owner));
+        assert_eq!(
+            state.client_video_addr,
+            Some(SocketAddr::from((owner, 5000))),
+            "a foreign SETUP must not hijack the media address"
+        );
+        drop(state);
+
+        // A foreign TEARDOWN cannot cancel the session.
+        let teardown = b"TEARDOWN rtsp://host RTSP/1.0\r\nCSeq: 4\r\n\r\n";
+        let response = serve_one(
+            &shared,
+            teardown,
+            SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001)),
+        );
+        assert!(response.starts_with("RTSP/1.0 404"), "{response}");
+        assert!(sessions.is_streaming());
+
+        // The owner tears it down from another source port.
+        let response = serve_one(&shared, teardown, SocketAddr::from((owner, 55555)));
+        assert!(response.starts_with("RTSP/1.0 200"), "{response}");
+        assert!(!sessions.is_streaming());
+    }
+
+    #[test]
+    fn after_a_disconnect_only_the_recorded_owner_may_repin() {
+        // The reconnect-grace release clears the pin while the session lives
+        // on for the grace window. With a recorded owner, re-pinning inside
+        // that window is reserved to the owner from any source port — the
+        // first-come adoption the legacy pin allowed is gone.
+        let owner = Ipv4Addr::new(192, 168, 1, 40);
+        let (sessions, connection) = connection();
+        sessions.launch(&params(), Some(IpAddr::V4(owner))).unwrap();
+        let shared = Arc::new(Mutex::new(connection));
+        let setup = b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
+        let response = serve_one(&shared, setup, SocketAddr::from((owner, 40000)));
+        assert!(response.starts_with("RTSP/1.0 200"), "{response}");
+
+        // The owner's ENet disconnect marks the reconnect window and
+        // releases the pin.
+        handle_control_disconnect(&sessions, &shared);
+        assert!(sessions.is_disconnected());
+        assert_eq!(shared.lock().unwrap().client_ip, None);
+
+        // A foreign host inside the window cannot adopt the pin.
+        let response = serve_one(
+            &shared,
+            setup,
+            SocketAddr::from((Ipv4Addr::new(10, 9, 9, 9), 40001)),
+        );
+        assert!(response.starts_with("RTSP/1.0 404"), "{response}");
+        assert_eq!(
+            shared.lock().unwrap().client_ip,
+            None,
+            "a foreign SETUP must not pin a session that has an owner"
+        );
+
+        // The owner reconnects from another source port and re-pins.
+        let response = serve_one(&shared, setup, SocketAddr::from((owner, 55555)));
+        assert!(response.starts_with("RTSP/1.0 200"), "{response}");
+        let state = shared.lock().unwrap();
+        assert_eq!(state.client_ip, Some(owner));
+        assert_eq!(
+            state.client_video_addr,
+            Some(SocketAddr::from((owner, 5000)))
+        );
+    }
+
     #[test]
     fn describe_without_a_session_is_404() {
         let (_sessions, mut connection) = connection();
@@ -2728,7 +2909,7 @@ mod tests {
     #[test]
     fn describe_returns_the_committed_sdp() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let request = gs_rtsp::Request::new(Method::Describe, "rtsp://host");
         let response = handle_request(&mut connection, &request);
         assert_eq!(response.status, 200);
@@ -2740,7 +2921,7 @@ mod tests {
     #[test]
     fn setup_binds_a_udp_socket_and_reports_its_port() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut request = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
         request
             .headers
@@ -2765,7 +2946,7 @@ mod tests {
     #[test]
     fn play_starts_capture_and_teardown_stops_it() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
         setup
             .headers
@@ -2812,7 +2993,7 @@ mod tests {
     #[test]
     fn a_foreign_teardown_is_refused_and_the_owner_teardown_still_works() {
         let (sessions, connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let shared = Arc::new(Mutex::new(connection));
         let setup = b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
         serve_stream(
@@ -2870,7 +3051,7 @@ mod tests {
     #[test]
     fn a_foreign_play_is_refused_without_starting_or_marking_the_stream() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         // The pin `serve_stream` records from the owner's SETUP.
         connection.client_ip = Some(Ipv4Addr::new(192, 168, 1, 40));
         connection.video_socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()));
@@ -2902,7 +3083,7 @@ mod tests {
             Arc::new(CountingOutputs::default()),
             IpcHub::new(),
         ));
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut connection = Connection::new(sessions, hub);
         connection.video_socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()));
 
@@ -2973,7 +3154,7 @@ mod tests {
     #[test]
     fn play_after_a_finished_capture_reaps_the_dead_run_and_starts_a_new_one() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
         setup
             .headers
@@ -3019,7 +3200,7 @@ mod tests {
     #[test]
     fn play_while_a_capture_is_running_keeps_it() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
         setup
             .headers
@@ -3120,7 +3301,7 @@ mod tests {
         // the UDP socket bound by SETUP must live in the shared state, not in
         // the connection that handled the request.
         let (sessions, connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let shared = Arc::new(Mutex::new(connection));
         let mut stream = MemoryStream::new(
             b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n",
@@ -3172,7 +3353,7 @@ mod tests {
     #[test]
     fn announce_lowers_the_video_mtu_to_the_client_packet_size() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut request = gs_rtsp::Request::new(Method::Announce, "rtsp://host");
         request.body =
             b"v=0\r\na=x-nv-video[0].packetSize:1392\r\na=x-nv-vqos[0].bitStreamFormat:1\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-general.featureFlags:162\r\n"
@@ -3399,7 +3580,7 @@ mod tests {
                 stop.store(true, Ordering::SeqCst);
             }
         }));
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
         setup
             .headers
@@ -3436,7 +3617,7 @@ mod tests {
         {
             thread::sleep(Duration::from_millis(5));
         }
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let second = play_with(&mut connection, |response| response, spawn_parked_run);
         assert_eq!(second.status, 200);
         // The fresh run must not have inherited the signalled flag: a
@@ -3462,7 +3643,7 @@ mod tests {
         // finished — or the client gets a `200 OK` behind a run about to
         // stop and a black stream only its `RequestIdr` recovers from.
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
         setup
             .headers
@@ -3520,7 +3701,7 @@ mod tests {
                 stop.store(true, Ordering::SeqCst);
             }
         }));
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
         setup
             .headers
@@ -3554,7 +3735,7 @@ mod tests {
     #[test]
     fn a_second_client_cannot_hijack_the_media_address() {
         let (sessions, connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let shared = Arc::new(Mutex::new(connection));
         let request =
             b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
@@ -3598,7 +3779,7 @@ mod tests {
     #[test]
     fn a_new_session_from_another_host_repins_the_media_peer() {
         let (sessions, connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let shared = Arc::new(Mutex::new(connection));
         let request =
             b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
@@ -3619,7 +3800,7 @@ mod tests {
         // The first session ends and a new one is launched from a different
         // host: the fresh session's SETUP must be honoured.
         sessions.cancel().unwrap();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         serve_stream(
             &mut MemoryStream::new(request),
             &shared,
@@ -3760,7 +3941,7 @@ mod tests {
     #[test]
     fn an_idr_restart_respawns_a_live_capture_run_without_touching_the_session() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
         setup
             .headers
@@ -3791,7 +3972,7 @@ mod tests {
     #[test]
     fn an_idr_restart_is_rate_limited() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
         setup
             .headers
@@ -3816,7 +3997,7 @@ mod tests {
     #[test]
     fn an_idr_restart_without_a_capture_run_is_a_no_op() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         connection.restart_capture();
         assert!(connection.capture_thread.is_none());
         assert!(sessions.is_streaming());
@@ -3825,7 +4006,7 @@ mod tests {
     #[test]
     fn a_disconnect_releases_the_pin_so_a_new_ip_can_reattach() {
         let (sessions, connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let shared = Arc::new(Mutex::new(connection));
         let request =
             b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
@@ -3903,7 +4084,7 @@ mod tests {
         // foreign peer must not run the teardown, while the same decision
         // path honours the pinned client.
         let (sessions, connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let shared = Arc::new(Mutex::new(connection));
         let request =
             b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
@@ -4062,7 +4243,7 @@ mod tests {
         // pinned client of a session launched without `rikey` (the shape
         // `params()` launches) passes the gate and marks liveness.
         let (sessions, connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let shared = Arc::new(Mutex::new(connection));
         let setup = b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
         serve_stream(
@@ -4098,7 +4279,7 @@ mod tests {
         // The same datagram from any other host passes nothing: without a
         // post-play mark the session expires exactly as before the fix.
         let (sessions, connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let shared = Arc::new(Mutex::new(connection));
         let setup = b"SETUP rtsp://host/streamid=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/UDP;unicast;client_port=5000-5001\r\n\r\n";
         serve_stream(
@@ -4215,7 +4396,7 @@ mod tests {
     #[test]
     fn audio_setup_binds_a_second_socket() {
         let (sessions, mut connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let mut video = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
         video
             .headers
@@ -4312,7 +4493,7 @@ mod tests {
     #[test]
     fn an_idle_connection_is_closed_after_the_deadline() {
         let (sessions, connection) = connection();
-        sessions.launch(&params()).unwrap();
+        sessions.launch(&params(), None).unwrap();
         let shared = Arc::new(Mutex::new(connection));
         // A short deadline so the test does not wait half a minute; the
         // predicate itself is tested separately above.

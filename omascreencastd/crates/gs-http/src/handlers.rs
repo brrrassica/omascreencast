@@ -15,6 +15,8 @@
 //! rather than failing out of order, because the alternative is a client that
 //! cannot recover from one lost packet.
 
+use std::net::IpAddr;
+
 use gs_crypto::{PairingPhase, Pin};
 use gs_proto::dto::{AppList, LaunchParams, LaunchResponse};
 use gs_proto::xml::Element;
@@ -125,8 +127,8 @@ pub fn handle(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Respons
         Route::ServerChallengeResponse => server_challenge_response(state, peer),
         Route::ClientPairingSecret => client_pairing_secret(state, request, peer),
         Route::Unpair => unpair(state, request, peer),
-        Route::Launch => launch(state, request),
-        Route::Resume => resume(state, request),
+        Route::Launch => launch(state, request, peer),
+        Route::Resume => resume(state, request, peer),
         Route::Cancel => cancel(state),
     };
     let response = match result {
@@ -504,7 +506,13 @@ fn unpair(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Resp
 /// The session manager clamps the mode to the server caps (D14) and creates the
 /// `HEADLESS-*` output *before* this returns. A second concurrent launch is
 /// refused with `409` (D17), and an output-creation failure with `503`.
-fn launch(state: &DaemonState, request: &Request) -> Result<Response, HttpError> {
+///
+/// The caller's IP address is recorded as the session's owner, so the RTSP
+/// plane can pin stream ownership to the launcher instead of to whichever host
+/// sends the first RTSP request: an unpaired host polling the RTSP port must
+/// not be able to adopt a session this client launched.
+fn launch(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Response, HttpError> {
+    let owner_ip = peer.address.parse::<IpAddr>().ok();
     let params = LaunchParams::from_pairs(request.query_pairs());
     let app_id = params.appid.unwrap_or(u32::from(gs_proto::DESKTOP_APP_ID));
     state
@@ -513,13 +521,13 @@ fn launch(state: &DaemonState, request: &Request) -> Result<Response, HttpError>
     // A previous attempt that never reached PLAY (or whose client already
     // dropped) is not a stream: a retrying client replaces it instead of
     // getting "host is already streaming" forever.
-    match state.sessions().launch(&params) {
+    match state.sessions().launch(&params, owner_ip) {
         Ok(_) => {}
         Err(SessionError::Busy(_))
             if !state.sessions().has_played() || state.sessions().is_disconnected() =>
         {
             let _ = state.sessions().cancel();
-            state.sessions().launch(&params)?;
+            state.sessions().launch(&params, owner_ip)?;
         }
         Err(error) => return Err(error.into()),
     }
@@ -532,9 +540,13 @@ fn launch(state: &DaemonState, request: &Request) -> Result<Response, HttpError>
 }
 
 /// `GET /resume` — resume a paused session (M2-T8).
-fn resume(state: &DaemonState, request: &Request) -> Result<Response, HttpError> {
+///
+/// The caller's IP is recorded like on [`launch`] when this call establishes
+/// the session; resuming an already live session leaves its owner untouched.
+fn resume(state: &DaemonState, request: &Request, peer: Peer<'_>) -> Result<Response, HttpError> {
+    let owner_ip = peer.address.parse::<IpAddr>().ok();
     let params = LaunchParams::from_pairs(request.query_pairs());
-    state.sessions().resume(&params)?;
+    state.sessions().resume(&params, owner_ip)?;
     Ok(xml_response(gs_proto::wire::launch_response(
         &LaunchResponse::new(
             &state.config().local_ip.to_string(),
@@ -627,7 +639,7 @@ mod tests {
     use crate::state::{NullEventSink, ServerConfig};
     use gs_crypto::{Identity, TrustStore};
     use std::net::Ipv4Addr;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
     /// The fingerprint of the client seeded into a trusted trust store.
@@ -700,7 +712,10 @@ mod tests {
         outcome: Result<crate::LaunchOutcome, SessionError>,
     ) -> (TempDir, DaemonState) {
         let (dir, state, _trust) = state_with_trust();
-        let state = state.with_sessions(Arc::new(StubSessions { outcome }));
+        let state = state.with_sessions(Arc::new(StubSessions {
+            outcome,
+            owners: Mutex::new(Vec::new()),
+        }));
         (dir, state)
     }
 
@@ -1106,6 +1121,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn launch_records_the_caller_as_the_session_owner() {
+        // The RTSP plane pins stream ownership to the HTTPS peer that
+        // launched the session, so `/launch` must forward the peer's IP
+        // instead of leaving the pin to whichever host sends the first RTSP
+        // request.
+        let (_dir, state, _trust) = state_with_trust();
+        let stub = Arc::new(StubSessions {
+            outcome: Ok(crate::LaunchOutcome {
+                mode: gs_proto::StreamMode {
+                    width: 1280,
+                    height: 720,
+                    fps: 60,
+                },
+                session_url: String::new(),
+            }),
+            owners: Mutex::new(Vec::new()),
+        });
+        let state = state.with_sessions(Arc::clone(&stub) as Arc<dyn crate::SessionController>);
+        let mut request = request("GET", "/launch", "");
+        request.query = String::from("appid=1&mode=1280x720x60");
+        let response = handle(&state, &request, trusted_peer());
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            *stub.owners.lock().unwrap(),
+            vec![Some(IpAddr::from([10, 0, 0, 2]))]
+        );
+    }
+
     fn protocol_status(response: &Response) -> String {
         let text = String::from_utf8(response.body.clone()).unwrap();
         let doc = Element::parse(&text).unwrap();
@@ -1139,17 +1183,21 @@ mod tests {
         assert_eq!(protocol_status(&response), "503");
     }
 
-    /// A [`crate::SessionController`] with a fixed result.
+    /// A [`crate::SessionController`] with a fixed result, recording the
+    /// owner IP each launch was given.
     #[derive(Debug)]
     struct StubSessions {
         outcome: Result<crate::LaunchOutcome, SessionError>,
+        owners: Mutex<Vec<Option<IpAddr>>>,
     }
 
     impl crate::SessionController for StubSessions {
         fn launch(
             &self,
             _params: &gs_proto::dto::LaunchParams,
+            owner_ip: Option<IpAddr>,
         ) -> Result<crate::LaunchOutcome, SessionError> {
+            self.owners.lock().unwrap().push(owner_ip);
             self.outcome.clone()
         }
 

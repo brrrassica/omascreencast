@@ -15,6 +15,8 @@
 //! the session's business, so the handler forwards the raw [`LaunchParams`] and
 //! trusts the returned [`LaunchOutcome::mode`].
 
+use std::net::IpAddr;
+
 use gs_proto::StreamMode;
 use gs_proto::dto::LaunchParams;
 
@@ -43,19 +45,38 @@ pub enum SessionError {
 pub trait SessionController: std::fmt::Debug + Send + Sync {
     /// Start a session for `params`, creating the output before returning.
     ///
+    /// `owner_ip` is the IP address of the HTTPS peer that issued the request,
+    /// when it could be parsed. The RTSP plane pins stream ownership to this
+    /// launcher rather than to whichever host sends the first RTSP request,
+    /// so an unpaired host polling the RTSP port cannot adopt a session
+    /// another client launched. `None` keeps the historical first-request
+    /// pin for callers that carry no peer address (tests, synthetic paths).
+    ///
     /// # Errors
     ///
     /// [`SessionError::Busy`] when a session is already active,
     /// [`SessionError::Unavailable`] when the output cannot be created.
-    fn launch(&self, params: &LaunchParams) -> Result<LaunchOutcome, SessionError>;
+    fn launch(
+        &self,
+        params: &LaunchParams,
+        owner_ip: Option<IpAddr>,
+    ) -> Result<LaunchOutcome, SessionError>;
 
     /// Resume a paused session, or start one when none exists.
+    ///
+    /// `owner_ip` means the same as in [`Self::launch`] and is recorded only
+    /// when this call establishes the session; a resume of an already live
+    /// session leaves its owner untouched.
     ///
     /// # Errors
     ///
     /// As [`Self::launch`].
-    fn resume(&self, params: &LaunchParams) -> Result<LaunchOutcome, SessionError> {
-        self.launch(params)
+    fn resume(
+        &self,
+        params: &LaunchParams,
+        owner_ip: Option<IpAddr>,
+    ) -> Result<LaunchOutcome, SessionError> {
+        self.launch(params, owner_ip)
     }
 
     /// Tear down the active session, if any.
@@ -102,7 +123,11 @@ pub trait SessionController: std::fmt::Debug + Send + Sync {
 pub struct NullSessions;
 
 impl SessionController for NullSessions {
-    fn launch(&self, _params: &LaunchParams) -> Result<LaunchOutcome, SessionError> {
+    fn launch(
+        &self,
+        _params: &LaunchParams,
+        _owner_ip: Option<IpAddr>,
+    ) -> Result<LaunchOutcome, SessionError> {
         Err(SessionError::Unavailable(String::from(
             "this daemon was built without a session manager",
         )))

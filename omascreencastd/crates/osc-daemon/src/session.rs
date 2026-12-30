@@ -19,6 +19,7 @@
 //! permanently busy state (the output becomes an orphan for M6-T1 to reconcile,
 //! not a lock on the session slot).
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -98,6 +99,15 @@ pub struct ActiveSession {
     pub rikeyid: Option<u32>,
     /// Whether RTSP `PLAY` started the media pipeline for this session.
     pub played: bool,
+    /// The IP of the HTTPS peer that launched the session, when the request
+    /// carried a parseable address.
+    ///
+    /// The RTSP plane pins stream ownership to this launcher instead of to
+    /// whichever host sends the first RTSP request, so an unpaired host
+    /// polling the RTSP port cannot adopt a session another client launched.
+    /// `None` keeps the historical first-request pin for launches that carry
+    /// no owner (tests, synthetic paths).
+    pub owner_ip: Option<IpAddr>,
 }
 
 /// How long a session may sit played without any control-channel activity
@@ -501,7 +511,11 @@ impl SessionManager {
 }
 
 impl SessionController for SessionManager {
-    fn launch(&self, params: &LaunchParams) -> Result<LaunchOutcome, SessionError> {
+    fn launch(
+        &self,
+        params: &LaunchParams,
+        owner_ip: Option<IpAddr>,
+    ) -> Result<LaunchOutcome, SessionError> {
         // Hold the slot for the whole create so two concurrent launches cannot
         // both observe an empty slot and race to create two outputs (D17).
         let mut slot = self.lock();
@@ -531,6 +545,7 @@ impl SessionController for SessionManager {
             // reads with `(int)` and reinterprets as big-endian `uint32_t`.
             rikeyid: params.rikeyid.map(|value| value as u32),
             played: false,
+            owner_ip,
         };
         *slot = Some(active.clone());
         drop(slot);
@@ -554,9 +569,15 @@ impl SessionController for SessionManager {
         })
     }
 
-    fn resume(&self, params: &LaunchParams) -> Result<LaunchOutcome, SessionError> {
+    fn resume(
+        &self,
+        params: &LaunchParams,
+        owner_ip: Option<IpAddr>,
+    ) -> Result<LaunchOutcome, SessionError> {
         // A resume while a session is live is the same session: report what it
-        // already committed to rather than creating a second output.
+        // already committed to rather than creating a second output. The live
+        // session keeps its recorded owner; only a resume that establishes a
+        // session (the `launch` fall-through) records the resuming caller.
         if let Some(active) = self.active() {
             self.clear_disconnected();
             return Ok(LaunchOutcome {
@@ -564,7 +585,7 @@ impl SessionController for SessionManager {
                 session_url: String::new(),
             });
         }
-        self.launch(params)
+        self.launch(params, owner_ip)
     }
 
     fn cancel(&self) -> Result<(), SessionError> {
@@ -657,7 +678,7 @@ mod tests {
     #[test]
     fn a_launch_creates_one_output_at_the_clamped_mode() {
         let (outputs, manager) = manager(false);
-        let outcome = manager.launch(&params("3840x2160x120")).unwrap();
+        let outcome = manager.launch(&params("3840x2160x120"), None).unwrap();
         assert_eq!(outcome.mode.to_wire(), "3840x2160x30");
         assert_eq!(outputs.created.load(Ordering::SeqCst), 1);
         let active = manager.active().unwrap();
@@ -668,23 +689,23 @@ mod tests {
     #[test]
     fn an_absent_mode_falls_back_to_the_default() {
         let (_outputs, manager) = manager(false);
-        let outcome = manager.launch(&LaunchParams::default()).unwrap();
+        let outcome = manager.launch(&LaunchParams::default(), None).unwrap();
         assert_eq!(outcome.mode, DEFAULT_MODE);
     }
 
     #[test]
     fn a_second_launch_is_refused_while_one_is_active() {
         let (_outputs, manager) = manager(false);
-        manager.launch(&params("1280x720x60")).unwrap();
-        let second = manager.launch(&params("1920x1080x60"));
+        manager.launch(&params("1280x720x60"), None).unwrap();
+        let second = manager.launch(&params("1920x1080x60"), None);
         assert!(matches!(second, Err(SessionError::Busy(_))));
     }
 
     #[test]
     fn resume_reports_the_live_session_rather_than_creating_another() {
         let (outputs, manager) = manager(false);
-        let first = manager.launch(&params("1280x720x60")).unwrap();
-        let resumed = manager.resume(&params("1920x1080x60")).unwrap();
+        let first = manager.launch(&params("1280x720x60"), None).unwrap();
+        let resumed = manager.resume(&params("1920x1080x60"), None).unwrap();
         assert_eq!(resumed.mode, first.mode);
         assert_eq!(outputs.created.load(Ordering::SeqCst), 1);
     }
@@ -692,14 +713,14 @@ mod tests {
     #[test]
     fn resume_starts_a_session_when_none_is_live() {
         let (outputs, manager) = manager(false);
-        manager.resume(&params("1280x720x60")).unwrap();
+        manager.resume(&params("1280x720x60"), None).unwrap();
         assert_eq!(outputs.created.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn cancel_removes_exactly_the_output_it_created_and_frees_the_slot() {
         let (outputs, manager) = manager(false);
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         manager.cancel().unwrap();
         assert_eq!(
             outputs.removed.lock().unwrap().as_slice(),
@@ -707,7 +728,7 @@ mod tests {
         );
         assert!(!manager.is_streaming());
         // The slot is free again.
-        assert!(manager.launch(&params("1920x1080x60")).is_ok());
+        assert!(manager.launch(&params("1920x1080x60"), None).is_ok());
     }
 
     #[test]
@@ -717,7 +738,7 @@ mod tests {
         let outputs = Arc::new(FakeOutputs::default());
         let manager = SessionManager::with_state(outputs, IpcHub::new(), Some(path.clone()));
 
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         let record = state::load(&path).unwrap();
         assert_eq!(record.active.unwrap().name, "HEADLESS-1");
         assert_eq!(record.owned_outputs, [String::from("HEADLESS-1")]);
@@ -731,7 +752,7 @@ mod tests {
     #[test]
     fn a_disconnected_session_is_reaped_after_the_grace_window() {
         let (outputs, manager) = manager(false);
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         let now = Instant::now();
         manager.mark_disconnected(now);
         assert!(!manager.reap(now + Duration::from_secs(29), Duration::from_secs(30)));
@@ -747,7 +768,9 @@ mod tests {
     #[test]
     fn the_remove_policy_reaps_immediately_and_keep_waits() {
         let (outputs, remove_manager) = manager(false);
-        remove_manager.launch(&params("1920x1080x60")).unwrap();
+        remove_manager
+            .launch(&params("1920x1080x60"), None)
+            .unwrap();
         let now = Instant::now();
         remove_manager.set_drop_policy(DropPolicy::Remove);
         remove_manager.mark_disconnected(now);
@@ -759,7 +782,7 @@ mod tests {
         );
 
         let (_outputs, keep_manager) = manager(false);
-        keep_manager.launch(&params("1920x1080x60")).unwrap();
+        keep_manager.launch(&params("1920x1080x60"), None).unwrap();
         keep_manager.set_drop_policy(DropPolicy::Keep);
         keep_manager.mark_disconnected(now);
         assert!(!keep_manager.reap(now + Duration::from_secs(29), Duration::from_secs(30)));
@@ -777,10 +800,10 @@ mod tests {
     #[test]
     fn a_resume_clears_the_reconnect_window() {
         let (_outputs, manager) = manager(false);
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         let now = Instant::now();
         manager.mark_disconnected(now);
-        manager.resume(&params("1920x1080x60")).unwrap();
+        manager.resume(&params("1920x1080x60"), None).unwrap();
         assert!(!manager.reap(now + Duration::from_secs(60), Duration::from_secs(30)));
         assert!(manager.is_streaming());
     }
@@ -788,7 +811,7 @@ mod tests {
     #[test]
     fn reaping_without_a_disconnect_is_a_no_op() {
         let (_outputs, manager) = manager(false);
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         assert!(!manager.reap(Instant::now(), Duration::from_secs(0)));
         assert!(manager.is_streaming());
     }
@@ -801,12 +824,12 @@ mod tests {
         // cancel B (or emit A's terminal phase for it) when the name does
         // not match.
         let (outputs, manager) = manager(false);
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         manager.mark_disconnected(Instant::now());
         // A is gone and B owns the slot, exactly as the interleaving
         // between reap's expiry check and cancel step would produce.
         manager.cancel().unwrap();
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         assert_eq!(manager.active().unwrap().output, "HEADLESS-2");
 
         assert!(!manager.cancel_matching("HEADLESS-1"));
@@ -835,7 +858,7 @@ mod tests {
         // reap must not report anything and must not leave the stale
         // reconnect marker behind.
         let (outputs, manager) = manager(false);
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         let now = Instant::now();
         manager.mark_disconnected(now);
         manager.cancel().unwrap();
@@ -897,7 +920,7 @@ mod tests {
     #[test]
     fn a_session_played_without_any_control_activity_is_treated_as_disconnected() {
         let (outputs, manager) = manager(false);
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         manager.mark_played();
         let after_play = Instant::now();
         // Still inside the window: nothing happens.
@@ -922,14 +945,14 @@ mod tests {
         );
         // The play clock is cleared with the slot, so a fresh session does
         // not inherit the countdown.
-        assert!(manager.launch(&params("1920x1080x60")).is_ok());
+        assert!(manager.launch(&params("1920x1080x60"), None).is_ok());
         assert!(!manager.is_disconnected());
     }
 
     #[test]
     fn a_session_with_control_activity_after_the_play_is_left_alone() {
         let (_outputs, manager) = manager(false);
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         manager.mark_played();
         // The client connected before the play and pings again after it.
         manager.mark_control_activity(Instant::now() - Duration::from_secs(10));
@@ -946,7 +969,7 @@ mod tests {
     #[test]
     fn a_session_that_never_played_is_never_reaped_for_the_missing_control_channel() {
         let (_outputs, manager) = manager(false);
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         let now = Instant::now();
         assert!(!manager.reap(
             now + PLAYED_WITHOUT_CONTROL_TIMEOUT * 2,
@@ -976,7 +999,7 @@ mod tests {
         assert!(!cancelled.load(Ordering::SeqCst));
         // A real cancellation reaches the hook, which is how the streaming
         // side learns to signal its capture run.
-        manager.launch(&params("1920x1080x60")).unwrap();
+        manager.launch(&params("1920x1080x60"), None).unwrap();
         manager.cancel().unwrap();
         assert!(cancelled.load(Ordering::SeqCst));
     }
@@ -984,7 +1007,7 @@ mod tests {
     #[test]
     fn a_failed_output_creation_is_unavailable_not_busy() {
         let (_outputs, manager) = manager(true);
-        let result = manager.launch(&params("1920x1080x60"));
+        let result = manager.launch(&params("1920x1080x60"), None);
         assert!(matches!(result, Err(SessionError::Unavailable(_))));
         // The slot never became occupied.
         assert!(!manager.is_streaming());
