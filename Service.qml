@@ -539,6 +539,11 @@ Item {
     }
     if (legacyTransport || !legacyActive) return
     legacyActive = false
+    // Leaving legacy also disarms any promised auto-reconnect: its
+    // reconnectTimer would fire into connectDevice (now transport-gated),
+    // and a refused disconnect must not be able to leave it armed.
+    reconnectTimer.stop()
+    pendingReconnectDevice = null
     // Leaving the Chromecast transport orphans a live cast: the engine that
     // owns the session is being stopped, so stop the cast through the
     // normal disconnect path instead of leaving a frozen fictitious
@@ -882,6 +887,7 @@ Item {
   // by an early-return guard (no device, busy, or an active session). The IPC
   // start handler relies on this to report failure instead of a false success.
   function connectDevice(device, options, retry) {
+    if (!legacyTransport) return false
     if (!device || sessionBusy) return false
     if (casting) {
       lastError = "Disconnect the active session first"
