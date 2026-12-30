@@ -171,6 +171,18 @@ Item {
   property string gsPhase: ""
   property string gsSession: ""
   property string gsDetail: ""
+  onGsSessionChanged: {
+    // A reconcile deferred because the daemon session was still live runs
+    // once that session clears (see syncTransport).
+    if (gsSession !== "" || !deferredReconcile) return
+    deferredReconcile = false
+    reconcileSession()
+  }
+  // Set by syncTransport when the daemon session is live at the moment the
+  // legacy engine starts; the reconcile must wait until gsSession clears,
+  // or session.py would classify the daemon's own HEADLESS output as an
+  // orphan and offer a cleanup that yanks a live stream.
+  property bool deferredReconcile: false
   // Elapsed anchor for the daemon session: the phase event carries no
   // timestamp, so the first event naming the output is recorded here.
   property real gsSessionStartedAt: 0
@@ -539,7 +551,13 @@ Item {
     if (legacyTransport && !legacyActive) {
       legacyActive = true
       runDoctor()
-      reconcileSession()
+      // When a daemon session is still live, the queued gameStream shutdown
+      // has not finished yet: reconciling now would classify the daemon's
+      // own HEADLESS output as an orphan (unknown pid, not a cast_engine
+      // pid). Defer until gsSession clears instead; an empty gsSession
+      // behaves as before.
+      if (String(gsSession) !== "") deferredReconcile = true
+      else reconcileSession()
       return
     }
     if (legacyTransport || !legacyActive) return
