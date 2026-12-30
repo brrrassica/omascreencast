@@ -983,8 +983,16 @@ Item {
   }
 
   // Volume / media keys over the Cast receiver (works for plain Chromecasts).
+  // One command at a time: castRemoteProc is the busy gate, and a command
+  // arriving while a send is in flight is dropped — say so instead of
+  // swallowing it.
   function sendCastRemote(command) {
-    if (remoteTargetHost === "" || castRemoteProc.running) return
+    if (remoteTargetHost === "") return
+    if (castRemoteProc.running) {
+      remoteNotice = "previous key still sending"
+      return
+    }
+    remoteNotice = ""
     castRemoteProc.command = [pythonPath, castEngine, "remote", "--host", remoteTargetHost, String(command)]
     castRemoteProc.running = true
   }
@@ -1611,6 +1619,26 @@ Item {
           root.notify(Model.tr(root.uiLanguage, "remote_unreachable"), ev.detail, "critical")
         }
       }
+    }
+    onExited: {
+      // The busy gate is castRemoteProc.running itself; release the
+      // queued-press hint once no send is in flight, mirroring keyProc.
+      if (root.remoteNotice === "previous key still sending") root.remoteNotice = ""
+    }
+  }
+
+  // A hung pychromecast connect would latch the cast remote's busy gate and
+  // silently brick volume / media keys for the whole shell session. Give one
+  // remote command 30 s, then kill it and say why, mirroring keySendWatchdog.
+  Timer {
+    id: castRemoteWatchdog
+    interval: 30000
+    repeat: false
+    running: castRemoteProc.running
+    onTriggered: {
+      if (!castRemoteProc.running) return
+      castRemoteProc.signal("SIGKILL")
+      root.remoteNotice = "key send timed out"
     }
   }
 
