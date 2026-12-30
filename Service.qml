@@ -1878,6 +1878,21 @@ Item {
     }
   }
 
+  // A hung `session.py status` (wedged flock) would latch statusProc.running
+  // forever, and refreshSession's busy gate would then refuse every later
+  // poll for the rest of the shell session. Give one status poll 30 s, then
+  // kill it, mirroring the other watchdogs. statusProc sets no latch of its
+  // own (sessionBusy is untouched; the gate is running itself, which
+  // releases on kill), and its stdout collector is harmless on an empty or
+  // partial stream: parseSession returns ok:false and the handler returns.
+  Timer {
+    id: statusWatchdog
+    interval: 30000
+    repeat: false
+    running: statusProc.running
+    onTriggered: if (statusProc.running) statusProc.signal("SIGKILL")
+  }
+
   Process {
     id: reconcileProc
     stdout: StdioCollector {
