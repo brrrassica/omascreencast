@@ -502,6 +502,20 @@ Item {
       if (String(event.session || "") !== "" && String(gsSession) === "")
         gsSessionStartedAt = Date.now()
       else if (String(event.session || "") === "") gsSessionStartedAt = 0
+      var previousPhase = String(gsPhase || "")
+      // The legacy transport notifies on start, error and unexpected drop;
+      // the daemon transport silently updated the card, so a closed panel
+      // gave no sign that a cast had started or that the TV had dropped.
+      // Notify only on transitions, and only for drops (a user stop emits
+      // stopped/idle).
+      if (event.phase === "casting" && previousPhase !== "casting")
+        notify(Model.tr(uiLanguage, "connected"), String(event.session || ""), "normal")
+      else if (event.phase === "error" && previousPhase !== "error")
+        notify(Model.tr(uiLanguage, "cast_failed"),
+               String(event.detail || ""), "critical")
+      else if (event.phase === "disconnected" && previousPhase !== "disconnected")
+        notify(Model.tr(uiLanguage, "tv_disconnected"),
+               String(event.detail || event.session || ""), "normal")
       gsPhase = event.phase
       gsSession = event.session
       gsDetail = event.detail
@@ -1413,6 +1427,17 @@ Item {
     id: daemonProc
     command: ["sh", root.daemonScript, "serve"]
     running: false
+    stderr: StdioCollector {
+      // Without this, a startup failure (no XDG_RUNTIME_DIR, a taken port,
+      // no VAAPI) surfaced only as "host daemon exited (N)": the binary's
+      // precise diagnostic was swallowed.
+      onStreamFinished: {
+        var text = String(this.text || "").trim()
+        if (text === "") return
+        var lines = text.split("\n")
+        root.gsNotice = String(lines[lines.length - 1] || "").trim()
+      }
+    }
     onExited: (exitCode) => {
       if (exitCode !== 0) root.gsNotice = "host daemon exited (" + exitCode + ")"
       // A user-initiated stop, or the socket guard exiting because another
