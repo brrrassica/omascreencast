@@ -238,6 +238,21 @@ def _parse_lua_string(raw: str) -> tuple[str, int] | None:
         char = raw[i]
         if char == "\\" and i + 1 < len(raw):
             nxt = raw[i + 1]
+            if nxt.isdigit():
+                # Lua decimal escape: up to three digits. Our renderer always
+                # emits three, so a following digit is never absorbed.
+                digits = raw[i + 1:i + 4]
+                take = 0
+                while take < len(digits) and digits[take].isdigit():
+                    take += 1
+                if take == 0:
+                    return None
+                value = int(digits[:take])
+                if value > 255:
+                    return None
+                out.append(chr(value))
+                i += 1 + take
+                continue
             out.append({"n": "\n", "r": "\r", "t": "\t"}.get(nxt, nxt))
             i += 2
             continue
@@ -407,11 +422,22 @@ def parse_rules(text: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 # Validation + rendering
 # ---------------------------------------------------------------------------
+def _has_forbidden_char(text: str) -> bool:
+    """True when a string literal would be unsafe or unreadable in Lua.
+
+    Quotes and backslashes cannot be escaped reliably in every hand-edited
+    consumer, and C0 control characters (plus DEL) would corrupt monitors.lua
+    even through the ``\\ddd`` escape the renderer emits.
+    """
+    return (any(ch in text for ch in "\"'\\")
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text))
+
+
 def _validate_output(value) -> str:
     text = str(value)
     if not text or len(text) > 128:
         raise ConfigError(f"invalid output selector: {text!r}")
-    if any(ch in text for ch in "\"'\\\n\r\t"):
+    if _has_forbidden_char(text):
         raise ConfigError(f"invalid output selector: {text!r}")
     # `desc:<free text>` is allowed; a plain output name is stricter.
     if text.startswith("desc:"):
@@ -462,7 +488,7 @@ def validate_field(key: str, value):
         return value
     if key == "mirror":
         mirror = str(value)
-        if any(ch in mirror for ch in "\"'\\\n\r\t"):
+        if _has_forbidden_char(mirror):
             raise ConfigError(f"invalid mirror target: {mirror!r}")
         return mirror
     raise ConfigError(f"unknown monitor field: {key!r}")
@@ -493,9 +519,30 @@ def _fmt_number(value) -> str:
     return str(int(number)) if number.is_integer() else str(number)
 
 
+def _lua_string(value) -> str:
+    """Render a Lua 5.3 double-quoted string literal.
+
+    json.dumps would emit ``\\uXXXX`` for control characters, which is not
+    valid Lua (it needs ``\\ddd`` or ``\\u{...}``), so control bytes are
+    rendered as three-digit decimal escapes instead — always three digits, so
+    a following digit can never be absorbed into the escape.
+    """
+    escapes = {"\"": "\\\"", "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    out = ['"']
+    for char in str(value):
+        if char in escapes:
+            out.append(escapes[char])
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            out.append(f"\\{ord(char):03d}")
+        else:
+            out.append(char)
+    out.append('"')
+    return "".join(out)
+
+
 def render_value(key: str, value) -> str:
     if key in ("output", "mode", "position", "mirror"):
-        return json.dumps(str(value), ensure_ascii=False)
+        return _lua_string(value)
     if key == "scale":
         return _fmt_number(value)
     if key == "transform":

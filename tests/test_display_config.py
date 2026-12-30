@@ -277,6 +277,43 @@ hl.monitor({
             'position = "1920x0", scale = 1, disabled = false })',
         )
 
+    def test_string_values_round_trip_every_emitted_escape(self):
+        # Every escape form the renderer can emit must read back to the
+        # original string: json-style \uXXXX is not valid Lua 5.3, so control
+        # bytes are rendered as three-digit decimal escapes instead.
+        samples = [
+            "plain", "desc:Lenovo Group Limited 0x4169", "ä-ö",
+            'has "quote"', "has \\backslash", "line\nbreak", "cr\rhere",
+            "tab\there", "\x01 control", "\x7f delete", "\x1b[31m",
+        ]
+        for value in samples:
+            for key in ("output", "mode", "position", "mirror"):
+                rendered = self.dc.render_value(key, value)
+                self.assertEqual(
+                    self.dc._parse_lua_string(rendered), (value, len(rendered)),
+                    (key, value),
+                )
+
+    def test_rendered_rule_reparses_with_the_same_fields(self):
+        fields = {
+            "output": "eDP-1", "mode": "1920x1080@60", "position": "13x1080",
+            "scale": 1, "transform": 0, "disabled": False, "mirror": "",
+        }
+        source = self.dc.render_rule(fields)
+        parsed = self.dc.parse_rules(source)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["fields"], fields)
+        self.assertEqual(parsed[0]["nonLiteral"], [])
+
+    def test_control_characters_reach_the_parser_as_decimal_escapes(self):
+        # A control byte must not corrupt monitors.lua: it is emitted as an
+        # escape (never raw), and the escape is never absorbed into a
+        # following digit.
+        for value in ("\x01", "\x01x", "\x0b", "\x7f"):
+            rendered = self.dc.render_value("mirror", value)
+            self.assertNotIn(value, rendered)
+            self.assertEqual(self.dc._parse_lua_string(rendered)[0], value)
+
 
 class ValidationTest(unittest.TestCase):
     def setUp(self):
@@ -296,6 +333,18 @@ class ValidationTest(unittest.TestCase):
         ):
             with self.assertRaises(self.dc.ConfigError):
                 self.dc.normalize_rule(rule)
+
+    def test_control_characters_are_rejected_in_string_fields(self):
+        # Beyond quote/backslash/newline/CR/tab, every other C0 control byte
+        # (and DEL) must also fail validation: they would corrupt the rendered
+        # Lua file even through the decimal escape the renderer emits.
+        for value in ("\x00", "\x01x", "\x0b", "\x1f", "\x7f", "\n", "\r", "\t"):
+            with self.assertRaises(self.dc.ConfigError):
+                self.dc.validate_field("mirror", f"eDP-1{value}")
+            with self.assertRaises(self.dc.ConfigError):
+                self.dc._validate_output(f"desc:bad{value}")
+            with self.assertRaises(self.dc.ConfigError):
+                self.dc.validate_field("output", f"HEADLESS{value}")
 
     def test_desc_selector_is_allowed(self):
         self.assertEqual(
