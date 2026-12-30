@@ -27,6 +27,14 @@ pub struct RecordedSession {
     /// The last phase the daemon reported.
     #[serde(default)]
     pub phase: String,
+    /// Fields another writer (the Python engine) put in the record.
+    ///
+    /// `session.json` is shared with `scripts/session.py`, whose identity
+    /// guards depend on `pid`/`updatedAt`/`ownedBy`. Dropping them on the
+    /// daemon's next save would silently weaken those guards, so unknown
+    /// fields are carried through verbatim.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Everything `session.json` holds.
@@ -38,6 +46,9 @@ pub struct SessionRecord {
     /// Outputs this host created and has not yet removed.
     #[serde(default, rename = "ownedOutputs")]
     pub owned_outputs: Vec<String>,
+    /// Fields this writer does not understand, carried through verbatim.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The default `session.json` path, matching v0.1.x:
@@ -80,9 +91,11 @@ pub fn load(path: &Path) -> io::Result<SessionRecord> {
 /// already taken — a stale tmp, or a planted symlink — fails creation and
 /// a fresh name is tried instead. The rename keeps the write atomic.
 ///
-/// Permissions: the temporary is created the way `std::fs::write` created
-/// it before (`0666 & ~umask`, typically `0644`); the mode behaviour of
-/// existing state files is unchanged by this fix.
+/// Permissions: the temporary is created `0600`, matching the Python
+/// writer in `scripts/_atomic.py`. Every reader (the daemon, `session.py`,
+/// the QML service through the CLI) runs as the same user, so tightening
+/// the mode exposes nothing and stops another local user from reading the
+/// owner's session record.
 ///
 /// # Errors
 ///
@@ -169,6 +182,8 @@ fn open_temp(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
+        // `0600`: same-user readers only, matching the Python state writer.
+        options.mode(0o600);
         // Linux `O_NOFOLLOW` (0o400000): the open fails with ELOOP instead
         // of following a symlink planted at this predictable name.
         options.custom_flags(0o4_00000);
@@ -198,8 +213,10 @@ mod tests {
                 name: String::from("HEADLESS-1"),
                 mode: String::from("1920x1080x60"),
                 phase: String::from("casting"),
+                extra: Default::default(),
             }),
             owned_outputs: vec![String::from("HEADLESS-1")],
+            extra: Default::default(),
         };
         save(&path, &record).unwrap();
         assert_eq!(load(&path).unwrap(), record);
@@ -248,8 +265,10 @@ mod tests {
                 name: String::from("HEADLESS-1"),
                 mode: String::from("1280x720x30"),
                 phase: String::from("casting"),
+                extra: Default::default(),
             }),
             owned_outputs: vec![String::from("HEADLESS-1")],
+            extra: Default::default(),
         };
         // Exclusive creation refuses the taken name, a fresh tmp is used,
         // and the record still lands.
@@ -282,5 +301,60 @@ mod tests {
         // The environment is process-global, so this only asserts the shape.
         let path = state_path().unwrap();
         assert!(path.ends_with("omascreencast/session.json"));
+    }
+
+    #[test]
+    fn unknown_fields_from_another_writer_survive_a_save() {
+        // The Python engine shares this file and its identity guards read
+        // pid/updatedAt; rewriting the record must not silently drop them.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "active": {"pid": 4242, "output": "HEADLESS-7", "mode": "1280x720x60",
+                           "phase": "casting", "updatedAt": "2026-12-30T00:00:00Z"},
+                "ownedOutputs": ["HEADLESS-7"],
+                "version": 1,
+                "extraTop": {"kept": true}
+            }"#,
+        )
+        .unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"pid\": 4242"), "{text}");
+        assert!(text.contains("2026-12-30T00:00:00Z"), "{text}");
+        assert!(text.contains("\"version\": 1"), "{text}");
+        assert!(text.contains("\"extraTop\""), "{text}");
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_fresh_record_is_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save(&path, &SessionRecord::default()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_existing_record_is_tightened_on_save() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save(&path, &SessionRecord::default()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

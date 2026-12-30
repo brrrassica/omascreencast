@@ -277,10 +277,18 @@ impl SessionManager {
                 return;
             }
         };
+        // Carry through fields another writer (the Python engine) put on the
+        // active record: its identity guards read `pid`/`updatedAt`.
+        let carried = record
+            .active
+            .as_ref()
+            .map(|recorded| recorded.extra.clone())
+            .unwrap_or_default();
         record.active = active.map(|session| RecordedSession {
             name: session.output.clone(),
             mode: session.mode.to_wire(),
             phase: String::from("casting"),
+            extra: carried,
         });
         if let Some(session) = active
             && !record.owned_outputs.contains(&session.output)

@@ -177,8 +177,10 @@ mod tests {
                     name: String::from("HEADLESS-1"),
                     mode: String::from("1920x1080x60"),
                     phase: String::from("casting"),
+                    extra: Default::default(),
                 }),
                 owned_outputs: vec![String::from("HEADLESS-1")],
+                extra: Default::default(),
             },
         );
         let report = reconcile(&outputs, &path).unwrap();
@@ -201,8 +203,10 @@ mod tests {
                     name: String::from("HEADLESS-2"),
                     mode: String::from("1280x720x60"),
                     phase: String::from("casting"),
+                    extra: Default::default(),
                 }),
                 owned_outputs: vec![String::from("HEADLESS-2")],
+                extra: Default::default(),
             },
         );
         let report = reconcile(&outputs, &path).unwrap();
@@ -220,6 +224,7 @@ mod tests {
             &SessionRecord {
                 active: None,
                 owned_outputs: vec![String::from("HEADLESS-3")],
+                extra: Default::default(),
             },
         );
         let report = reconcile(&outputs, &path).unwrap();
@@ -253,6 +258,7 @@ mod tests {
             &SessionRecord {
                 active: None,
                 owned_outputs: vec![String::from("HEADLESS-4")],
+                extra: Default::default(),
             },
         );
         let report = reconcile(&outputs, &path).unwrap();
