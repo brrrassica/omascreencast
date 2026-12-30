@@ -152,19 +152,33 @@ fn wayland() -> DoctorCheck {
 }
 
 fn hyprland() -> DoctorCheck {
-    let ok = std::process::Command::new("hyprctl")
+    // `hyprctl` being installed and a compositor being reachable are
+    // different failures: under a plain SSH login the binary exists but
+    // HYPRLAND_INSTANCE_SIGNATURE is unset. Report the command's own reason.
+    match std::process::Command::new("hyprctl")
         .arg("version")
         .output()
-        .is_ok_and(|output| output.status.success());
-    check(
-        "hyprland",
-        ok,
-        if ok {
-            String::from("hyprctl available")
-        } else {
-            String::from("hyprctl not found")
-        },
-    )
+    {
+        Ok(output) if output.status.success() => {
+            check("hyprland", true, String::from("hyprctl available"))
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = stderr
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map_or_else(
+                    || String::from("hyprctl failed; is this a Hyprland session?"),
+                    str::to_owned,
+                );
+            check("hyprland", false, reason)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            check("hyprland", false, String::from("hyprctl not found"))
+        }
+        Err(error) => check("hyprland", false, format!("hyprctl could not run: {error}")),
+    }
 }
 
 fn data_directory(paths: &IdentityPaths) -> DoctorCheck {
