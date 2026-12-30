@@ -649,7 +649,8 @@ def segmenter(proc: subprocess.Popen, buf: HlsBuffer, log: logging.Logger,
 
 
 def guarded_segmenter(proc, buf, log: logging.Logger,
-                      debug_dir: Path | None = None) -> None:
+                      debug_dir: Path | None = None,
+                      stream_record: dict | None = None) -> None:
     """Run segmenter(), but never let a crash kill the reader thread silently.
 
     A dead segmenter stops draining proc.stdout: the pipe fills, the capture
@@ -666,7 +667,15 @@ def guarded_segmenter(proc, buf, log: logging.Logger,
         try:
             emit({"type": "phase", "phase": "error",
                   "detail": "segmenter failed"})
-            session_state.mark_stopped("error")
+            if stream_record is not None:
+                # Identity-guarded: a crash late in the run must not stamp a
+                # concurrent create's fresh record pid-less "error".
+                session_state.mark_stopped_if(stream_record, "error")
+            else:
+                # No startup snapshot is available yet (the guard is only
+                # exercised outside cmd_stream), so the unguarded write is
+                # the only option here.
+                session_state.mark_stopped("error")
         except Exception:  # noqa: BLE001 - reporting is best-effort
             log.exception("could not report the segmenter failure")
         finally:
@@ -1775,7 +1784,8 @@ def cmd_stream(args: argparse.Namespace) -> int:
     if not args.device and not args.host:
         emit({"type": "phase", "phase": "error", "detail": "one of --device or --host is required"})
         # #94/#98: keep the session record in agreement with the terminal event.
-        session_state.mark_stopped("error")
+        # Identity-guarded: never stamp a concurrent create's fresh record.
+        session_state.mark_stopped_if(stream_record, "error")
         return 1
 
     try:
@@ -1783,7 +1793,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
     except ImportError as exc:
         log.error("pychromecast unavailable: %s", exc)
         emit({"type": "phase", "phase": "error", "detail": f"pychromecast not available: {exc}"})
-        session_state.mark_stopped("error")
+        session_state.mark_stopped_if(stream_record, "error")
         return 1
 
     emit({"type": "phase", "phase": "starting", "detail": "preparing pipeline"})
@@ -1806,7 +1816,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
         # "could not start capture pipeline" from Popen.
         log.error("%s", exc)
         emit({"type": "phase", "phase": "error", "detail": str(exc)})
-        session_state.mark_stopped("error")
+        session_state.mark_stopped_if(stream_record, "error")
         return 1
     log.info("capture backend=%s render-node=%s codec=%s gop=%s", backend, render_node, codec, gop)
 
@@ -1817,7 +1827,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
     if env_error:
         log.error("%s", env_error)
         emit({"type": "phase", "phase": "error", "detail": env_error})
-        session_state.mark_stopped("error")
+        session_state.mark_stopped_if(stream_record, "error")
         return 1
 
     buf = HlsBuffer(
@@ -1923,7 +1933,8 @@ def cmd_stream(args: argparse.Namespace) -> int:
             stdout=subprocess.PIPE, stderr=stderr_target,
         )
         threading.Thread(
-            target=guarded_segmenter, args=(ff, buf, log, debug_dir), daemon=True
+            target=guarded_segmenter,
+            args=(ff, buf, log, debug_dir, stream_record), daemon=True
         ).start()
 
         # Start casting as soon as the init segment and two parts exist
@@ -2111,7 +2122,12 @@ def cmd_stop(args: argparse.Namespace) -> int:
         emit({"type": "phase", "phase": "error", "detail": f"cannot stop pid {pid}"})
         return 1
 
-    session_state.mark_stopped()
+    # Identity-guarded: the stop of the old pid can take up to ~6 s, during
+    # which a concurrent create may install a fresh record — that record must
+    # never be stamped pid-less "stopped" by this stop.
+    if not session_state.mark_stopped_if(active, "stopped"):
+        log.warning("session record changed hands; stop stamp skipped")
+        return 0
     emit({"type": "phase", "phase": "idle", "detail": "stopped"})
     return 0
 

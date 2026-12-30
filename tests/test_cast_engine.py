@@ -17,6 +17,7 @@ import importlib.util
 import io
 import json
 import logging
+import os
 import signal
 import subprocess
 import sys
@@ -1263,7 +1264,7 @@ class StreamTerminalPhaseTest(unittest.TestCase):
                 mock.patch.object(self.cast.session_state, "update_active"), \
                 mock.patch.object(self.cast.session_state, "device_info",
                                   return_value={}), \
-                mock.patch.object(self.cast.session_state, "mark_stopped") as mark_stopped, \
+                mock.patch.object(self.cast.session_state, "mark_stopped_if") as mark_stopped_if, \
                 mock.patch.object(self.cast, "resolve_codec", return_value="h264"), \
                 mock.patch.object(self.cast, "detect_render_node", return_value=""), \
                 mock.patch.object(self.cast, "detect_capture_backend",
@@ -1272,7 +1273,8 @@ class StreamTerminalPhaseTest(unittest.TestCase):
                 mock.patch.object(self.cast, "emit", side_effect=emitted.append):
             code = self.cast.cmd_stream(args)
         self.assertEqual(code, 1)
-        mark_stopped.assert_called_once_with("error")
+        mark_stopped_if.assert_called_once_with(
+            {"pid": os.getpid(), "name": "HEADLESS-1"}, "error")
         server.assert_not_called()
         self.assertTrue(any(e.get("phase") == "error" for e in emitted))
 
@@ -1336,6 +1338,79 @@ class EngineIdentityGuardTest(unittest.TestCase):
         self.state.mark_stopped("error")
         self.assertTrue(self.state.mark_stopped_if(snapshot, "stopped"))
         self.assertEqual(self.state.load()["active"]["phase"], "stopped")
+
+
+class CmdStopIdentityGuardTest(unittest.TestCase):
+    """cmd_stop must stamp only the record it read before stopping the pid.
+
+    The pre-stop snapshot is read before the up-to-~6 s stop_process wait; a
+    concurrent create installing a fresh record during that wait must never
+    be stamped pid-less "stopped" by the stop.
+    """
+
+    def setUp(self):
+        self.cast = _load()
+        self.state = self.cast.session_state
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        # Re-point and restore the shared session module's paths so a failure
+        # after cleanup surfaces loudly instead of writing real state.
+        originals = {
+            name: getattr(self.state, name)
+            for name in ("STATE_DIR", "STATE_FILE", "CONFIG_DIR",
+                         "LEGACY_RUNTIME_FILE", "DEVICE_CACHE", "STREAM_LOG")
+        }
+
+        def _restore():
+            for name, value in originals.items():
+                setattr(self.state, name, value)
+
+        self.addCleanup(_restore)
+        self.state.STATE_DIR = base / "state"
+        self.state.STATE_FILE = self.state.STATE_DIR / "session.json"
+        self.state.CONFIG_DIR = base / "config"
+        self.state.LEGACY_RUNTIME_FILE = self.state.CONFIG_DIR / "runtime.json"
+        self.state.DEVICE_CACHE = self.state.STATE_DIR / "devices.json"
+        self.state.STREAM_LOG = self.state.STATE_DIR / "stream.log"
+
+    def _run_stop(self, stop_process):
+        emitted = []
+        with mock.patch.object(self.cast, "setup_logging", return_value=mock.Mock()), \
+                mock.patch.object(self.cast.session_state,
+                                  "stop_process", side_effect=stop_process), \
+                mock.patch.object(self.cast, "emit", side_effect=emitted.append):
+            code = self.cast.cmd_stop(argparse.Namespace())
+        return code, emitted
+
+    def test_stop_does_not_stamp_a_record_taken_over_while_stopping(self):
+        self.state.update_active(
+            {"pid": 111, "name": "HEADLESS-1", "phase": "casting"})
+
+        def _takeover(pid):
+            # A concurrent create installs a fresh record while the old pid
+            # is being waited on, then the old pid exits.
+            self.state.save({"version": 1, "active": {
+                "name": "HEADLESS-1", "pid": 222, "phase": "starting"}})
+            return True
+
+        code, emitted = self._run_stop(_takeover)
+        self.assertEqual(code, 0)
+        fresh = self.state.load()["active"]
+        self.assertEqual(fresh["pid"], 222)
+        self.assertEqual(fresh["phase"], "starting")
+        # The stop cannot honestly report the session as idle either.
+        self.assertEqual(emitted, [])
+
+    def test_stop_stamps_its_own_record(self):
+        self.state.update_active(
+            {"pid": 111, "name": "HEADLESS-1", "phase": "casting"})
+        code, emitted = self._run_stop(lambda pid: True)
+        self.assertEqual(code, 0)
+        active = self.state.load()["active"]
+        self.assertIsNone(active["pid"])
+        self.assertEqual(active["phase"], "stopped")
+        self.assertTrue(any(e.get("phase") == "idle" for e in emitted))
 
 
 class CastRemoteCommandTest(unittest.TestCase):
@@ -1421,16 +1496,17 @@ class StreamEarlyFailureTerminalPhaseTest(unittest.TestCase):
         with mock.patch.object(self.cast, "setup_logging", return_value=mock.Mock()), \
                 mock.patch.object(self.cast.session_state, "update_active"), \
                 mock.patch.object(self.cast.session_state,
-                                  "mark_stopped") as mark_stopped, \
+                                  "mark_stopped_if") as mark_stopped_if, \
                 mock.patch.object(self.cast, "emit", side_effect=emitted.append):
             code = self.cast.cmd_stream(args)
-        return code, mark_stopped, emitted
+        return code, mark_stopped_if, emitted
 
     def test_missing_device_and_host_marks_stopped_error(self):
-        code, mark_stopped, emitted = self._run(self._args())
+        code, mark_stopped_if, emitted = self._run(self._args())
 
         self.assertEqual(code, 1)
-        mark_stopped.assert_called_once_with("error")
+        mark_stopped_if.assert_called_once_with(
+            {"pid": os.getpid(), "name": "HEADLESS-1"}, "error")
         self.assertTrue(any(e.get("phase") == "error" for e in emitted))
 
     def test_missing_pychromecast_marks_stopped_error(self):
@@ -1439,12 +1515,13 @@ class StreamEarlyFailureTerminalPhaseTest(unittest.TestCase):
                 mock.patch.dict(sys.modules, {"pychromecast": None}), \
                 mock.patch.object(self.cast.session_state, "update_active"), \
                 mock.patch.object(self.cast.session_state,
-                                  "mark_stopped") as mark_stopped, \
+                                  "mark_stopped_if") as mark_stopped_if, \
                 mock.patch.object(self.cast, "emit", side_effect=emitted.append):
             code = self.cast.cmd_stream(self._args(device="device-uuid"))
 
         self.assertEqual(code, 1)
-        mark_stopped.assert_called_once_with("error")
+        mark_stopped_if.assert_called_once_with(
+            {"pid": os.getpid(), "name": "HEADLESS-1"}, "error")
         self.assertTrue(any(e.get("phase") == "error" for e in emitted))
 
 
