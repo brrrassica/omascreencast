@@ -6,7 +6,7 @@
 //! attribute. Writes are atomic (temp file plus rename) so a kill can never
 //! leave a half-written record that reconciliation would misread.
 
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,18 @@ pub fn load(path: &Path) -> io::Result<SessionRecord> {
 
 /// Atomically write the record.
 ///
+/// The temporary file is created exclusively (`create_new`) and, where the
+/// OS offers it, never follows a symlink: the `<name>.tmp` sibling is a
+/// predictable name, so a local attacker who pre-plants a symlink there
+/// must not have their target clobbered (the Python side already moved to
+/// `mkstemp` in `scripts/_atomic.py` for the same reason). A name that is
+/// already taken — a stale tmp, or a planted symlink — fails creation and
+/// a fresh name is tried instead. The rename keeps the write atomic.
+///
+/// Permissions: the temporary is created the way `std::fs::write` created
+/// it before (`0666 & ~umask`, typically `0644`); the mode behaviour of
+/// existing state files is unchanged by this fix.
+///
 /// # Errors
 ///
 /// [`io::Error`] when the directory or file cannot be written.
@@ -79,9 +91,89 @@ pub fn save(path: &Path, record: &SessionRecord) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, serde_json::to_vec_pretty(record)?)?;
-    std::fs::rename(&temporary, path)
+    let bytes = serde_json::to_vec_pretty(record)?;
+    let (temporary, mut file) = create_temp(path)?;
+    let result = file
+        .write_all(&bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        // Do not leave a half-written tmp behind; the target is untouched.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Create the temporary file the record is staged in, without following
+/// anything planted at the predictable tmp name.
+///
+/// The first choice keeps the historical `<name>.tmp` sibling name. If that
+/// name is taken — a stale tmp file, or a pre-planted symlink — creation
+/// fails instead of truncating or following it, and a fresh name is tried
+/// (exclusive creation makes the fresh name impossible to lose a race for,
+/// and `O_NOFOLLOW` closes the swap-in window on Linux).
+fn create_temp(path: &Path) -> io::Result<(PathBuf, std::fs::File)> {
+    let first = path.with_extension("json.tmp");
+    match open_temp(&first) {
+        Ok(file) => Ok((first, file)),
+        Err(error) if name_unusable(&error) => {
+            // Randomized fallback names: nanoseconds plus the pid and an
+            // attempt counter, all a same-user attacker already knows but
+            // enough to sidestep whatever occupies the first name.
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.subsec_nanos())
+                .unwrap_or(0);
+            let pid = std::process::id();
+            let mut error = error;
+            for attempt in 0..8u32 {
+                let candidate = path.with_extension(format!("json.tmp.{nonce:x}-{pid}-{attempt}"));
+                match open_temp(&candidate) {
+                    Ok(file) => return Ok((candidate, file)),
+                    Err(retry) if name_unusable(&retry) => error = retry,
+                    Err(retry) => return Err(retry),
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a failed tmp creation is worth retrying under a fresh name.
+///
+/// `AlreadyExists` covers a stale tmp and a planted symlink (`O_EXCL`
+/// reports either as an existing name); the loop error covers a symlink
+/// swapped in between (`O_NOFOLLOW` reports it as `ELOOP`). Everything
+/// else — permissions, a full disk — is a real failure the caller sees.
+#[cfg(unix)]
+fn name_unusable(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AlreadyExists || error.raw_os_error() == Some(ELOOP)
+}
+
+/// `std::fs::OpenOptions` is enough on other platforms: exclusive creation
+/// still refuses to follow an existing symlink into a truncate.
+#[cfg(not(unix))]
+fn name_unusable(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AlreadyExists
+}
+
+/// `ELOOP`, the errno `O_NOFOLLOW` reports when the name is a symlink.
+#[cfg(unix)]
+const ELOOP: i32 = 40;
+
+/// Open a new temporary file exclusively, never following a symlink.
+fn open_temp(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Linux `O_NOFOLLOW` (0o400000): the open fails with ELOOP instead
+        // of following a symlink planted at this predictable name.
+        options.custom_flags(0o4_00000);
+    }
+    options.open(path)
 }
 
 #[cfg(test)]
@@ -140,6 +232,49 @@ mod tests {
         let path = dir.path().join("session.json");
         std::fs::write(&path, "{not json").unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn a_planted_symlink_at_the_tmp_name_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        // The attacker's target: a symlink at the predictable tmp name.
+        let victim = dir.path().join("secret");
+        std::fs::write(&victim, "do not clobber").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("session.json.tmp")).unwrap();
+
+        let record = SessionRecord {
+            active: Some(RecordedSession {
+                name: String::from("HEADLESS-1"),
+                mode: String::from("1280x720x30"),
+                phase: String::from("casting"),
+            }),
+            owned_outputs: vec![String::from("HEADLESS-1")],
+        };
+        // Exclusive creation refuses the taken name, a fresh tmp is used,
+        // and the record still lands.
+        save(&path, &record).unwrap();
+        assert_eq!(load(&path).unwrap(), record);
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"do not clobber",
+            "the planted symlink's target must not be clobbered"
+        );
+    }
+
+    #[test]
+    fn a_stale_tmp_file_is_not_truncated_by_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let stale = dir.path().join("session.json.tmp");
+        std::fs::write(&stale, "stale tmp").unwrap();
+        save(&path, &SessionRecord::default()).unwrap();
+        assert_eq!(
+            std::fs::read(&stale).unwrap(),
+            b"stale tmp",
+            "a save must not write through a name it does not own"
+        );
+        assert_eq!(load(&path).unwrap(), SessionRecord::default());
     }
 
     #[test]
