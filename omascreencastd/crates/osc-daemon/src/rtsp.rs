@@ -1696,6 +1696,21 @@ fn play_with(
     // so this PLAY starts a fresh pipeline instead of answering `200 OK`
     // with nothing behind it.
     connection.reap_finished_capture();
+    // A run whose stop flag is already set — a `/cancel`, IPC cancel or
+    // reaper fired through the cancellation hook while the thread is still
+    // unwinding — must not be reused either: it is about to stop, and a
+    // `200 OK` behind it would be a black stream recoverable only by the
+    // client's `RequestIdr`. `reap_finished_capture` only reaps runs that
+    // already finished, so the signalled-but-alive run is joined here
+    // instead. This is safe and bounded: the join runs under the connection
+    // mutex (as a `TEARDOWN`'s join does), the capture and audio threads
+    // take no lock the connection mutex is ordered before, and the run was
+    // already told to stop, so the join waits only for its unwind — bounded
+    // by the capture loop's next-frame deadline.
+    if connection.capture_thread.is_some() && connection.stop_capture.load(Ordering::SeqCst) {
+        tracing::debug!("a signalled capture run is still unwinding; joining it before PLAY");
+        connection.stop_capture();
+    }
     if connection.capture_thread.is_none() {
         match start_pipeline(connection, &active, spawn) {
             Ok(()) => {}
@@ -2856,6 +2871,25 @@ mod tests {
             })
     }
 
+    /// How many test runs have completed their unwind; lets a test prove a
+    /// signalled run was joined, not abandoned.
+    static UNWOUND_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A capture spawner whose run is slow to stop: once the flag flips it
+    /// still takes an unwind moment to exit — the shape of a cancelled run
+    /// mid-teardown when the next `PLAY` arrives.
+    fn spawn_slow_unwind_run(pipeline: Pipeline) -> io::Result<JoinHandle<()>> {
+        thread::Builder::new()
+            .name(String::from("osc-capture-test"))
+            .spawn(move || {
+                while !pipeline.stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                thread::sleep(Duration::from_millis(100));
+                UNWOUND_RUNS.fetch_add(1, Ordering::SeqCst);
+            })
+    }
+
     #[test]
     fn play_after_a_finished_capture_reaps_the_dead_run_and_starts_a_new_one() {
         let (sessions, mut connection) = connection();
@@ -3335,6 +3369,56 @@ mod tests {
             !connection.capture_thread.as_ref().unwrap().is_finished(),
             "a PLAY after cancel must start a fresh pipeline"
         );
+        // Join the fresh run so the test leaves no thread behind.
+        connection.reset();
+    }
+
+    #[test]
+    fn a_play_behind_a_signalled_run_joins_it_and_starts_a_fresh_pipeline() {
+        // The residual race from the cancellation hook: a PLAY arriving
+        // while a cancelled run is still unwinding must not reuse that
+        // dying run — `reap_finished_capture` only reaps runs that already
+        // finished — or the client gets a `200 OK` behind a run about to
+        // stop and a black stream only its `RequestIdr` recovers from.
+        let (sessions, mut connection) = connection();
+        sessions.launch(&params()).unwrap();
+        let mut setup = gs_rtsp::Request::new(Method::Setup, "rtsp://host/streamid=0");
+        setup
+            .headers
+            .insert("Transport", "RTP/AVP/UDP;unicast;client_port=5000-5001");
+        assert_eq!(handle_request(&mut connection, &setup).status, 200);
+        assert_eq!(
+            play_with(&mut connection, |response| response, spawn_slow_unwind_run).status,
+            200
+        );
+        let run_stop = Arc::clone(&connection.stop_capture);
+
+        // The cancellation hook fires: the run is told to stop but not
+        // joined, exactly what `sessions.cancel()` does through the hook.
+        run_stop.store(true, Ordering::SeqCst);
+        // The run is still unwinding: it has not exited yet, and the slot
+        // is still filled.
+        assert_eq!(UNWOUND_RUNS.load(Ordering::SeqCst), 0);
+        assert!(connection.capture_thread.is_some());
+
+        // The PLAY behind the dying run must join it and start a fresh
+        // pipeline instead of reusing the signalled one.
+        assert_eq!(
+            play_with(&mut connection, |response| response, spawn_slow_unwind_run).status,
+            200
+        );
+        // The signalled run was joined: its unwind completed, which only
+        // `stop_capture`'s join could have waited for.
+        assert_eq!(
+            UNWOUND_RUNS.load(Ordering::SeqCst),
+            1,
+            "the signalled run must be joined, not abandoned"
+        );
+        // The fresh run carries a fresh, unsignalled flag: inheriting the
+        // signalled flag would kill the new pipeline at once.
+        assert!(!Arc::ptr_eq(&connection.stop_capture, &run_stop));
+        assert!(!connection.stop_capture.load(Ordering::SeqCst));
+        assert!(!connection.capture_thread.as_ref().unwrap().is_finished());
         // Join the fresh run so the test leaves no thread behind.
         connection.reset();
     }
