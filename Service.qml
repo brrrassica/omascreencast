@@ -1454,9 +1454,16 @@ Item {
         // restored from the status reply (see gsHandleReply).
         root.gsSendCommand({ command: "status" })
         // Recovery from a failed connection clears the stale connectivity
-        // notices, the same way the control socket does. The daemon-exit
-        // notice carries an exit code, so it is matched by its prefix.
+        // notices, the same way the control socket does. These are all the
+        // connectivity strings the service writes (event-socket error,
+        // control-socket error, the control watchdog's timeout, and the
+        // daemon-exit notice matched by its exit-code prefix); the other
+        // gsNotice values — ack/error details and pairing failures — are
+        // action notices about a command the operator issued, so they are
+        // left standing.
         if (root.gsNotice === "event socket unavailable"
+            || root.gsNotice === "control socket unavailable"
+            || root.gsNotice === "daemon did not respond; try again"
             || String(root.gsNotice).indexOf("host daemon exited (") === 0)
           root.gsNotice = ""
       } else {
